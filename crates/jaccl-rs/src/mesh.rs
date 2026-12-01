@@ -9,7 +9,7 @@ use crate::element::{Element, ReduceOp};
 use crate::error::{Error, Result};
 use crate::link::{self, Backend, Conn, Link, Pool};
 use crate::side_channel::SideChannel;
-use crate::split;
+use crate::split::{self, Workers};
 use crate::wire::{
     BUFFER_SIZES, Destination, FRAME_SIZE, MAX_BUFFER_SIZE, MESH_MAX_PEERS,
     MESH_MULTI_WIRE_MIN_BYTES, NUM_BUFFERS, SizeClasses, WorkId, WorkKind,
@@ -586,6 +586,7 @@ pub struct MeshGroup<L: Link> {
     size: usize,
     wires: Vec<MeshWire<L>>,
     failure: Arc<Failure>,
+    workers: Workers,
     /// Kept open for the group's lifetime, as JACCL does.
     _side_channel: SideChannel,
 }
@@ -672,11 +673,15 @@ impl<L: Link> MeshGroup<L> {
                 conn.link_mut().connect(remote)?;
             }
         }
+        // Before the barrier, so a rank that cannot start them fails every
+        // rank's setup.
+        let workers = Workers::new(wires.len())?;
         side_channel.barrier()?;
 
         Ok(Self {
             rank,
             size,
+            workers,
             wires,
             failure,
             _side_channel: side_channel,
@@ -710,7 +715,8 @@ impl<L: Link> MeshGroup<L> {
     ) -> Result<()> {
         self.failure.check()?;
         let jobs: Vec<_> = self.wires.iter_mut().zip(jobs).collect();
-        split::dispatch(jobs, &self.failure, |(wire, job)| f(wire, job))
+        self.workers
+            .dispatch(jobs, &self.failure, |(wire, job)| f(wire, job))
     }
 
     /// Reduces `input` across ranks into `output` (same length).
@@ -750,21 +756,26 @@ impl<L: Link> MeshGroup<L> {
         if n == 0 {
             return self.failure.check();
         }
-        output[self.rank * n..][..n].copy_from_slice(input);
+        let rank = self.rank;
         let split = self.wires_for(n, n);
-        let mut jobs: Vec<Vec<&mut [u8]>> = split
+        let mut jobs: Vec<(usize, Vec<&mut [u8]>)> = split
             .iter()
-            .map(|_| Vec::with_capacity(self.size))
+            .map(|&(offset, _)| (offset, Vec::with_capacity(self.size)))
             .collect();
         for region in output.chunks_mut(n) {
-            for (job, part) in jobs
+            for ((_, job), part) in jobs
                 .iter_mut()
                 .zip(split::split_mut(region, split.iter().map(|&(_, len)| len)))
             {
                 job.push(part);
             }
         }
-        self.run(jobs, |wire, mut regions| wire.all_gather(&mut regions))
+        // Each wire copies its own part of `input`, as JACCL does.
+        self.run(jobs, |wire, (offset, mut regions)| {
+            let own = &mut regions[rank];
+            own.copy_from_slice(&input[offset..][..own.len()]);
+            wire.all_gather(&mut regions)
+        })
     }
 
     /// Reduce-scatter with a sum: `input` holds `size` chunks of

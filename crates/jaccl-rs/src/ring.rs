@@ -10,7 +10,7 @@ use crate::element::{Element, ReduceOp};
 use crate::error::{Error, Result};
 use crate::link::{self, Backend, Conn, Link, Pool};
 use crate::side_channel::SideChannel;
-use crate::split;
+use crate::split::{self, Workers};
 use crate::wire::{
     BUFFER_SIZES, FRAME_SIZE, NUM_BUFFERS, RING_MAX_CONNS, SizeClasses, WorkId, WorkKind,
 };
@@ -563,6 +563,7 @@ pub struct RingGroup<L: Link> {
     size: usize,
     wires: Vec<RingWire<L>>,
     failure: Arc<Failure>,
+    workers: Workers,
     /// Kept open for the group's lifetime, as JACCL does.
     _side_channel: SideChannel,
 }
@@ -651,11 +652,15 @@ impl<L: Link> RingGroup<L> {
                 .ok_or_else(|| missing(right_peer))?;
             wire.right.link_mut().connect(remote)?;
         }
+        // Before the barrier, so a rank that cannot start them fails every
+        // rank's setup.
+        let workers = Workers::new(wires.len())?;
         side_channel.barrier()?;
 
         Ok(Self {
             rank,
             size,
+            workers,
             wires,
             failure,
             _side_channel: side_channel,
@@ -679,7 +684,8 @@ impl<L: Link> RingGroup<L> {
     ) -> Result<()> {
         self.failure.check()?;
         let jobs: Vec<_> = self.wires.iter_mut().zip(jobs).collect();
-        split::dispatch(jobs, &self.failure, |(wire, job)| f(wire, job))
+        self.workers
+            .dispatch(jobs, &self.failure, |(wire, job)| f(wire, job))
     }
 
     /// Splits `data` (`chunks` chunks of `chunk` elements) over `wires`
