@@ -17,8 +17,10 @@
  * output may be uninitialized, and nothing else may read or write it until
  * the call returns. Input and output must not overlap. A buffer may be NULL
  * only when its length is 0. Output is untouched when a call returns
- * JACCL_RS_ERR_INVALID or JACCL_RS_ERR_BUSY; after another failure its
- * contents are unspecified.
+ * JACCL_RS_ERR_INVALID or JACCL_RS_ERR_BUSY (for jaccl_rs_channel_exchange,
+ * only while `*ticket` is 0: the reply is written into `out` as it
+ * arrives); after another failure its contents are unspecified. Buffers
+ * given to jaccl_rs_channel_submit_into follow their own rules there.
  *
  * Timeouts are in nanoseconds; a negative value waits indefinitely.
  */
@@ -237,6 +239,33 @@ int32_t jaccl_rs_channel_open(int32_t rank, const char *devices_json, const char
 int32_t jaccl_rs_channel_submit(jaccl_rs_channel *channel, uint64_t tag, const void *data,
                                 size_t n_bytes, int64_t timeout_ns, uint64_t *ticket);
 
+/*
+ * jaccl_rs_channel_submit, with the reply written into `out` as its
+ * segments arrive, if it fits `capacity` bytes (else it's kept by the
+ * channel as usual). Claim it with jaccl_rs_channel_recv(channel, ticket,
+ * NULL, 0, ...): that returns its length and tag without a copy, or
+ * JACCL_RS_ERR_TRUNCATED with the length needed if it didn't fit (claim it
+ * again into a larger buffer). A claim into another buffer gets a copy.
+ *
+ * `out` must stay valid for reads and writes, and untouched by anything
+ * else (the GPU included), until one of these returns: a claim of the
+ * ticket with any status but JACCL_RS_ERR_WOULD_BLOCK or an INVALID
+ * argument error, jaccl_rs_channel_detach of it, or jaccl_rs_channel_close
+ * or _free. Its contents are unspecified until a claim returns
+ * JACCL_RS_OK. If this call fails, `out` is free again when it returns.
+ */
+int32_t jaccl_rs_channel_submit_into(jaccl_rs_channel *channel, uint64_t tag, const void *data,
+                                     size_t n_bytes, void *out, size_t capacity,
+                                     int64_t timeout_ns, uint64_t *ticket);
+
+/*
+ * Releases `ticket`'s destination without claiming: whatever of the reply
+ * arrived is kept, so it can still be claimed into a buffer. Once this
+ * returns, the channel no longer touches the destination.
+ * JACCL_RS_ERR_INVALID for an unknown ticket.
+ */
+int32_t jaccl_rs_channel_detach(jaccl_rs_channel *channel, uint64_t ticket);
+
 /* Sends a one-way message, as jaccl_rs_channel_submit. */
 int32_t jaccl_rs_channel_send(jaccl_rs_channel *channel, uint64_t tag, const void *data,
                               size_t n_bytes, int64_t timeout_ns);
@@ -249,7 +278,10 @@ int32_t jaccl_rs_channel_reply(jaccl_rs_channel *channel, uint64_t request_id, u
  * Claims `ticket`'s reply into `out` (`capacity` bytes, possibly
  * uninitialized), storing its length and tag. A wait (timeout_ns != 0)
  * that times out poisons the channel. On JACCL_RS_ERR_TRUNCATED, `*len` is
- * the size needed and the reply can be claimed again.
+ * the size needed and the reply can be claimed again. For a ticket from
+ * jaccl_rs_channel_submit_into, NULL and 0 claim a reply already in its
+ * destination without a copy, and any status but JACCL_RS_ERR_WOULD_BLOCK
+ * (or an INVALID argument error) releases the destination.
  */
 int32_t jaccl_rs_channel_recv(jaccl_rs_channel *channel, uint64_t ticket, void *out,
                               size_t capacity, int64_t timeout_ns, size_t *len, uint64_t *tag);
@@ -265,7 +297,12 @@ int32_t jaccl_rs_channel_serve(jaccl_rs_channel *channel, void *out, size_t capa
 
 /*
  * jaccl_rs_channel_submit then jaccl_rs_channel_recv, under one deadline
- * (`timeout_ns` must not be 0). Every argument is checked before posting.
+ * (`timeout_ns` must not be 0), with the reply written straight into `out`
+ * as it arrives: `out` may start uninitialized but must be readable by the
+ * CPU (a competing claim copies back out what was written), and is the
+ * channel's until this returns. Every argument is checked before posting;
+ * once `*ticket` is non-zero, any failure (even JACCL_RS_ERR_INVALID, for a
+ * reply a competing claim took) may leave reply bytes in `out`.
  * `*ticket` stays 0 unless any of the request was sent: then a truncated
  * reply can still be claimed with jaccl_rs_channel_recv, and a timeout or
  * fault has poisoned the channel. With `*ticket` 0 nothing was sent, so

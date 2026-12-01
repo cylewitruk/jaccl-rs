@@ -47,6 +47,8 @@ version 1 peer at setup. Unlike groups, channels are thread-safe.
 | `send` | One-way message. |
 | `exchange` | `submit` then `recv` under one deadline, for callers with nothing to overlap. `*ticket` stays 0 unless any of the request was sent. |
 | `poll` | Up to `max` unclaimed arrivals, each reported once. `CLOSED` once the peer is gone and nothing is left. |
+| `submit_into` | `submit`, with the reply written into a buffer you choose as it arrives (an MLX array's memory, say). Claim it with `recv(ticket, NULL, 0)`; see the header for when the buffer is free again. |
+| `detach` | Releases a `submit_into` buffer without claiming; the reply stays claimable. |
 | `flush` | Waits until everything posted so far has been sent. |
 | `close` | Closes and frees the channel once both sides confirm delivery; `free` does this with a 1 s bound. |
 

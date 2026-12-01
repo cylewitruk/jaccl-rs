@@ -304,6 +304,96 @@ pub unsafe extern "C" fn jaccl_rs_channel_submit(
     unsafe { submit(channel, tag, data, n_bytes, timeout_ns, ticket) }
 }
 
+/// # Safety
+///
+/// As [`jaccl_rs_channel_submit_into`].
+#[allow(clippy::too_many_arguments, reason = "mirrors the C signature")]
+unsafe fn submit_into<L: Link>(
+    channel: *const ChannelHandle<L>,
+    tag: u64,
+    data: *const c_void,
+    n_bytes: usize,
+    out: *mut c_void,
+    capacity: usize,
+    timeout_ns: i64,
+    ticket: *mut u64,
+) -> i32 {
+    guard(|| {
+        // SAFETY: forwarded from the caller.
+        let handle = unsafe { handle(channel) }?;
+        if ticket.is_null() {
+            return Err(Fail::invalid("ticket is NULL"));
+        }
+        check_buffer(data, n_bytes, "data")?;
+        check_buffer(out, capacity, "out")?;
+        // SAFETY: checked above; valid and unchanged until return (caller).
+        let data = unsafe { bytes(data, n_bytes) };
+        let posted = handle.call(|channel| match Wait::of(timeout_ns) {
+            // SAFETY: `out` is the caller's destination, under the
+            // contract in `jaccl_rs.h`.
+            Wait::Try => unsafe { channel.try_submit_into(tag, data, out.cast(), capacity) },
+            // SAFETY: as above.
+            Wait::Until(deadline) => unsafe {
+                channel.submit_into(tag, data, out.cast(), capacity, deadline)
+            },
+        })?;
+        // SAFETY: checked non-NULL above; writable (caller).
+        unsafe { store(ticket, posted.id(), "ticket") }
+    })
+}
+
+/// Submits a request whose reply is written into `out`; see `jaccl_rs.h`.
+///
+/// # Safety
+///
+/// As [`jaccl_rs_channel_submit`], and `out` is NULL (only when `capacity`
+/// is 0) or valid for reads and writes of `capacity` bytes, untouched by
+/// others until the release `jaccl_rs.h` describes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, reason = "the C signature")]
+pub unsafe extern "C" fn jaccl_rs_channel_submit_into(
+    channel: *mut jaccl_rs_channel,
+    tag: u64,
+    data: *const c_void,
+    n_bytes: usize,
+    out: *mut c_void,
+    capacity: usize,
+    timeout_ns: i64,
+    ticket: *mut u64,
+) -> i32 {
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        submit_into(
+            channel, tag, data, n_bytes, out, capacity, timeout_ns, ticket,
+        )
+    }
+}
+
+/// # Safety
+///
+/// As [`jaccl_rs_channel_detach`].
+unsafe fn detach<L: Link>(channel: *const ChannelHandle<L>, ticket: u64) -> i32 {
+    guard(|| {
+        // SAFETY: forwarded from the caller.
+        let handle = unsafe { handle(channel) }?;
+        handle.call(|channel| channel.detach(Ticket::from_id(ticket)))
+    })
+}
+
+/// Releases a ticket's destination without claiming; see `jaccl_rs.h`.
+///
+/// # Safety
+///
+/// `channel` is NULL or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jaccl_rs_channel_detach(
+    channel: *mut jaccl_rs_channel,
+    ticket: u64,
+) -> i32 {
+    // SAFETY: forwarded from the caller.
+    unsafe { detach(channel, ticket) }
+}
+
 /// Sends a one-way message, or (with `request` non-zero) a reply.
 ///
 /// # Safety

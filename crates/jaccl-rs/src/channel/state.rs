@@ -1,6 +1,7 @@
 //! The channel's state behind its lock: posting segments, reassembling
 //! messages, claims, and the closing drain's checks.
 
+use core::cell::Cell;
 use core::mem;
 use std::collections::{HashMap, VecDeque};
 use std::ptr;
@@ -34,11 +35,55 @@ struct Message {
 
 /// A request's reply, by ticket.
 enum Reply {
-    /// Not started.
-    Awaiting,
-    /// Its first segment arrived (a ticket binds one message).
-    Bound,
+    /// No segment yet, with its destination, if any.
+    Awaiting(Option<Dest>),
+    /// Its first segment arrived: this message id is being reassembled (a
+    /// ticket binds one message).
+    Bound(u64),
+    /// Complete, in the channel's own buffer.
     Ready(Message),
+    /// Complete, in its destination.
+    Delivered {
+        id: u64,
+        tag: u64,
+        len: usize,
+        dest: Dest,
+    },
+}
+
+/// Where a reply is written as its segments arrive, given with its request.
+#[derive(Clone, Copy)]
+pub struct Dest {
+    pub out: Out,
+    /// Given by `submit_into`: an empty claim takes the reply without a
+    /// copy. (`exchange`'s own destination is claimed only by `exchange`.)
+    pub explicit: bool,
+}
+
+/// Where a message's bytes go.
+enum Target {
+    /// The channel's own buffer.
+    Internal(Vec<u8>),
+    /// A reply's destination, which the reply fits.
+    Direct(Dest),
+}
+
+impl Target {
+    /// Copies `payload` to offset `at`.
+    fn write(&mut self, at: usize, payload: &[u8]) {
+        match self {
+            Self::Internal(buf) => buf[at..at + payload.len()].copy_from_slice(payload),
+            // Null pointers are invalid even for empty copies.
+            Self::Direct(_) if payload.is_empty() => {}
+            // SAFETY: the reply fits the destination (checked at segment
+            // 0), whose contract keeps it writable, and exclusively the
+            // channel's, until revoked under the state lock this runs
+            // under; a registered slot can't overlap it.
+            Self::Direct(dest) => unsafe {
+                ptr::copy_nonoverlapping(payload.as_ptr(), dest.out.ptr.add(at), payload.len());
+            },
+        }
+    }
 }
 
 /// An unsolicited message, in the order its first segment arrived.
@@ -58,7 +103,7 @@ struct Partial {
     len: usize,
     got: Vec<bool>,
     missing: usize,
-    buf: Vec<u8>,
+    target: Target,
 }
 
 /// A message being sent.
@@ -191,6 +236,9 @@ impl<L: Link> State<L> {
     /// Handles up to [`POLL_BATCH`] completions: frees sent slots, copies
     /// received segments out and re-posts their slots.
     pub fn progress(&mut self, peer: &Peer) -> Result<()> {
+        // Under the state lock: once the channel faulted, nothing more is
+        // copied anywhere.
+        self.conn.failure().check()?;
         let mut completions = mem::take(&mut self.completions);
         let result = self
             .conn
@@ -229,6 +277,10 @@ impl<L: Link> State<L> {
         peer.posted.fetch_max(header.posted_total, Ordering::AcqRel);
         peer.inbox.fetch_max(header.inbox_total, Ordering::AcqRel);
         self.received += 1;
+        // Rejected before any copy: nothing may land after the peer's count.
+        if peer.drain().is_some_and(|count| self.received > count) {
+            return Err(self.fault(protocol("the peer sent beyond its closing count")));
+        }
         self.reassemble(&header, &buf[HEADER_BYTES..][..header.segment_len])?;
         self.conn.post_recv(buf, tag)?;
         self.posted_total += 1;
@@ -262,11 +314,16 @@ impl<L: Link> State<L> {
                 return Err(self.fault(protocol("a reused message id")));
             }
             self.last_id = id;
-            self.reserve(header)?;
-            let mut buf = self.take_buffer(len);
-            buf[..payload.len()].copy_from_slice(payload);
+            let dest = self.reserve(header)?;
+            // Chosen before any byte is copied: a reply that doesn't fit its
+            // destination never touches it.
+            let mut target = match dest {
+                Some(dest) if len <= dest.out.capacity => Target::Direct(dest),
+                _ => Target::Internal(self.take_buffer(len)),
+            };
+            target.write(0, payload);
             if segments == 1 {
-                self.deliver(header.kind, id, header.tag, header.reply_to, len, buf);
+                self.deliver(header.kind, id, header.tag, header.reply_to, len, target);
             } else {
                 let mut got = vec![false; segments];
                 got[0] = true;
@@ -277,7 +334,7 @@ impl<L: Link> State<L> {
                     len,
                     got,
                     missing: segments - 1,
-                    buf,
+                    target,
                 };
                 self.partial.insert(id, partial);
             }
@@ -296,7 +353,7 @@ impl<L: Link> State<L> {
         let Some(partial) = self.partial.get_mut(&id) else {
             return Ok(());
         };
-        partial.buf[at..at + payload.len()].copy_from_slice(payload);
+        partial.target.write(at, payload);
         partial.got[header.index] = true;
         partial.missing -= 1;
         if partial.missing == 0
@@ -308,34 +365,70 @@ impl<L: Link> State<L> {
                 partial.tag,
                 partial.reply_to,
                 partial.len,
-                partial.buf,
+                partial.target,
             );
         }
         Ok(())
     }
 
     /// Binds a new message's reservation: an inbox entry, or its request's
-    /// ticket (once).
-    fn reserve(&mut self, header: &Header) -> Result<()> {
+    /// ticket (once), returning the reply's destination.
+    fn reserve(&mut self, header: &Header) -> Result<Option<Dest>> {
         if header.kind == Kind::Reply {
-            match self.outstanding.get_mut(&header.reply_to) {
-                Some(reply @ Reply::Awaiting) => *reply = Reply::Bound,
-                _ => return Err(self.fault(protocol("a reply to no awaiting request"))),
-            }
-        } else {
-            if self.inbox.len() >= self.sizes.inbox {
-                return Err(self.fault(protocol("the peer overran the inbox")));
-            }
-            self.inbox.push_back(Unsolicited {
-                id: header.message_id,
-                message: None,
-                announced: false,
-            });
+            return match self.outstanding.get_mut(&header.reply_to) {
+                Some(reply @ Reply::Awaiting(_)) => {
+                    let Reply::Awaiting(dest) =
+                        mem::replace(reply, Reply::Bound(header.message_id))
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(dest)
+                }
+                _ => Err(self.fault(protocol("a reply to no awaiting request"))),
+            };
         }
-        Ok(())
+        if self.inbox.len() >= self.sizes.inbox {
+            return Err(self.fault(protocol("the peer overran the inbox")));
+        }
+        self.inbox.push_back(Unsolicited {
+            id: header.message_id,
+            message: None,
+            announced: false,
+        });
+        Ok(None)
     }
 
-    fn deliver(&mut self, kind: Kind, id: u64, tag: u64, reply_to: u64, len: usize, buf: Vec<u8>) {
+    fn deliver(
+        &mut self,
+        kind: Kind,
+        id: u64,
+        tag: u64,
+        reply_to: u64,
+        len: usize,
+        target: Target,
+    ) {
+        let buf = match (kind, target) {
+            (Kind::Reply, target) => {
+                let reply = match target {
+                    Target::Internal(buf) => Reply::Ready(Message {
+                        kind,
+                        id,
+                        tag,
+                        len,
+                        buf,
+                    }),
+                    Target::Direct(dest) => Reply::Delivered { id, tag, len, dest },
+                };
+                self.outstanding.insert(reply_to, reply);
+                let ticket = Ticket(reply_to);
+                self.events
+                    .push_back((id, Event::Reply { ticket, tag, len }));
+                return;
+            }
+            (_, Target::Internal(buf)) => buf,
+            // Only replies have destinations.
+            (_, Target::Direct(_)) => return,
+        };
         let message = Message {
             kind,
             id,
@@ -343,13 +436,6 @@ impl<L: Link> State<L> {
             len,
             buf,
         };
-        if kind == Kind::Reply {
-            self.outstanding.insert(reply_to, Reply::Ready(message));
-            let ticket = Ticket(reply_to);
-            self.events
-                .push_back((id, Event::Reply { ticket, tag, len }));
-            return;
-        }
         if let Some(entry) = self.inbox.iter_mut().find(|entry| entry.id == id) {
             entry.message = Some(message);
         }
@@ -422,6 +508,8 @@ impl<L: Link> State<L> {
         message: &mut Outgoing<'_>,
         whole: bool,
         deadline: Option<Instant>,
+        dest: Option<Dest>,
+        committed_id: Option<&Cell<Option<u64>>>,
     ) -> Result<bool> {
         if self.closing || peer.drain().is_some() {
             return Err(Error::Closed("the channel is closing".into()));
@@ -464,14 +552,17 @@ impl<L: Link> State<L> {
             return Err(Error::TimedOut(DEADLINE_PASSED.into()));
         }
         self.post_staged(index, buf, end)?;
-        // Committed.
+        // Committed: recorded before anything else can fail.
+        if let Some(cell) = committed_id {
+            cell.set(Some(message.id));
+        }
         self.next_id += 1;
         message.next = 1;
         if unsolicited {
             self.unsolicited_sent += 1;
         }
         if message.kind == Kind::Request {
-            self.outstanding.insert(message.id, Reply::Awaiting);
+            self.outstanding.insert(message.id, Reply::Awaiting(dest));
         }
         let done = self.pump(peer, message, deadline)?;
         if !done {
@@ -562,7 +653,15 @@ impl<L: Link> State<L> {
         Ok(())
     }
 
-    pub fn claim_reply(&mut self, peer: &Peer, ticket: Ticket, out: Out) -> Result<Received> {
+    /// Claims `ticket`'s reply into `out`. `owner`: the claim is
+    /// `exchange`'s, of a reply delivered into its own `out`.
+    pub fn claim_reply(
+        &mut self,
+        peer: &Peer,
+        ticket: Ticket,
+        out: Out,
+        owner: bool,
+    ) -> Result<Received> {
         let received = match self.outstanding.get(&ticket.0) {
             None => {
                 return Err(Error::InvalidArgument(format!(
@@ -571,7 +670,31 @@ impl<L: Link> State<L> {
                 )));
             }
             Some(Reply::Ready(message)) => (copy_out(message, out)?, message.id),
+            Some(&Reply::Delivered { id, tag, len, dest }) => {
+                // Already in place for the destination's owner; anyone
+                // else gets a copy.
+                let direct = owner || (dest.explicit && out.capacity == 0);
+                if !direct {
+                    if len > out.capacity {
+                        // Kept for a retry, but no longer in the
+                        // destination, which this claim releases.
+                        self.revoke(ticket.0);
+                        return Err(Error::Truncated { needed: len });
+                    }
+                    if len > 0 {
+                        // SAFETY: the destination holds the whole reply and
+                        // is still the channel's (not revoked); `out` holds
+                        // `capacity >= len` writable bytes. The copy allows
+                        // overlap.
+                        unsafe { ptr::copy(dest.out.ptr, out.ptr, len) };
+                    }
+                }
+                (Received { tag, len }, id)
+            }
             Some(_) if self.closed(peer) => {
+                // Nothing more will arrive: drop what did, unread, under
+                // this lock (so the release covers this ticket only).
+                self.forget(ticket.0);
                 return Err(Error::Closed(
                     "the peer closed the channel before replying".into(),
                 ));
@@ -583,6 +706,91 @@ impl<L: Link> State<L> {
             self.recycle(message.buf);
         }
         Ok(received.0)
+    }
+
+    /// Stops writing to `ticket`'s destination: whatever of the reply
+    /// arrived moves to the channel's own buffer, so the reply can still be
+    /// claimed. Fails for an unknown ticket.
+    pub fn detach(&mut self, ticket: Ticket) -> Result<()> {
+        if !self.outstanding.contains_key(&ticket.0) {
+            return Err(Error::InvalidArgument(format!(
+                "unknown ticket {}",
+                ticket.0
+            )));
+        }
+        self.revoke(ticket.0);
+        Ok(())
+    }
+
+    /// Drops `ticket` and any partial reply without reading its
+    /// destination. A partial reply left once the peer closed is the
+    /// peer's protocol fault.
+    pub fn forget(&mut self, ticket: u64) {
+        if let Some(Reply::Bound(id)) = self.outstanding.remove(&ticket)
+            && self.partial.remove(&id).is_some()
+        {
+            self.fault(protocol("the peer closed with a message partly sent"));
+        }
+    }
+
+    /// As [`detach`](Self::detach), for any ticket (unknown ones are
+    /// ignored). On a faulted channel the destination is forgotten without
+    /// being read, along with the reply: nothing can be claimed anyway, and
+    /// the destination's memory may already be gone (an unwinding caller).
+    pub fn revoke(&mut self, ticket: u64) {
+        if self.conn.failure().check().is_err() {
+            self.forget(ticket);
+            return;
+        }
+        let segment = self.sizes.segment;
+        match self.outstanding.get_mut(&ticket) {
+            Some(Reply::Awaiting(dest)) => *dest = None,
+            Some(&mut Reply::Bound(id)) => {
+                let Some(mut partial) = self.partial.remove(&id) else {
+                    return;
+                };
+                if let Target::Direct(dest) = partial.target {
+                    let mut buf = self.take_buffer(partial.len);
+                    // Only what arrived: the rest of the destination may
+                    // never have been written.
+                    for (index, _) in partial.got.iter().enumerate().filter(|(_, got)| **got) {
+                        let at = index * segment;
+                        let n = protocol::segment_len(partial.len, segment, index);
+                        if n > 0 {
+                            // SAFETY: these bytes were written by this
+                            // channel and the destination is still its own;
+                            // `buf` holds `len` bytes.
+                            unsafe {
+                                ptr::copy_nonoverlapping(
+                                    dest.out.ptr.add(at),
+                                    buf[at..].as_mut_ptr(),
+                                    n,
+                                );
+                            };
+                        }
+                    }
+                    partial.target = Target::Internal(buf);
+                }
+                self.partial.insert(id, partial);
+            }
+            Some(&mut Reply::Delivered { id, tag, len, dest }) => {
+                let mut buf = self.take_buffer(len);
+                if len > 0 {
+                    // SAFETY: the destination holds the whole reply and is
+                    // still the channel's; `buf` holds `len` bytes.
+                    unsafe { ptr::copy_nonoverlapping(dest.out.ptr, buf.as_mut_ptr(), len) };
+                }
+                let message = Message {
+                    kind: Kind::Reply,
+                    id,
+                    tag,
+                    len,
+                    buf,
+                };
+                self.outstanding.insert(ticket, Reply::Ready(message));
+            }
+            _ => {}
+        }
     }
 
     pub fn claim_incoming(&mut self, peer: &Peer, out: Out) -> Result<Incoming> {
@@ -650,7 +858,7 @@ impl<L: Link> State<L> {
     pub fn awaiting(&self, ticket: Ticket) -> bool {
         matches!(
             self.outstanding.get(&ticket.0),
-            Some(Reply::Awaiting | Reply::Bound)
+            Some(Reply::Awaiting(_) | Reply::Bound(_))
         )
     }
 
@@ -682,12 +890,18 @@ fn protocol(what: &str) -> Error {
 }
 
 /// Where a claimed message is copied: `capacity` writable bytes at `ptr`,
-/// possibly uninitialized, exclusively the call's while it runs.
+/// possibly uninitialized, exclusively the call's while it runs. As a
+/// reply's destination, exclusively the channel's until revoked.
 #[derive(Clone, Copy)]
 pub struct Out {
     ptr: *mut u8,
     capacity: usize,
 }
+
+// SAFETY: an `Out` is a capability over memory its creator promised to the
+// channel (for a call, or as a destination until revoked); the channel uses
+// it from one thread at a time, under its state lock.
+unsafe impl Send for Out {}
 
 impl Out {
     pub fn of(buf: &mut [u8]) -> Self {
@@ -847,7 +1061,7 @@ mod tests {
     #[test]
     fn a_ticket_binds_one_reply() {
         let (mut state, _) = state();
-        state.outstanding.insert(5, Reply::Awaiting);
+        state.outstanding.insert(5, Reply::Awaiting(None));
         feed(&mut state, &header(Kind::Reply, 1, 5, 2 * SEGMENT, 0), 1).unwrap();
         faults(&mut state, &header(Kind::Reply, 2, 5, 2 * SEGMENT, 0));
     }
@@ -856,6 +1070,123 @@ mod tests {
     fn a_reply_to_no_request_faults() {
         let (mut state, _) = state();
         faults(&mut state, &header(Kind::Reply, 1, 5, 1, 0));
+    }
+
+    /// A request awaiting a reply of `len` bytes into `dest`.
+    fn awaiting_into(state: &mut State<FakeLink>, dest: &mut [u8], explicit: bool) {
+        let out = Out::of(dest);
+        state
+            .outstanding
+            .insert(5, Reply::Awaiting(Some(Dest { out, explicit })));
+    }
+
+    #[test]
+    fn detaching_a_partial_reply_copies_only_what_arrived() {
+        let (mut state, peer) = state();
+        let mut dest = vec![0xEE_u8; 4 * SEGMENT];
+        awaiting_into(&mut state, &mut dest, true);
+        let len = 4 * SEGMENT;
+        feed(&mut state, &header(Kind::Reply, 1, 5, len, 0), 1).unwrap();
+        feed(&mut state, &header(Kind::Reply, 1, 5, len, 2), 3).unwrap();
+        state.detach(Ticket(5)).unwrap();
+        feed(&mut state, &header(Kind::Reply, 1, 5, len, 1), 2).unwrap();
+        feed(&mut state, &header(Kind::Reply, 1, 5, len, 3), 4).unwrap();
+        let mut buf = vec![0; len];
+        state
+            .claim_reply(&peer, Ticket(5), Out::of(&mut buf), false)
+            .unwrap();
+        let expected: Vec<u8> = (1..=4).flat_map(|seed| vec![seed; SEGMENT]).collect();
+        assert_eq!(buf, expected);
+        // Only segments 0 and 2 ever reached the destination.
+        assert!(dest[SEGMENT..2 * SEGMENT].iter().all(|&b| b == 0xEE));
+        assert!(dest[3 * SEGMENT..].iter().all(|&b| b == 0xEE));
+    }
+
+    #[test]
+    fn detaching_a_delivered_reply_keeps_it() {
+        let (mut state, peer) = state();
+        let mut dest = vec![0_u8; SEGMENT];
+        awaiting_into(&mut state, &mut dest, true);
+        feed(&mut state, &header(Kind::Reply, 1, 5, 10, 0), 9).unwrap();
+        state.detach(Ticket(5)).unwrap();
+        dest.fill(0);
+        let mut buf = [0; 10];
+        state
+            .claim_reply(&peer, Ticket(5), Out::of(&mut buf), false)
+            .unwrap();
+        assert_eq!(buf, [9; 10]);
+    }
+
+    #[test]
+    fn an_empty_claim_takes_an_explicit_destination_without_a_copy() {
+        let (mut state, peer) = state();
+        let mut dest = vec![0_u8; SEGMENT];
+        awaiting_into(&mut state, &mut dest, true);
+        feed(&mut state, &header(Kind::Reply, 1, 5, 0, 0), 0).unwrap();
+        let received = state
+            .claim_reply(&peer, Ticket(5), Out::of(&mut []), false)
+            .unwrap();
+        assert_eq!(received.len, 0);
+    }
+
+    #[test]
+    fn an_empty_probe_of_an_exchange_reply_is_truncated_and_kept() {
+        let (mut state, peer) = state();
+        let mut dest = vec![0_u8; SEGMENT];
+        awaiting_into(&mut state, &mut dest, false);
+        feed(&mut state, &header(Kind::Reply, 1, 5, 10, 0), 9).unwrap();
+        std::assert_matches!(
+            state.claim_reply(&peer, Ticket(5), Out::of(&mut []), false),
+            Err(Error::Truncated { needed: 10 })
+        );
+        // Moved out of the destination: the probe released it.
+        dest.fill(0);
+        let mut buf = [0; 10];
+        state
+            .claim_reply(&peer, Ticket(5), Out::of(&mut buf), false)
+            .unwrap();
+        assert_eq!(buf, [9; 10]);
+    }
+
+    #[test]
+    fn revoking_on_a_faulted_channel_forgets_without_reading() {
+        let (mut state, _) = state();
+        let mut dest = vec![0_u8; 2 * SEGMENT];
+        awaiting_into(&mut state, &mut dest, true);
+        feed(&mut state, &header(Kind::Reply, 1, 5, 2 * SEGMENT, 0), 1).unwrap();
+        state.conn.failure().abort("test");
+        // The destination may already be gone: nothing reads it.
+        drop(dest);
+        state.revoke(5);
+        assert!(state.outstanding.is_empty() && state.partial.is_empty());
+    }
+
+    #[test]
+    fn closed_forgets_a_partial_reply_unread() {
+        let (mut state, peer) = state();
+        let mut dest = vec![0xEE_u8; 2 * SEGMENT];
+        awaiting_into(&mut state, &mut dest, true);
+        feed(&mut state, &header(Kind::Reply, 1, 5, 2 * SEGMENT, 0), 1).unwrap();
+        peer.drain.store(1, Ordering::Release);
+        std::assert_matches!(
+            state.claim_reply(&peer, Ticket(5), Out::of(&mut []), false),
+            Err(Error::Closed(_))
+        );
+        state.forget(5);
+        assert!(state.outstanding.is_empty() && state.partial.is_empty());
+        // The abandoned message is still the peer's protocol fault.
+        std::assert_matches!(state.conn.failure().check(), Err(Error::Failed(_)));
+    }
+
+    #[test]
+    fn segments_beyond_the_peer_s_count_fault_before_any_copy() {
+        let (mut state, peer) = state();
+        let mut buf = FakeLink::alloc(&[state.conn.link()], FRAME_SIZE).unwrap();
+        header(Kind::OneWay, 1, 0, 1, 0).encode(&mut buf);
+        peer.drain.store(0, Ordering::Release);
+        let result = state.complete(&peer, 0, Some((buf, FRAME_SIZE)));
+        std::assert_matches!(result, Err(Error::Protocol(_)));
+        assert!(state.inbox.is_empty(), "nothing was reassembled");
     }
 
     #[test]

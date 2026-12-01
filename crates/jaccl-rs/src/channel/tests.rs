@@ -754,3 +754,127 @@ fn claims_after_the_peer_closed_return_no_credit_to_it() {
     }
     std::assert_matches!(pro.serve(&mut [0; 8], soon()), Err(Error::Closed(_)));
 }
+
+/// Serves one request on `pro`, replying with `reply`.
+fn answer(pro: &Channel<FakeLink>, reply: &[u8]) {
+    let request = pro.serve(&mut [0; 64], soon()).unwrap().request.unwrap();
+    pro.reply(request, 7, reply, soon()).unwrap();
+}
+
+#[test]
+fn a_reply_lands_in_its_destination() {
+    let (max, pro) = pair([segmented(8); 2]);
+    let reply = bytes(5, 5 * SEGMENT + 3);
+    let mut dest = vec![0_u8; reply.len()];
+    // SAFETY: `dest` outlives the claim below and isn't touched until then.
+    let ticket =
+        unsafe { max.submit_into(0, b"q", dest.as_mut_ptr(), dest.len(), soon()) }.unwrap();
+    answer(&pro, &reply);
+    let received = max.wait(ticket, &mut [], soon()).unwrap();
+    assert_eq!((received.len, received.tag), (reply.len(), 7));
+    assert_eq!(dest, reply);
+}
+
+#[test]
+fn a_reply_too_large_for_its_destination_is_kept() {
+    let (max, pro) = pair([segmented(8); 2]);
+    let reply = bytes(6, 3 * SEGMENT);
+    let mut dest = vec![0xEE_u8; SEGMENT];
+    // SAFETY: as above.
+    let ticket =
+        unsafe { max.submit_into(0, b"q", dest.as_mut_ptr(), dest.len(), soon()) }.unwrap();
+    answer(&pro, &reply);
+    std::assert_matches!(
+        max.wait(ticket, &mut [], soon()),
+        Err(Error::Truncated { needed }) if needed == reply.len()
+    );
+    let mut buf = vec![0; reply.len()];
+    max.wait(ticket, &mut buf, soon()).unwrap();
+    assert_eq!(buf, reply);
+    assert!(
+        dest.iter().all(|&b| b == 0xEE),
+        "the destination was never written"
+    );
+}
+
+#[test]
+fn exchange_writes_a_segmented_reply_in_place() {
+    let (max, pro) = pair([segmented(8); 2]);
+    let reply = bytes(8, 4 * SEGMENT + 1);
+    let server = thread::spawn(move || {
+        answer(&pro, &reply);
+        pro
+    });
+    let mut out = vec![0; 5 * SEGMENT];
+    let (_, received) = max.exchange(0, b"q", &mut out, soon()).unwrap();
+    let pro = server.join().unwrap();
+    let reply = bytes(8, 4 * SEGMENT + 1);
+    assert_eq!(&out[..received.unwrap().len], &reply[..]);
+    drop(pro);
+}
+
+#[test]
+fn a_claim_that_faults_releases_its_destination() {
+    let fabric = Arc::new(Fabric::default());
+    let (max, pro) = pair_on(&fabric, [segmented(4); 2]);
+    let mut dest = vec![0xEE_u8; 12 * SEGMENT];
+    // SAFETY: released by the claim below, before `dest` is read.
+    let ticket =
+        unsafe { max.submit_into(0, b"q", dest.as_mut_ptr(), dest.len(), soon()) }.unwrap();
+    let request = pro.serve(&mut [0; 8], soon()).unwrap().request.unwrap();
+    let pro = Arc::new(pro);
+    let replier = {
+        let pro = Arc::clone(&pro);
+        thread::spawn(move || pro.reply(request, 0, &bytes(1, 12 * SEGMENT), soon()))
+    };
+    // Some segments arrive, then the wait gives up and faults.
+    thread::sleep(Duration::from_millis(5));
+    fabric.hold_completions(true);
+    std::assert_matches!(
+        max.wait(ticket, &mut [], in_ms(20)),
+        Err(Error::TimedOut(_))
+    );
+    let snapshot = dest.clone();
+    fabric.hold_completions(false);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(dest, snapshot, "nothing written after the claim returned");
+    // Released: the faulted channel forgot it, so there's nothing to detach.
+    std::assert_matches!(max.detach(ticket), Err(_));
+    let _ = replier.join();
+}
+
+#[test]
+fn detach_keeps_the_reply_and_frees_the_destination() {
+    let (max, pro) = pair([segmented(8); 2]);
+    let reply = bytes(3, 3 * SEGMENT);
+    let mut dest = vec![0xEE_u8; reply.len()];
+    // SAFETY: released by `detach`, before `dest` is read.
+    let ticket =
+        unsafe { max.submit_into(0, b"q", dest.as_mut_ptr(), dest.len(), soon()) }.unwrap();
+    max.detach(ticket).unwrap();
+    answer(&pro, &reply);
+    let mut buf = vec![0; reply.len()];
+    max.wait(ticket, &mut buf, soon()).unwrap();
+    assert_eq!(buf, reply);
+    assert!(dest.iter().all(|&b| b == 0xEE));
+    std::assert_matches!(max.detach(ticket), Err(Error::InvalidArgument(_)));
+}
+
+#[test]
+fn another_buffer_claims_a_delivered_reply_by_copy() {
+    let (max, pro) = pair([segmented(8); 2]);
+    let reply = bytes(4, 2 * SEGMENT);
+    let mut dest = vec![0_u8; reply.len()];
+    // SAFETY: released by the claims below.
+    let ticket =
+        unsafe { max.submit_into(0, b"q", dest.as_mut_ptr(), dest.len(), soon()) }.unwrap();
+    answer(&pro, &reply);
+    // Too short: kept (moved out of the destination) for a retry.
+    std::assert_matches!(
+        max.wait(ticket, &mut [0; 16], soon()),
+        Err(Error::Truncated { needed }) if needed == reply.len()
+    );
+    let mut buf = vec![0; reply.len()];
+    max.wait(ticket, &mut buf, soon()).unwrap();
+    assert_eq!(buf, reply);
+}

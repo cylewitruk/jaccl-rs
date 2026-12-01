@@ -373,3 +373,86 @@ fn exchange_reports_its_ticket_once_anything_was_sent() {
     assert_ne!(ticket, 0, "part of the request was sent");
     fabric.hold_completions(false);
 }
+
+#[test]
+fn a_reply_into_a_destination_is_claimed_with_null() {
+    let (max, pro) = pair();
+    let (max, pro) = (Arc::as_ptr(&max), Arc::as_ptr(&pro));
+    for reply in [&b"into the destination"[..], &[][..]] {
+        let mut dest = [0_u8; 32];
+        let mut ticket = 0;
+        // SAFETY: live handles; `dest` stays untouched until the claim.
+        let status = unsafe {
+            submit_into(
+                max,
+                0,
+                b"q".as_ptr().cast(),
+                1,
+                dest.as_mut_ptr().cast(),
+                32,
+                SECOND,
+                &raw mut ticket,
+            )
+        };
+        assert_eq!(status, status::OK);
+        let mut buf = [0_u8; 8];
+        let (mut len, mut tag, mut request) = (0, 0, 0);
+        // SAFETY: as above.
+        let served = unsafe {
+            serve(
+                pro,
+                buf.as_mut_ptr().cast(),
+                8,
+                SECOND,
+                &raw mut len,
+                &raw mut tag,
+                &raw mut request,
+            )
+        };
+        assert_eq!(served, status::OK);
+        // SAFETY: as above.
+        let replied =
+            unsafe { super::send(pro, request, 9, reply.as_ptr().cast(), reply.len(), SECOND) };
+        assert_eq!(replied, status::OK);
+        // SAFETY: a NULL, 0 claim of a direct reply.
+        let claimed = unsafe {
+            recv(
+                max,
+                ticket,
+                ptr::null_mut(),
+                0,
+                SECOND,
+                &raw mut len,
+                &raw mut tag,
+            )
+        };
+        assert_eq!((claimed, len, tag), (status::OK, reply.len(), 9));
+        assert_eq!(&dest[..len], reply);
+    }
+}
+
+#[test]
+fn detach_through_the_abi() {
+    let (max, _pro) = pair();
+    let max = Arc::as_ptr(&max);
+    let mut dest = [0_u8; 8];
+    let mut ticket = 0;
+    // SAFETY: a live handle; `dest` is released by the detach.
+    let status = unsafe {
+        submit_into(
+            max,
+            0,
+            b"q".as_ptr().cast(),
+            1,
+            dest.as_mut_ptr().cast(),
+            8,
+            SECOND,
+            &raw mut ticket,
+        )
+    };
+    assert_eq!(status, status::OK);
+    // SAFETY: a live handle.
+    assert_eq!(unsafe { detach(max, ticket) }, status::OK);
+    // SAFETY: as above.
+    assert_eq!(unsafe { detach(max, ticket + 100) }, status::INVALID);
+}

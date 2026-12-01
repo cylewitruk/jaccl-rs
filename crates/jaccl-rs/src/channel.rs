@@ -14,16 +14,22 @@
 //! thread per channel. The driver also asks an idle peer for credit
 //! (NUDGE), serves such requests, and runs the closing drain, in which both
 //! sides announce what they sent and confirm what they received.
+//!
+//! A reply can be written straight into memory the requester chooses as its
+//! segments arrive ([`Channel::submit_into`]; [`Channel::exchange`] does so
+//! with its buffer), such as an MLX array's shared Metal buffer, with no
+//! copy at the claim.
 
 mod driver;
 mod protocol;
 mod state;
 
+use core::cell::Cell;
 use core::fmt;
 use std::hint;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -31,7 +37,7 @@ pub use self::protocol::{HEADER_BYTES, PROTOCOL_VERSION};
 
 use self::driver::Driver;
 use self::protocol::{Hello, Kind, MAX_POSTED_FRAMES};
-use self::state::{Out, Sizes, State};
+use self::state::{Dest, Out, Sizes, State};
 use crate::cancel::{AbortHandle, Failure};
 use crate::config::Config;
 use crate::error::{Error, Result, during_setup};
@@ -370,7 +376,13 @@ fn drive<L: Link>(shared: &Shared<L>, control: &AbortChannel) {
             continue;
         }
         let step = {
-            let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            // A poisoned lock means a call panicked mid-step: fault rather
+            // than touch state (or a destination) it may have left behind.
+            let Ok(mut state) = shared.state.lock() else {
+                failure.abort("a channel call panicked");
+                driver.fault();
+                continue;
+            };
             let step = state.progress(peer).and_then(|()| {
                 if let Some(at) = work.serve
                     && state.posted_total() > at
@@ -413,7 +425,7 @@ fn drive<L: Link>(shared: &Shared<L>, control: &AbortChannel) {
                 }
             }
         }
-        spins += 1;
+        spins = spins.saturating_add(1);
         if spins < SPINS {
             hint::spin_loop();
         } else {
@@ -598,7 +610,7 @@ impl<L: Link> Channel<L> {
     /// [`Error::InvalidArgument`] if it has more segments than could ever be
     /// posted at once (use [`submit`](Self::submit)).
     pub fn try_submit(&self, tag: u64, payload: &[u8]) -> Result<Ticket> {
-        self.post(Kind::Request, tag, 0, payload, Wait::Try)
+        self.post(Kind::Request, tag, 0, payload, Wait::Try, None, None)
             .map(Ticket)
             .map_err(|(_, error)| error)
     }
@@ -607,15 +619,23 @@ impl<L: Link> Channel<L> {
     /// Timing out before anything is sent posts nothing and doesn't poison;
     /// afterwards it poisons the channel.
     pub fn submit(&self, tag: u64, payload: &[u8], deadline: Option<Instant>) -> Result<Ticket> {
-        self.post(Kind::Request, tag, 0, payload, Wait::Until(deadline))
-            .map(Ticket)
-            .map_err(|(_, error)| error)
+        self.post(
+            Kind::Request,
+            tag,
+            0,
+            payload,
+            Wait::Until(deadline),
+            None,
+            None,
+        )
+        .map(Ticket)
+        .map_err(|(_, error)| error)
     }
 
     /// Sends a one-way message without waiting, as
     /// [`try_submit`](Self::try_submit).
     pub fn try_send(&self, tag: u64, payload: &[u8]) -> Result<()> {
-        self.post(Kind::OneWay, tag, 0, payload, Wait::Try)
+        self.post(Kind::OneWay, tag, 0, payload, Wait::Try, None, None)
             .map(drop)
             .map_err(|(_, error)| error)
     }
@@ -623,16 +643,24 @@ impl<L: Link> Channel<L> {
     /// Sends a one-way message until `deadline`, as
     /// [`submit`](Self::submit).
     pub fn send(&self, tag: u64, payload: &[u8], deadline: Option<Instant>) -> Result<()> {
-        self.post(Kind::OneWay, tag, 0, payload, Wait::Until(deadline))
-            .map(drop)
-            .map_err(|(_, error)| error)
+        self.post(
+            Kind::OneWay,
+            tag,
+            0,
+            payload,
+            Wait::Until(deadline),
+            None,
+            None,
+        )
+        .map(drop)
+        .map_err(|(_, error)| error)
     }
 
     /// Replies to `request` without waiting, as
     /// [`try_submit`](Self::try_submit). The reply uses the inbox entry its
     /// request reserved at the peer.
     pub fn try_reply(&self, request: RequestId, tag: u64, payload: &[u8]) -> Result<()> {
-        self.post(Kind::Reply, tag, request.0, payload, Wait::Try)
+        self.post(Kind::Reply, tag, request.0, payload, Wait::Try, None, None)
             .map(drop)
             .map_err(|(_, error)| error)
     }
@@ -646,17 +674,90 @@ impl<L: Link> Channel<L> {
         payload: &[u8],
         deadline: Option<Instant>,
     ) -> Result<()> {
-        self.post(Kind::Reply, tag, request.0, payload, Wait::Until(deadline))
-            .map(drop)
+        self.post(
+            Kind::Reply,
+            tag,
+            request.0,
+            payload,
+            Wait::Until(deadline),
+            None,
+            None,
+        )
+        .map(drop)
+        .map_err(|(_, error)| error)
+    }
+
+    /// As [`try_submit`](Self::try_submit), with the reply written into
+    /// `out` as its segments arrive (if it fits; else it's kept as usual).
+    /// Claim it with an empty buffer: that returns its length and tag
+    /// without a copy. Another buffer gets a copy.
+    ///
+    /// # Safety
+    ///
+    /// `out` is valid for reads and writes of `capacity` bytes, and nothing
+    /// else accesses them, until a claim of the ticket returns anything but
+    /// [`Error::WouldBlock`], [`detach`](Self::detach) of it returns,
+    /// [`close`](Self::close) returns, or dropping the channel finishes
+    /// (a peer closing, or [`check`](Self::check) failing, isn't enough). If
+    /// this fails, `out` is free again when it returns.
+    pub unsafe fn try_submit_into(
+        &self,
+        tag: u64,
+        payload: &[u8],
+        out: *mut u8,
+        capacity: usize,
+    ) -> Result<Ticket> {
+        // SAFETY: forwarded from the caller.
+        let out = unsafe { Out::raw(out, capacity) };
+        let dest = Dest {
+            out,
+            explicit: true,
+        };
+        self.post_into(tag, payload, Wait::Try, dest)
+            .map(Ticket)
             .map_err(|(_, error)| error)
+    }
+
+    /// As [`submit`](Self::submit), with the reply written into `out`, as
+    /// [`try_submit_into`](Self::try_submit_into).
+    ///
+    /// # Safety
+    ///
+    /// As [`try_submit_into`](Self::try_submit_into).
+    pub unsafe fn submit_into(
+        &self,
+        tag: u64,
+        payload: &[u8],
+        out: *mut u8,
+        capacity: usize,
+        deadline: Option<Instant>,
+    ) -> Result<Ticket> {
+        // SAFETY: forwarded from the caller.
+        let out = unsafe { Out::raw(out, capacity) };
+        let dest = Dest {
+            out,
+            explicit: true,
+        };
+        self.post_into(tag, payload, Wait::Until(deadline), dest)
+            .map(Ticket)
+            .map_err(|(_, error)| error)
+    }
+
+    /// Releases `ticket`'s destination without claiming: whatever of the
+    /// reply arrived is kept, so it can still be claimed into a buffer.
+    /// Once this returns, the channel no longer touches the destination.
+    pub fn detach(&self, ticket: Ticket) -> Result<()> {
+        self.lock()?.detach(ticket)
     }
 
     /// Claims `ticket`'s reply without waiting, copying it into `out`. Fails
     /// with [`Error::WouldBlock`] until all of it arrived, or
     /// [`Error::Truncated`] if `out` is too small (the reply stays queued).
+    /// For a [`submit_into`](Self::submit_into) ticket, an empty `out`
+    /// claims a reply already in its destination, and any outcome but
+    /// [`Error::WouldBlock`] releases the destination.
     pub fn try_recv(&self, ticket: Ticket, out: &mut [u8]) -> Result<Received> {
-        let out = Out::of(out);
-        self.with_state(|state, peer| state.claim_reply(peer, ticket, out))
+        self.claim(ticket, Out::of(out), false, None, false)
     }
 
     /// Waits until `deadline` for `ticket`'s reply, copying it into `out`.
@@ -668,10 +769,7 @@ impl<L: Link> Channel<L> {
         out: &mut [u8],
         deadline: Option<Instant>,
     ) -> Result<Received> {
-        let out = Out::of(out);
-        self.block(deadline, Expiry::Fatal(ticket), |state, peer| {
-            state.claim_reply(peer, ticket, out)
-        })
+        self.claim(ticket, Out::of(out), true, deadline, false)
     }
 
     /// Claims the next unsolicited message without waiting.
@@ -707,7 +805,7 @@ impl<L: Link> Channel<L> {
     ) -> Result<Received> {
         // SAFETY: forwarded from the caller.
         let out = unsafe { Out::raw(out, capacity) };
-        self.claim(ticket, out, wait, deadline)
+        self.claim(ticket, out, wait, deadline, false)
     }
 
     /// As [`try_serve`](Self::try_serve) (`wait` false) or
@@ -755,7 +853,11 @@ impl<L: Link> Channel<L> {
     ///
     /// # Safety
     ///
-    /// As [`recv_raw`](Self::recv_raw).
+    /// `out` is valid for writes of `capacity` bytes, and nothing else
+    /// accesses them, until the call returns. It may start uninitialized,
+    /// but must be readable by the CPU: the reply is written into it as it
+    /// arrives, and a competing claim of the ticket copies back out what
+    /// was written.
     pub unsafe fn exchange_raw(
         &self,
         tag: u64,
@@ -776,8 +878,29 @@ impl<L: Link> Channel<L> {
         out: Out,
         deadline: Option<Instant>,
     ) -> Result<(Ticket, Result<Received>)> {
-        match self.post(Kind::Request, tag, 0, request, Wait::Until(deadline)) {
-            Ok(id) => Ok((Ticket(id), self.claim(Ticket(id), out, true, deadline))),
+        // `out` is the reply's destination for the call, claimed in place.
+        let dest = Dest {
+            out,
+            explicit: false,
+        };
+        // Armed from the commit (which records the id under the state lock)
+        // until the reply is claimed in place: released on every exit, even
+        // unwinding.
+        let release = Release(self, Cell::new(None));
+        let posted = self.post(
+            Kind::Request,
+            tag,
+            0,
+            request,
+            Wait::Until(deadline),
+            Some(dest),
+            Some(&release.1),
+        );
+        match posted {
+            Ok(id) => Ok((
+                Ticket(id),
+                self.claim(Ticket(id), out, true, deadline, true),
+            )),
             Err((Some(id), error)) => Ok((Ticket(id), Err(error))),
             Err((None, error)) => Err(error),
         }
@@ -845,6 +968,7 @@ impl<L: Link> Channel<L> {
     /// Sends one message: without waiting (all of it or nothing), or
     /// streaming it until the deadline. Returns its id; on failure, the id
     /// too if it was committed (its first segment posted).
+    #[allow(clippy::too_many_arguments, reason = "the message and how to send it")]
     fn post(
         &self,
         kind: Kind,
@@ -852,16 +976,22 @@ impl<L: Link> Channel<L> {
         reply_to: u64,
         payload: &[u8],
         wait: Wait,
+        dest: Option<Dest>,
+        committed_id: Option<&Cell<Option<u64>>>,
     ) -> Result<u64, (Option<u64>, Error)> {
         let deadline = match wait {
             Wait::Try => {
                 return self
                     .with_state(|state, peer| {
                         let mut message = state.outgoing(kind, tag, reply_to, payload);
-                        state.start(peer, &mut message, true, None)?;
-                        Ok(message.id())
+                        let started =
+                            state.start(peer, &mut message, true, None, dest, committed_id);
+                        let committed = message.committed().then(|| message.id());
+                        Ok(started
+                            .map(|_| message.id())
+                            .map_err(|error| (committed, error)))
                     })
-                    .map_err(|error| (None, error));
+                    .unwrap_or_else(|error| Err((None, error)));
             }
             Wait::Until(deadline) => deadline,
         };
@@ -902,7 +1032,7 @@ impl<L: Link> Channel<L> {
                         state.owe(false);
                         return Err((None, Error::TimedOut(DEADLINE_PASSED.into())));
                     }
-                    None => match state.start(peer, message, false, deadline) {
+                    None => match state.start(peer, message, false, deadline, dest, committed_id) {
                         Err(Error::WouldBlock) => Ok(false),
                         Err(error) if !message.committed() => {
                             state.owe(false);
@@ -920,7 +1050,7 @@ impl<L: Link> Channel<L> {
                 // Latched without the state lock: aborting writes to the peer.
                 Err((id, error)) => return Err(fatal(id, error)),
             }
-            spins += 1;
+            spins = spins.saturating_add(1);
             if spins < SPINS {
                 hint::spin_loop();
             } else {
@@ -929,20 +1059,65 @@ impl<L: Link> Channel<L> {
         }
     }
 
+    /// Claims `ticket`'s reply. Any outcome but [`Error::WouldBlock`]
+    /// releases its destination (revoked under the state lock).
+    /// `owner`: the claim is `exchange`'s, of a reply in its own `out`.
     fn claim(
         &self,
         ticket: Ticket,
         out: Out,
         wait: bool,
         deadline: Option<Instant>,
+        owner: bool,
     ) -> Result<Received> {
-        if wait {
+        let claimed = if wait {
             self.block(deadline, Expiry::Fatal(ticket), |state, peer| {
-                state.claim_reply(peer, ticket, out)
+                state.claim_reply(peer, ticket, out, owner)
             })
         } else {
-            self.with_state(|state, peer| state.claim_reply(peer, ticket, out))
+            self.with_state(|state, peer| state.claim_reply(peer, ticket, out, owner))
+        };
+        // `claim_reply` releases the destination itself, under the lock it
+        // claims under, for its own outcomes (`Truncated`, `Closed`). A
+        // failure before it ran is the channel's fault: the destination is
+        // then forgotten, unread (a no-op for a ticket that isn't there).
+        if claimed.is_err() && self.shared.failure.check().is_err() {
+            self.with_lock(|state| state.revoke(ticket.0));
         }
+        claimed
+    }
+
+    /// Submits a request whose reply is written into `dest`; a failure
+    /// once anything was sent releases `dest` before returning.
+    fn post_into(
+        &self,
+        tag: u64,
+        payload: &[u8],
+        wait: Wait,
+        dest: Dest,
+    ) -> Result<u64, (Option<u64>, Error)> {
+        let posted = self.post(Kind::Request, tag, 0, payload, wait, Some(dest), None);
+        if let Err((Some(id), _)) = &posted {
+            self.revoke(*id);
+        }
+        posted
+    }
+
+    /// Stops writing to `ticket`'s destination. Waiting for the state lock
+    /// means no copy is in flight once this returns.
+    fn revoke(&self, ticket: u64) {
+        self.with_lock(|state| state.revoke(ticket));
+    }
+
+    /// Runs `op` under the state lock, even a poisoned one: a call panicked
+    /// mid-step, so the channel faults first (and destinations are then
+    /// forgotten, not read).
+    fn with_lock(&self, op: impl FnOnce(&mut State<L>)) {
+        let mut state = self.shared.state.lock().unwrap_or_else(|poisoned| {
+            self.shared.failure.abort("a channel call panicked");
+            poisoned.into_inner()
+        });
+        op(&mut state);
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State<L>>> {
@@ -1016,7 +1191,7 @@ impl<L: Link> Channel<L> {
                     }
                 }
             }
-            spins += 1;
+            spins = spins.saturating_add(1);
             if spins < SPINS {
                 hint::spin_loop();
             } else {
@@ -1034,6 +1209,18 @@ impl<L: Link> Drop for Channel<L> {
         self.shared.driver.stop();
         if let Some(driver) = self.driver.take() {
             let _ = driver.join();
+        }
+    }
+}
+
+/// Releases a ticket's destination when dropped, once the ticket was
+/// committed.
+struct Release<'a, L: Link>(&'a Channel<L>, Cell<Option<u64>>);
+
+impl<L: Link> Drop for Release<'_, L> {
+    fn drop(&mut self) {
+        if let Some(ticket) = self.1.get() {
+            self.0.revoke(ticket);
         }
     }
 }
