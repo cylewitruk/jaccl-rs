@@ -4,6 +4,15 @@ Changes to `jaccl-rs` and `jaccl-rs-ffi`, which are released together.
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/cylewitruk/jaccl-rs/compare/v0.2.0...v0.2.1) - 2026-12-01
+
+### Added
+
+- write channel replies straight into the caller's buffer
+- [**breaking**] send channel messages of any size as segments, with a confirmed close
+- add a point-to-point message channel with credit-based flow control
+- add cancellation, the abort channel and a C ABI crate
+
 ## [0.2.0](https://github.com/cylewitruk/jaccl-rs/compare/v0.1.2...v0.2.0) - 2026-12-01
 
 ### Added
