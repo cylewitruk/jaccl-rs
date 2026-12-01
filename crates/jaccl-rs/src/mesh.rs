@@ -1,0 +1,805 @@
+//! The fully connected mesh group (`MeshGroup` / `MeshImpl`).
+
+use core::mem;
+use std::sync::Arc;
+
+use crate::data::{Io, check_len};
+use crate::element::{Element, ReduceOp};
+use crate::error::{Error, Result};
+use crate::link::{self, Backend, Conn, Failure, Link, Pool};
+use crate::side_channel::SideChannel;
+use crate::split;
+use crate::wire::{
+    BUFFER_SIZES, Destination, FRAME_SIZE, MAX_BUFFER_SIZE, MESH_MAX_PEERS,
+    MESH_MULTI_WIRE_MIN_BYTES, NUM_BUFFERS, SizeClasses, WorkId, WorkKind,
+};
+
+/// Pipelined buffers per peer.
+const PIPELINE: usize = NUM_BUFFERS;
+/// Completions polled at once by collectives.
+const WC_NUM: usize = PIPELINE * MESH_MAX_PEERS * 2;
+/// Completions polled at once by send and receive.
+const P2P_WC_NUM: usize = PIPELINE;
+/// Above this many bytes per wire, all-reduce among more than two ranks
+/// reduce-scatters and then all-gathers.
+const SCATTER_GATHER_MIN_BYTES: usize = 32 * 1024;
+
+/// Buffer indices of one wire's pool.
+#[derive(Clone, Copy)]
+struct Layout {
+    rank: usize,
+    size: usize,
+}
+
+impl Layout {
+    fn mesh(self, sz: usize, buff: usize, rank: usize) -> usize {
+        sz * NUM_BUFFERS * self.size + buff * self.size + rank
+    }
+
+    /// This rank's send buffer, sent to every peer.
+    fn send(self, sz: usize, buff: usize) -> usize {
+        self.mesh(sz, buff, self.rank)
+    }
+
+    /// The buffer receiving from `rank`.
+    fn recv(self, sz: usize, buff: usize, rank: usize) -> usize {
+        self.mesh(sz, buff, rank)
+    }
+
+    fn scatter_base(self) -> usize {
+        BUFFER_SIZES * NUM_BUFFERS * self.size
+    }
+
+    /// The scatter buffer sent to `peer`.
+    fn scatter_send(self, sz: usize, buff: usize, peer: usize) -> usize {
+        self.scatter_base() + sz * NUM_BUFFERS * 2 * self.size + buff * 2 * self.size + peer
+    }
+
+    /// The scatter buffer receiving from `peer`.
+    fn scatter_recv(self, sz: usize, buff: usize, peer: usize) -> usize {
+        self.scatter_send(sz, buff, peer) + self.size
+    }
+}
+
+/// One wire of the mesh: a connection to every peer and its buffers.
+struct MeshWire<L: Link> {
+    layout: Layout,
+    classes: SizeClasses,
+    /// By peer rank; `None` for this rank.
+    conns: Vec<Option<Conn<L>>>,
+    pool: Pool<L>,
+    /// This rank's chunks during all-reduce: `PIPELINE` buffers of
+    /// `MAX_BUFFER_SIZE` bytes, 8-byte aligned.
+    staging: Vec<u64>,
+    wcs: Vec<WorkId>,
+}
+
+/// The `buff` staging buffer viewed as `n` elements.
+fn staging<T: Element>(staging: &mut [u64], buff: usize, n: usize) -> &mut [T] {
+    let per = MAX_BUFFER_SIZE / mem::size_of::<T>();
+    &mut bytemuck::cast_slice_mut::<u64, T>(staging)[buff * per..][..n]
+}
+
+impl<L: Link> MeshWire<L> {
+    /// Allocates and registers this wire's buffers, as JACCL does: each
+    /// receive buffer with its peer's connection, the send buffer with all.
+    fn allocate(&mut self) -> Result<()> {
+        let Layout { rank, size } = self.layout;
+        let links: Vec<Option<&L>> = self
+            .conns
+            .iter()
+            .map(|conn| conn.as_ref().map(Conn::link))
+            .collect();
+        let all: Vec<&L> = links.iter().flatten().copied().collect();
+        let mut mesh = Vec::new();
+        let mut scatter = Vec::new();
+        for k in 0..BUFFER_SIZES {
+            let len = FRAME_SIZE << k;
+            for _ in 0..NUM_BUFFERS {
+                for (j, link) in links.iter().enumerate() {
+                    mesh.push(Some(match link {
+                        _ if j == rank => L::alloc(&all, len)?,
+                        Some(link) => L::alloc(&[link], len)?,
+                        None => return Err(Error::Config(format!("no connection to rank {j}"))),
+                    }));
+                }
+                // Send slots, then receive slots; both with the peer's link.
+                for _ in 0..2 {
+                    for (j, link) in links.iter().enumerate() {
+                        scatter.push(match link {
+                            Some(link) if j != rank => Some(L::alloc(&[link], len)?),
+                            _ => None,
+                        });
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(mesh.len(), self.layout.scatter_base());
+        debug_assert_eq!(scatter.len(), BUFFER_SIZES * NUM_BUFFERS * 2 * size);
+        for buf in mesh.into_iter().chain(scatter) {
+            self.pool.push(buf);
+        }
+        Ok(())
+    }
+
+    fn peers(&mut self) -> impl Iterator<Item = (usize, &mut Conn<L>)> {
+        self.conns
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(rank, conn)| Some((rank, conn.as_mut()?)))
+    }
+
+    fn conn(conns: &mut [Option<Conn<L>>], rank: usize) -> Result<&mut Conn<L>> {
+        conns
+            .get_mut(rank)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| Error::InvalidArgument(format!("no connection to rank {rank}")))
+    }
+
+    fn post_send_all(&mut self, sz: usize, buff: usize) -> Result<()> {
+        let id = self.layout.send(sz, buff);
+        let Self { conns, pool, .. } = self;
+        let targets = conns
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(rank, conn)| Some((conn.as_mut()?, WorkId::send(buff, rank))));
+        pool.send(id, targets)
+    }
+
+    fn post_recv_all(&mut self, sz: usize, buff: usize) -> Result<()> {
+        let layout = self.layout;
+        let Self { conns, pool, .. } = self;
+        for (rank, conn) in conns.iter_mut().enumerate() {
+            if let Some(conn) = conn {
+                pool.recv(layout.recv(sz, buff, rank), conn, WorkId::recv(buff, rank))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn send_to(&mut self, sz: usize, rank: usize, buff: usize) -> Result<()> {
+        let id = self.layout.send(sz, buff);
+        let conn = Self::conn(&mut self.conns, rank)?;
+        self.pool.send(id, [(conn, WorkId::send(buff, rank))])
+    }
+
+    fn recv_from(&mut self, sz: usize, rank: usize, buff: usize) -> Result<()> {
+        let id = self.layout.recv(sz, buff, rank);
+        let conn = Self::conn(&mut self.conns, rank)?;
+        self.pool.recv(id, conn, WorkId::recv(buff, rank))
+    }
+
+    fn scatter_post_send_all(&mut self, sz: usize, buff: usize) -> Result<()> {
+        let layout = self.layout;
+        let Self { conns, pool, .. } = self;
+        for (rank, conn) in conns.iter_mut().enumerate() {
+            if let Some(conn) = conn {
+                pool.send(
+                    layout.scatter_send(sz, buff, rank),
+                    [(conn, WorkId::send(buff, rank))],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn scatter_post_recv_all(&mut self, sz: usize, buff: usize) -> Result<()> {
+        let layout = self.layout;
+        let Self { conns, pool, .. } = self;
+        for (rank, conn) in conns.iter_mut().enumerate() {
+            if let Some(conn) = conn {
+                pool.recv(
+                    layout.scatter_recv(sz, buff, rank),
+                    conn,
+                    WorkId::recv(buff, rank),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn scatter_recv_from(&mut self, sz: usize, rank: usize, buff: usize) -> Result<()> {
+        let id = self.layout.scatter_recv(sz, buff, rank);
+        let conn = Self::conn(&mut self.conns, rank)?;
+        self.pool.recv(id, conn, WorkId::recv(buff, rank))
+    }
+
+    /// Polls every connection; the completed work is in `self.wcs`.
+    fn poll_all(&mut self) -> Result<Vec<WorkId>> {
+        let mut wcs = mem::take(&mut self.wcs);
+        wcs.clear();
+        link::poll(
+            &mut self.pool,
+            self.conns.iter_mut().flatten(),
+            WC_NUM,
+            &mut wcs,
+        )?;
+        Ok(wcs)
+    }
+
+    /// Polls the connection to `rank` only.
+    fn poll_one(&mut self, rank: usize) -> Result<Vec<WorkId>> {
+        let mut wcs = mem::take(&mut self.wcs);
+        wcs.clear();
+        let conn = Self::conn(&mut self.conns, rank)?;
+        link::poll(&mut self.pool, [conn], P2P_WC_NUM, &mut wcs)?;
+        Ok(wcs)
+    }
+
+    /// Fully connected all-reduce with a deterministic order: rank 0's data
+    /// is copied to the output, then every other rank's is reduced into it
+    /// in rank order.
+    fn all_reduce<T: Element>(&mut self, op: ReduceOp, io: &mut Io<'_, T>) -> Result<()> {
+        let Layout { rank, size } = self.layout;
+        let (sz, buffer_size) = self.classes.buffer_for(io.len() * mem::size_of::<T>());
+        let n = buffer_size / mem::size_of::<T>();
+        let total = io.len();
+        let num_peers = size - 1;
+        let total_chunks = total.div_ceil(n);
+
+        let mut in_flight = 0;
+        let mut read_offset = 0;
+        let mut completed_send_count = [0; PIPELINE];
+        let mut recv_end = [0; MESH_MAX_PEERS];
+        let mut reduce_chunk = 0;
+        let mut reduce_rank = 0;
+
+        // Prefill the pipeline.
+        let mut buff = 0;
+        while read_offset < total && buff < PIPELINE {
+            self.post_recv_all(sz, buff)?;
+            let elems = n.min(total - read_offset);
+            let src = io.read(read_offset..read_offset + elems);
+            staging::<T>(&mut self.staging, buff, elems).copy_from_slice(src);
+            self.pool.stage(self.layout.send(sz, buff), src)?;
+            recv_end[rank] += 1;
+            self.post_send_all(sz, buff)?;
+            buff += 1;
+            in_flight += 2 * num_peers;
+            read_offset += n;
+        }
+
+        while reduce_chunk < total_chunks {
+            let wcs = self.poll_all()?;
+            for work in &wcs {
+                in_flight -= 1;
+                if work.kind == WorkKind::Send && read_offset < total {
+                    completed_send_count[work.buff] += 1;
+                    if completed_send_count[work.buff] == num_peers {
+                        let elems = n.min(total - read_offset);
+                        self.pool.stage(
+                            self.layout.send(sz, work.buff),
+                            io.read(read_offset..read_offset + elems),
+                        )?;
+                        self.post_send_all(sz, work.buff)?;
+                        completed_send_count[work.buff] = 0;
+                        in_flight += num_peers;
+                        read_offset += n;
+                    }
+                } else if work.kind == WorkKind::Recv {
+                    recv_end[work.peer] += 1;
+                }
+            }
+            self.wcs = wcs;
+
+            // Reduce the received chunks in order.
+            while reduce_chunk < total_chunks {
+                let w = reduce_chunk * n;
+                if w >= read_offset || recv_end[reduce_rank] <= reduce_chunk {
+                    break;
+                }
+                let b = reduce_chunk % PIPELINE;
+                let elems = n.min(total - w);
+                let next_chunk = reduce_chunk + PIPELINE;
+                if reduce_rank == rank {
+                    let local = staging::<T>(&mut self.staging, b, elems);
+                    let out = io.write(w..w + elems);
+                    if reduce_rank == 0 {
+                        out.copy_from_slice(local);
+                    } else {
+                        op.reduce_into(out, local);
+                    }
+                    // Refill for our next chunk now that this one is reduced.
+                    if next_chunk < total_chunks {
+                        let off = next_chunk * n;
+                        let next_elems = n.min(total - off);
+                        staging::<T>(&mut self.staging, b, next_elems)
+                            .copy_from_slice(io.read(off..off + next_elems));
+                        recv_end[rank] += 1;
+                    }
+                } else {
+                    let recv = self
+                        .pool
+                        .view::<T>(self.layout.recv(sz, b, reduce_rank), elems)?;
+                    let out = io.write(w..w + elems);
+                    if reduce_rank == 0 {
+                        out.copy_from_slice(recv);
+                    } else {
+                        op.reduce_into(out, recv);
+                    }
+                    if next_chunk < total_chunks {
+                        self.recv_from(sz, reduce_rank, b)?;
+                        in_flight += 1;
+                    }
+                }
+                reduce_rank += 1;
+                if reduce_rank >= size {
+                    reduce_rank = 0;
+                    reduce_chunk += 1;
+                }
+            }
+        }
+
+        // Drain the outstanding sends.
+        while in_flight > 0 {
+            let wcs = self.poll_all()?;
+            in_flight -= wcs.len();
+            self.wcs = wcs;
+        }
+        Ok(())
+    }
+
+    /// Fully connected all-gather of this wire's slice of every rank's
+    /// data. `regions[r]` is rank `r`'s slice; ours is already filled.
+    fn all_gather(&mut self, regions: &mut [&mut [u8]]) -> Result<()> {
+        let Layout { rank, size } = self.layout;
+        let total = regions[rank].len();
+        let (sz, n) = self.classes.buffer_for(total);
+        let num_peers = size - 1;
+
+        let mut in_flight = 0;
+        let mut read_offset = 0;
+        let mut completed_send_count = [0; PIPELINE];
+        let mut write_offset = [0; MESH_MAX_PEERS];
+
+        let mut buff = 0;
+        while read_offset < total && buff < PIPELINE {
+            self.post_recv_all(sz, buff)?;
+            let end = total.min(read_offset + n);
+            self.pool
+                .stage(self.layout.send(sz, buff), &regions[rank][read_offset..end])?;
+            self.post_send_all(sz, buff)?;
+            buff += 1;
+            in_flight += 2 * num_peers;
+            read_offset += n;
+        }
+
+        while in_flight > 0 {
+            let wcs = self.poll_all()?;
+            for work in &wcs {
+                in_flight -= 1;
+                if work.kind == WorkKind::Send && read_offset < total {
+                    completed_send_count[work.buff] += 1;
+                    if completed_send_count[work.buff] == num_peers {
+                        let end = total.min(read_offset + n);
+                        self.pool.stage(
+                            self.layout.send(sz, work.buff),
+                            &regions[rank][read_offset..end],
+                        )?;
+                        self.post_send_all(sz, work.buff)?;
+                        completed_send_count[work.buff] = 0;
+                        in_flight += num_peers;
+                        read_offset += n;
+                    }
+                } else if work.kind == WorkKind::Recv {
+                    let peer = work.peer;
+                    let offset = write_offset[peer];
+                    let len = n.min(total - offset);
+                    let recv = self
+                        .pool
+                        .view::<u8>(self.layout.recv(sz, work.buff, peer), len)?;
+                    regions[peer][offset..offset + len].copy_from_slice(recv);
+                    write_offset[peer] += n;
+                    if write_offset[peer] + n * (PIPELINE - 1) < total {
+                        self.recv_from(sz, peer, work.buff)?;
+                        in_flight += 1;
+                    }
+                }
+            }
+            self.wcs = wcs;
+        }
+        Ok(())
+    }
+
+    /// Fully connected reduce-scatter: sends `chunk(p)` to every peer `p`
+    /// and reduces every peer's chunk for this rank into `out`, which the
+    /// caller has seeded with this rank's own chunk.
+    fn sum_scatter<'c, T: Element>(
+        &mut self,
+        op: ReduceOp,
+        chunk: impl Fn(usize) -> &'c [T],
+        out: &mut [T],
+    ) -> Result<()> {
+        let Layout { rank, size } = self.layout;
+        let total = out.len();
+        let (sz, buffer_size) = self.classes.buffer_for(mem::size_of_val(out));
+        let n = buffer_size / mem::size_of::<T>();
+        let num_peers = size - 1;
+
+        let mut in_flight = 0;
+        let mut read_offset = 0;
+        let mut completed_send_count = [0; PIPELINE];
+        let mut write_offset = [0; MESH_MAX_PEERS];
+
+        let stage_all = |wire: &mut Self, buff: usize, read_offset: usize| -> Result<()> {
+            let elems = n.min(total - read_offset);
+            for peer in (0..size).filter(|&peer| peer != rank) {
+                let src = &chunk(peer)[read_offset..read_offset + elems];
+                wire.pool
+                    .stage(wire.layout.scatter_send(sz, buff, peer), src)?;
+            }
+            Ok(())
+        };
+
+        let mut buff = 0;
+        while read_offset < total && buff < PIPELINE {
+            self.scatter_post_recv_all(sz, buff)?;
+            stage_all(self, buff, read_offset)?;
+            self.scatter_post_send_all(sz, buff)?;
+            buff += 1;
+            in_flight += 2 * num_peers;
+            read_offset += n;
+        }
+
+        while in_flight > 0 {
+            let wcs = self.poll_all()?;
+            for work in &wcs {
+                in_flight -= 1;
+                if work.kind == WorkKind::Send && read_offset < total {
+                    completed_send_count[work.buff] += 1;
+                    if completed_send_count[work.buff] == num_peers {
+                        stage_all(self, work.buff, read_offset)?;
+                        self.scatter_post_send_all(sz, work.buff)?;
+                        completed_send_count[work.buff] = 0;
+                        in_flight += num_peers;
+                        read_offset += n;
+                    }
+                } else if work.kind == WorkKind::Recv {
+                    let peer = work.peer;
+                    let offset = write_offset[peer];
+                    let elems = n.min(total - offset);
+                    let recv = self
+                        .pool
+                        .view::<T>(self.layout.scatter_recv(sz, work.buff, peer), elems)?;
+                    op.reduce_into(&mut out[offset..offset + elems], recv);
+                    write_offset[peer] += n;
+                    if write_offset[peer] + n * (PIPELINE - 1) < total {
+                        self.scatter_recv_from(sz, peer, work.buff)?;
+                        in_flight += 1;
+                    }
+                }
+            }
+            self.wcs = wcs;
+        }
+        Ok(())
+    }
+
+    /// Bandwidth-optimal all-reduce: reduce-scatter into each rank's shard
+    /// of the output, all-gather the shards, then the fully connected
+    /// all-reduce for the tail of fewer than `size` elements.
+    fn all_reduce_scatter_gather<T: Element>(&mut self, op: ReduceOp, io: Io<'_, T>) -> Result<()> {
+        let Layout { rank, size } = self.layout;
+        let chunk = io.len() / size;
+        let base = chunk * size;
+        let (mut head, mut tail) = io.split_at(base);
+        if chunk > 0 {
+            let input = head.input();
+            let mut regions: Vec<&mut [T]> = head.output().chunks_mut(chunk).collect();
+            if let Some(input) = input {
+                regions[rank].copy_from_slice(&input[rank * chunk..][..chunk]);
+                self.sum_scatter(op, |peer| &input[peer * chunk..][..chunk], regions[rank])?;
+            } else {
+                // In place: our shard is already seeded; peers' chunks are
+                // read from the rest of the output.
+                let (before, rest) = regions.split_at_mut(rank);
+                let (shard, after) = rest.split_first_mut().expect("rank < size");
+                let chunk_of = |peer: usize| -> &[T] {
+                    if peer < rank {
+                        &*before[peer]
+                    } else {
+                        &*after[peer - rank - 1]
+                    }
+                };
+                self.sum_scatter(op, chunk_of, shard)?;
+            }
+            let mut bytes: Vec<&mut [u8]> =
+                regions.into_iter().map(bytemuck::cast_slice_mut).collect();
+            self.all_gather(&mut bytes)?;
+        }
+        if tail.len() > 0 {
+            self.all_reduce(op, &mut tail)?;
+        }
+        Ok(())
+    }
+
+    /// Sends `data` to `dst`, two buffers in flight.
+    fn send(&mut self, data: &[u8], dst: usize) -> Result<()> {
+        let (sz, n) = self.classes.buffer_for(data.len());
+        let mut in_flight = 0;
+        let mut read_offset = 0;
+        let mut buff = 0;
+        while read_offset < data.len() && buff < PIPELINE {
+            let end = data.len().min(read_offset + n);
+            self.pool
+                .stage(self.layout.send(sz, buff), &data[read_offset..end])?;
+            self.send_to(sz, dst, buff)?;
+            buff += 1;
+            read_offset += n;
+            in_flight += 1;
+        }
+        while in_flight > 0 {
+            let wcs = self.poll_one(dst)?;
+            for work in &wcs {
+                in_flight -= 1;
+                if read_offset < data.len() {
+                    let end = data.len().min(read_offset + n);
+                    self.pool
+                        .stage(self.layout.send(sz, work.buff), &data[read_offset..end])?;
+                    self.send_to(sz, dst, work.buff)?;
+                    read_offset += n;
+                    in_flight += 1;
+                }
+            }
+            self.wcs = wcs;
+        }
+        Ok(())
+    }
+
+    /// Receives `out.len()` bytes from `src`, two buffers in flight.
+    fn recv(&mut self, out: &mut [u8], src: usize) -> Result<()> {
+        let total = out.len();
+        let (sz, n) = self.classes.buffer_for(total);
+        let mut in_flight = 0;
+        let mut write_offset = 0;
+        let mut buff = 0;
+        while n * buff < total && buff < PIPELINE {
+            self.recv_from(sz, src, buff)?;
+            in_flight += 1;
+            buff += 1;
+        }
+        while in_flight > 0 {
+            let wcs = self.poll_one(src)?;
+            for work in &wcs {
+                in_flight -= 1;
+                let len = (total - write_offset).min(n);
+                let recv = self
+                    .pool
+                    .view::<u8>(self.layout.recv(sz, work.buff, src), len)?;
+                out[write_offset..write_offset + len].copy_from_slice(recv);
+                write_offset += n;
+                if write_offset + (PIPELINE - 1) * n < total {
+                    self.recv_from(sz, src, work.buff)?;
+                    in_flight += 1;
+                }
+            }
+            self.wcs = wcs;
+        }
+        Ok(())
+    }
+}
+
+/// A JACCL group where every rank connects to every other: lowest latency
+/// for small and medium messages. Supports up to 8 ranks.
+pub struct MeshGroup<L: Link> {
+    rank: usize,
+    size: usize,
+    wires: Vec<MeshWire<L>>,
+    failure: Arc<Failure>,
+    /// Kept open for the group's lifetime, as JACCL does.
+    _side_channel: SideChannel,
+}
+
+impl<L: Link> MeshGroup<L> {
+    /// Connects rank `rank` of a mesh: `devices[wire][peer]` names the
+    /// device to reach each peer on each wire (empty for `rank`).
+    ///
+    /// Every rank must call this with the same wire count; it exchanges
+    /// queue pair addresses over `side_channel` exactly as JACCL does.
+    pub fn new<B: Backend<Link = L>>(
+        backend: &mut B,
+        rank: usize,
+        devices: &[Vec<String>],
+        mut side_channel: SideChannel,
+        classes: SizeClasses,
+    ) -> Result<Self> {
+        let size = devices.first().map_or(0, Vec::len);
+        if size > MESH_MAX_PEERS {
+            return Err(Error::Config(format!(
+                "the mesh supports up to {MESH_MAX_PEERS} peers but {size} were provided"
+            )));
+        }
+        if size < 2 || rank >= size || devices.iter().any(|names| names.len() != size) {
+            return Err(Error::Config("invalid mesh connectivity".into()));
+        }
+        let failure = Arc::new(Failure::default());
+        let layout = Layout { rank, size };
+        let mut wires = devices
+            .iter()
+            .map(|names| {
+                let conns = names
+                    .iter()
+                    .enumerate()
+                    .map(|(peer, name)| {
+                        if peer == rank {
+                            return Ok(None);
+                        }
+                        Ok(Some(Conn::new(backend.open(name)?, Arc::clone(&failure))))
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(MeshWire {
+                    layout,
+                    classes,
+                    conns,
+                    pool: Pool::default(),
+                    staging: vec![0; PIPELINE * MAX_BUFFER_SIZE / 8],
+                    wcs: Vec::with_capacity(WC_NUM),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        for wire in &mut wires {
+            wire.allocate()?;
+        }
+        for wire in &mut wires {
+            for (_, conn) in wire.peers() {
+                conn.link_mut().init()?;
+            }
+        }
+
+        // Exchange addresses; this is also a barrier before RTR/RTS.
+        let mut local = Vec::new();
+        for wire in &wires {
+            for conn in &wire.conns {
+                local.push(match conn {
+                    Some(conn) => conn.link().destination()?,
+                    None => Destination::NONE,
+                });
+            }
+        }
+        let all = side_channel.all_gather_destinations(&local)?;
+        for (w, wire) in wires.iter_mut().enumerate() {
+            for (peer, conn) in wire.peers() {
+                let remote = all[peer].get(w * size + rank).ok_or_else(|| {
+                    Error::Protocol(format!("rank {peer} sent too few destinations"))
+                })?;
+                conn.link_mut().connect(remote)?;
+            }
+        }
+        side_channel.barrier()?;
+
+        Ok(Self {
+            rank,
+            size,
+            wires,
+            failure,
+            _side_channel: side_channel,
+        })
+    }
+
+    /// This rank.
+    pub fn rank(&self) -> usize {
+        self.rank
+    }
+
+    /// Number of ranks.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// JACCL's `split_wires`: one wire below 512 KiB, all at and above.
+    fn wires_for(&self, n_bytes: usize, total: usize) -> Vec<(usize, usize)> {
+        let wires = if n_bytes >= MESH_MULTI_WIRE_MIN_BYTES {
+            self.wires.len()
+        } else {
+            1
+        };
+        split::even(total, wires)
+    }
+
+    fn run<J: Send>(
+        &mut self,
+        jobs: Vec<J>,
+        f: impl Fn(&mut MeshWire<L>, J) -> Result<()> + Sync,
+    ) -> Result<()> {
+        self.failure.check()?;
+        let jobs: Vec<_> = self.wires.iter_mut().zip(jobs).collect();
+        split::dispatch(jobs, |(wire, job)| f(wire, job))
+    }
+
+    /// Reduces `input` across ranks into `output` (same length).
+    pub fn all_reduce<T: Element>(
+        &mut self,
+        op: ReduceOp,
+        input: &[T],
+        output: &mut [T],
+    ) -> Result<()> {
+        check_len(output.len(), input.len())?;
+        self.all_reduce_io(op, Io::new(input, output))
+    }
+
+    /// Reduces `data` across ranks in place.
+    pub fn all_reduce_in_place<T: Element>(&mut self, op: ReduceOp, data: &mut [T]) -> Result<()> {
+        self.all_reduce_io(op, Io::in_place(data))
+    }
+
+    fn all_reduce_io<T: Element>(&mut self, op: ReduceOp, io: Io<'_, T>) -> Result<()> {
+        let split = self.wires_for(io.len() * mem::size_of::<T>(), io.len());
+        let size = self.size;
+        let jobs = io.split(split.iter().map(|&(_, len)| len));
+        self.run(jobs, |wire, mut io| {
+            if size > 2 && io.len() * mem::size_of::<T>() > SCATTER_GATHER_MIN_BYTES {
+                wire.all_reduce_scatter_gather(op, io)
+            } else {
+                wire.all_reduce(op, &mut io)
+            }
+        })
+    }
+
+    /// Gathers every rank's `input` into `output`, rank `r`'s at
+    /// `output[r * input.len()..]`.
+    pub fn all_gather(&mut self, input: &[u8], output: &mut [u8]) -> Result<()> {
+        let n = input.len();
+        check_len(output.len(), n * self.size)?;
+        if n == 0 {
+            return self.failure.check();
+        }
+        output[self.rank * n..][..n].copy_from_slice(input);
+        let split = self.wires_for(n, n);
+        let mut jobs: Vec<Vec<&mut [u8]>> = split
+            .iter()
+            .map(|_| Vec::with_capacity(self.size))
+            .collect();
+        for region in output.chunks_mut(n) {
+            for (job, part) in jobs
+                .iter_mut()
+                .zip(split::split_mut(region, split.iter().map(|&(_, len)| len)))
+            {
+                job.push(part);
+            }
+        }
+        self.run(jobs, |wire, mut regions| wire.all_gather(&mut regions))
+    }
+
+    /// Reduce-scatter with a sum: `input` holds `size` chunks of
+    /// `output.len()` elements; rank `r` receives the sum of every rank's
+    /// chunk `r`.
+    pub fn sum_scatter<T: Element>(&mut self, input: &[T], output: &mut [T]) -> Result<()> {
+        let count = output.len();
+        check_len(input.len(), count * self.size)?;
+        let rank = self.rank;
+        let split = self.wires_for(mem::size_of_val(output), count);
+        let jobs: Vec<_> = split
+            .iter()
+            .copied()
+            .zip(split::split_mut(output, split.iter().map(|&(_, len)| len)))
+            .collect();
+        self.run(jobs, |wire, ((offset, len), out)| {
+            let chunk = |peer: usize| &input[peer * count + offset..][..len];
+            out.copy_from_slice(chunk(rank));
+            wire.sum_scatter(ReduceOp::Sum, chunk, out)
+        })
+    }
+
+    /// Sends `data` to rank `dst`, which must [`recv`](Self::recv) the same
+    /// length.
+    pub fn send(&mut self, data: &[u8], dst: usize) -> Result<()> {
+        let split = self.wires_for(data.len(), data.len());
+        let jobs: Vec<_> = split
+            .iter()
+            .map(|&(offset, len)| &data[offset..offset + len])
+            .collect();
+        self.run(jobs, |wire, data| wire.send(data, dst))
+    }
+
+    /// Receives `out.len()` bytes from rank `src`.
+    pub fn recv(&mut self, out: &mut [u8], src: usize) -> Result<()> {
+        let split = self.wires_for(out.len(), out.len());
+        let jobs = split::split_mut(out, split.iter().map(|&(_, len)| len));
+        self.run(jobs, |wire, out| wire.recv(out, src))
+    }
+
+    /// Waits for every rank: an in-place all-sum of one byte.
+    pub fn barrier(&mut self) -> Result<()> {
+        self.all_reduce_in_place(ReduceOp::Sum, &mut [0_u8])
+    }
+}

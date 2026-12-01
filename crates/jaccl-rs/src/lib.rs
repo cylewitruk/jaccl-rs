@@ -7,6 +7,23 @@
 //! ownership; this crate adds JACCL's setup protocol, message framing and
 //! collective algorithms.
 //!
+//! # Example
+//!
+//! ```no_run
+//! use jaccl_rs::{Config, ReduceOp};
+//!
+//! # fn main() -> jaccl_rs::Result<()> {
+//! // JACCL_RANK, JACCL_IBV_DEVICES and JACCL_COORDINATOR (or the MLX_*
+//! // names), as for MLX's `jaccl` backend.
+//! let mut group = jaccl_rs::init(&Config::from_env()?)?;
+//! let mut data = vec![1.0_f32; 1024];
+//! group.all_reduce_in_place(ReduceOp::Sum, &mut data)?;
+//! let mut gathered = vec![0; 8 * group.size()];
+//! group.all_gather(&[7; 8], &mut gathered)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Wire compatibility
 //!
 //! A jaccl-rs rank can join a group with MLX/JACCL ranks. Matching JACCL:
@@ -32,13 +49,29 @@
 //! runs one scoped thread per extra wire, as JACCL's thread pool does.
 
 mod config;
+mod data;
 mod element;
 mod error;
+#[cfg(test)]
+mod fake;
+mod group;
+mod link;
+mod mesh;
+mod rdma;
+mod ring;
 mod side_channel;
+mod split;
+#[cfg(test)]
+mod tests;
 pub mod wire;
 
 pub use crate::config::{Config, Devices};
 pub use crate::element::{Bool, Dtype, Element, ReduceOp};
 pub use crate::error::{Error, Result};
+pub use crate::group::{Group, init, init_with, is_available};
+pub use crate::link::{Backend, Link};
+pub use crate::mesh::MeshGroup;
+pub use crate::rdma::{RdmaBackend, RdmaLink};
+pub use crate::ring::RingGroup;
 pub use crate::side_channel::{AllGather, SideChannel, TcpAllGather};
 pub use crate::wire::{Destination, SizeClasses};

@@ -1,0 +1,345 @@
+//! The transport abstraction the algorithms run on, and the shared
+//! connection bookkeeping: failure latching, stall detection and staging
+//! buffer ownership.
+
+use core::mem;
+use core::ops::DerefMut;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use bytemuck::Pod;
+
+use crate::error::{Error, Result};
+use crate::wire::{Destination, WorkId};
+
+/// One JACCL connection: a UC queue pair whose sends and receives complete
+/// on one completion queue.
+///
+/// [`RdmaLink`](crate::RdmaLink) is the real implementation; tests use an
+/// in-process one.
+pub trait Link: Send + Sized {
+    /// An exclusively owned, registered buffer; at least 8-byte aligned.
+    type Buf: DerefMut<Target = [u8]> + Send;
+    /// A read-only buffer that may be in several sends at once.
+    type Frozen: Clone + Send;
+
+    /// Allocates a zeroed buffer of `len` bytes usable on every link in
+    /// `links`.
+    fn alloc(links: &[&Self], len: usize) -> Result<Self::Buf>;
+    /// Makes `buf` shareable for sending.
+    fn freeze(buf: Self::Buf) -> Self::Frozen;
+    /// Recovers the buffer once no send holds it.
+    fn try_thaw(frozen: Self::Frozen) -> Result<Self::Buf, Self::Frozen>;
+
+    /// This end's address, to send to the peer.
+    fn destination(&self) -> Result<Destination>;
+    /// Brings the queue pair to INIT.
+    fn init(&mut self) -> Result<()>;
+    /// Connects to the peer at `remote` (RTR, then RTS).
+    fn connect(&mut self, remote: &Destination) -> Result<()>;
+    /// Fails if the queue pair is in an error state.
+    fn check(&self) -> Result<()>;
+
+    /// Posts a send of all of `buf`, completing with `tag`.
+    fn post_send(&mut self, buf: &Self::Frozen, tag: u64) -> Result<()>;
+    /// Posts a receive into all of `buf`, completing with `tag` and the
+    /// buffer.
+    fn post_recv(&mut self, buf: Self::Buf, tag: u64) -> Result<()>;
+    /// Polls up to `max` completions, passing each one's tag and returned
+    /// buffer (receives only) to `on_completion`. Fails if any completion
+    /// failed.
+    fn poll(
+        &mut self,
+        max: usize,
+        on_completion: impl FnMut(u64, Option<Self::Buf>),
+    ) -> Result<usize>;
+}
+
+/// Opens links by RDMA device name.
+pub trait Backend {
+    /// The link type.
+    type Link: Link;
+    /// Opens a new connection on `device`: its own context, protection
+    /// domain, completion queue and queue pair.
+    fn open(&mut self, device: &str) -> Result<Self::Link>;
+}
+
+/// A group's first failure, shared by all its connections.
+#[derive(Debug, Default)]
+pub struct Failure(OnceLock<String>);
+
+impl Failure {
+    /// Fails if a failure was recorded.
+    pub fn check(&self) -> Result<()> {
+        self.0
+            .get()
+            .map_or(Ok(()), |reason| Err(Error::Failed(reason.clone())))
+    }
+
+    /// Records `error` unless a failure was already recorded; returns it.
+    pub fn record(&self, error: Error) -> Error {
+        let _ = self.0.set(error.to_string());
+        error
+    }
+}
+
+/// Empty polls between stall checks.
+const STALL_CHECK_POLLS: u64 = 1024;
+/// Interval between queue pair queries while stalled.
+const STALL_QUERY_INTERVAL: Duration = Duration::from_millis(100);
+/// A stall at least this long is followed by a queue pair query.
+const STALL_WAKE_QUERY: Duration = Duration::from_millis(2);
+
+/// A link with JACCL's per-connection bookkeeping: errors latch the group's
+/// [`Failure`], and long runs of empty polls query the queue pair state.
+pub struct Conn<L> {
+    link: L,
+    failure: Arc<Failure>,
+    empty_polls: u64,
+    stall_start: Instant,
+    last_query: Instant,
+}
+
+impl<L: Link> Conn<L> {
+    /// Wraps `link`, reporting to `failure`.
+    pub fn new(link: L, failure: Arc<Failure>) -> Self {
+        let now = Instant::now();
+        Self {
+            link,
+            failure,
+            empty_polls: 0,
+            stall_start: now,
+            last_query: now,
+        }
+    }
+
+    /// The link.
+    pub fn link(&self) -> &L {
+        &self.link
+    }
+
+    /// The link, mutably.
+    pub fn link_mut(&mut self) -> &mut L {
+        &mut self.link
+    }
+
+    fn guard<T>(&self, result: Result<T>) -> Result<T> {
+        result.map_err(|error| self.failure.record(error))
+    }
+
+    fn post_send(&mut self, buf: &L::Frozen, tag: u64) -> Result<()> {
+        self.failure.check()?;
+        let result = self.link.post_send(buf, tag);
+        self.guard(result)
+    }
+
+    fn post_recv(&mut self, buf: L::Buf, tag: u64) -> Result<()> {
+        self.failure.check()?;
+        let result = self.link.post_recv(buf, tag);
+        self.guard(result)
+    }
+
+    fn poll(
+        &mut self,
+        max: usize,
+        on_completion: impl FnMut(u64, Option<L::Buf>),
+    ) -> Result<usize> {
+        let result = self.link.poll(max, on_completion);
+        let n = self.guard(result)?;
+        if n > 0 {
+            if self.empty_polls >= STALL_CHECK_POLLS
+                && self.stall_start.elapsed() >= STALL_WAKE_QUERY
+            {
+                self.check_link()?;
+            }
+            self.empty_polls = 0;
+        } else {
+            self.empty_polls += 1;
+            if self.empty_polls.is_multiple_of(STALL_CHECK_POLLS) {
+                self.check_stalled()?;
+            }
+        }
+        Ok(n)
+    }
+
+    fn check_stalled(&mut self) -> Result<()> {
+        self.failure.check()?;
+        let now = Instant::now();
+        if self.empty_polls == STALL_CHECK_POLLS {
+            self.stall_start = now;
+            self.last_query = now;
+        } else if now - self.last_query >= STALL_QUERY_INTERVAL {
+            self.last_query = now;
+            self.check_link()?;
+        }
+        Ok(())
+    }
+
+    fn check_link(&self) -> Result<()> {
+        let result = self.link.check();
+        self.guard(result)
+    }
+}
+
+/// Ownership state of one staging buffer.
+enum Slot<L: Link> {
+    /// Not allocated (JACCL allocates but never uses these).
+    Unused,
+    /// Owned and accessible.
+    Idle(L::Buf),
+    /// Frozen; `pending` sends have not completed.
+    Sent { buf: L::Frozen, pending: usize },
+    /// Posted as a receive.
+    Receiving,
+}
+
+/// A set of staging buffers, tracking which are owned by the hardware.
+///
+/// Posting tags carry the buffer index in their upper 32 bits and the
+/// JACCL work id in the lower, so completions find their buffer.
+pub struct Pool<L: Link> {
+    slots: Vec<Slot<L>>,
+}
+
+impl<L: Link> Default for Pool<L> {
+    fn default() -> Self {
+        Self { slots: Vec::new() }
+    }
+}
+
+impl<L: Link> Pool<L> {
+    /// Appends a buffer (or an unused slot); returns its index.
+    pub fn push(&mut self, buf: Option<L::Buf>) -> usize {
+        self.slots.push(buf.map_or(Slot::Unused, Slot::Idle));
+        self.slots.len() - 1
+    }
+
+    fn busy(id: usize) -> Error {
+        Error::Transfer(format!("staging buffer {id} is in use by the hardware"))
+    }
+
+    /// Buffer `id`'s bytes, for reading.
+    pub fn bytes(&self, id: usize) -> Result<&[u8]> {
+        match &self.slots[id] {
+            Slot::Idle(buf) => Ok(buf),
+            _ => Err(Self::busy(id)),
+        }
+    }
+
+    /// Buffer `id`'s bytes, for staging. Fails while a send or receive of
+    /// it is outstanding.
+    pub fn bytes_mut(&mut self, id: usize) -> Result<&mut [u8]> {
+        self.thaw(id)?;
+        match &mut self.slots[id] {
+            Slot::Idle(buf) => Ok(buf),
+            _ => Err(Self::busy(id)),
+        }
+    }
+
+    fn thaw(&mut self, id: usize) -> Result<()> {
+        let slot = &mut self.slots[id];
+        if let Slot::Sent { pending: 0, .. } = slot
+            && let Slot::Sent { buf, .. } = mem::replace(slot, Slot::Unused)
+        {
+            *slot = Slot::Idle(L::try_thaw(buf).map_err(|_| Self::busy(id))?);
+        }
+        Ok(())
+    }
+
+    fn tag(id: usize, work: WorkId) -> u64 {
+        (id as u64) << 32 | u64::from(work.encode())
+    }
+
+    /// Copies `src` to the start of buffer `id`.
+    pub fn stage<T: Pod>(&mut self, id: usize, src: &[T]) -> Result<()> {
+        let bytes = self.bytes_mut(id)?;
+        bytemuck::cast_slice_mut::<u8, T>(&mut bytes[..mem::size_of_val(src)]).copy_from_slice(src);
+        Ok(())
+    }
+
+    /// The first `n` elements of buffer `id`.
+    pub fn view<T: Pod>(&self, id: usize, n: usize) -> Result<&[T]> {
+        Ok(bytemuck::cast_slice(
+            &self.bytes(id)?[..n * mem::size_of::<T>()],
+        ))
+    }
+
+    /// Posts buffer `id` as a send on every connection in `targets`, each
+    /// with its work id.
+    pub fn send<'c>(
+        &mut self,
+        id: usize,
+        targets: impl IntoIterator<Item = (&'c mut Conn<L>, WorkId)>,
+    ) -> Result<()>
+    where
+        L: 'c,
+    {
+        let slot = &mut self.slots[id];
+        if let Slot::Idle(_) = slot
+            && let Slot::Idle(buf) = mem::replace(slot, Slot::Unused)
+        {
+            *slot = Slot::Sent {
+                buf: L::freeze(buf),
+                pending: 0,
+            };
+        }
+        let Slot::Sent { buf, pending } = slot else {
+            return Err(Self::busy(id));
+        };
+        for (conn, work) in targets {
+            conn.post_send(buf, Self::tag(id, work))?;
+            *pending += 1;
+        }
+        Ok(())
+    }
+
+    /// Posts buffer `id` as a receive on `conn`.
+    pub fn recv(&mut self, id: usize, conn: &mut Conn<L>, work: WorkId) -> Result<()> {
+        self.thaw(id)?;
+        let Slot::Idle(buf) = mem::replace(&mut self.slots[id], Slot::Receiving) else {
+            return Err(Self::busy(id));
+        };
+        conn.post_recv(buf, Self::tag(id, work))
+    }
+
+    /// Returns a completed request's buffer to its slot; yields its work id.
+    fn complete(&mut self, tag: u64, buf: Option<L::Buf>) -> Result<WorkId> {
+        let protocol = || Error::Transfer(format!("completion with unknown tag {tag:#x}"));
+        let id = usize::try_from(tag >> 32).map_err(|_| protocol())?;
+        #[allow(clippy::cast_possible_truncation, reason = "lower 32 bits")]
+        let work = WorkId::decode(tag as u32).ok_or_else(protocol)?;
+        let slot = self.slots.get_mut(id).ok_or_else(protocol)?;
+        match (slot, buf) {
+            (slot @ Slot::Receiving, Some(buf)) => *slot = Slot::Idle(buf),
+            (Slot::Sent { pending, .. }, None) if *pending > 0 => *pending -= 1,
+            _ => return Err(protocol()),
+        }
+        Ok(work)
+    }
+}
+
+/// Polls `conns` in order for up to `max` completions in total, returning
+/// buffers to `pool`; appends the completed work ids to `out`.
+pub fn poll<'c, L: Link + 'c>(
+    pool: &mut Pool<L>,
+    conns: impl IntoIterator<Item = &'c mut Conn<L>>,
+    max: usize,
+    out: &mut Vec<WorkId>,
+) -> Result<()> {
+    let start = out.len();
+    for conn in conns {
+        let polled = out.len() - start;
+        if polled >= max {
+            break;
+        }
+        let mut error = None;
+        conn.poll(max - polled, |tag, buf| match pool.complete(tag, buf) {
+            Ok(work) => out.push(work),
+            Err(e) => error = Some(e),
+        })?;
+        if let Some(error) = error {
+            return Err(conn.failure.record(error));
+        }
+    }
+    Ok(())
+}
