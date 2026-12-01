@@ -8,8 +8,9 @@ Wire-compatible with JACCL as shipped in MLX 0.32.5, built on
 > **Unofficial.** Not affiliated with, endorsed by or supported by Apple or the MLX project.
 
 **Status:** tested on two Thunderbolt 5 Macs, against itself and against MLX 0.32.4's JACCL
-(mesh and ring, either side as rank 0). Large messages match JACCL's throughput, and small
-messages have 3–4× lower latency than going through MLX.
+(mesh and ring, either side as rank 0). Large messages match JACCL's throughput on one and two
+links, and 4 KiB collectives take about 3× less time than through MLX; see
+[Performance](#performance).
 
 | Crate | Description |
 | ---- | ---- |
@@ -60,7 +61,46 @@ The `fake` feature provides an in-process transport for testing without RDMA har
 
 - MLX's `GroupImpl` adapter (array plumbing; MLX-side only) and group `split` (unsupported in
   JACCL too).
-- JACCL's fixed thread pool: extra wires run on scoped threads per collective.
+
+## Performance
+
+A 2-rank mesh between an M4 Max and an M4 Pro MacBook Pro (macOS 27.2.1), each Thunderbolt 5
+link at 80 Gb/s, against MLX 0.32.4's JACCL. The figures are medians of 5–200 iterations after
+3 warm-ups, from single runs; below 4 MiB, runs vary by about ±10%.
+
+**Small messages** always use one link: as in JACCL, only collectives of 512 KiB or more are
+split across links. The difference here is per-call overhead: MLX is timed from Python around
+`mx.eval`, so its figures include MLX's Python and graph-evaluation cost per call.
+
+| Collective | Size | jaccl-rs | MLX |
+| ---- | ---- | ---- | ---- |
+| `all_gather` | 4 KiB | 8.5 µs | 26.8 µs |
+| `all_gather` | 64 KiB | 24.0 µs | 36.0 µs |
+| `all_reduce` (sum, f32) | 4 KiB | 4.8 µs | 15.8 µs |
+| `all_reduce` (sum, f32) | 64 KiB | 14.0 µs | 25.9 µs |
+
+**Large messages** are split across every link. Throughput is bytes per rank over time:
+
+| Collective | Size | jaccl-rs, 1 link | MLX, 1 link | jaccl-rs, 2 links | MLX, 2 links |
+| ---- | ---- | ---- | ---- | ---- | ---- |
+| `all_gather` | 512 KiB | 5.19 GB/s | 5.15 GB/s | 7.72 GB/s | 7.97 GB/s |
+| `all_gather` | 4 MiB | 7.81 GB/s | 7.78 GB/s | 13.71 GB/s | 13.79 GB/s |
+| `all_gather` | 64 MiB | 8.20 GB/s | 8.18 GB/s | 15.62 GB/s | 15.59 GB/s |
+| `all_reduce` (sum, f32) | 512 KiB | 6.06 GB/s | 5.14 GB/s | 9.91 GB/s | 7.51 GB/s |
+| `all_reduce` (sum, f32) | 4 MiB | 8.73 GB/s | 8.43 GB/s | 15.74 GB/s | 14.96 GB/s |
+| `all_reduce` (sum, f32) | 64 MiB | 9.28 GB/s | 9.26 GB/s | 18.39 GB/s | 18.27 GB/s |
+
+A `Channel` round trip with a 16 KiB request and an 80 KiB reply takes 31.6 µs median and 42.8 µs
+at p99. That is over one link, timed from Python through `jaccl-rs-ffi`.
+
+To reproduce, run `examples/bench.rs` (or `crates/jaccl-rs/examples/mlx_bench.py` for MLX) on
+every rank, with the environment shown under [On hardware](#on-hardware). For two links:
+
+- list both devices for each peer in the devices file, so that the nth device on each side is
+  the same cable. For example:
+  `[[null, ["rdma_en1", "rdma_en3"]], [["rdma_en2", "rdma_en1"], null]]`.
+- give each link's interface an IPv4 address outside the Thunderbolt Bridge first. Without one,
+  its RDMA device publishes no IPv4-mapped GID and cannot connect.
 
 ## Requirements
 
