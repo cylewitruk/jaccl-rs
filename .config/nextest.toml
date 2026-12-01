@@ -1,0 +1,4 @@
+[profile.default]
+# Every test finishes in milliseconds; a hang (e.g. a lock-order regression)
+# fails after 30 s instead of stalling CI.
+slow-timeout = { period = "10s", terminate-after = 3 }

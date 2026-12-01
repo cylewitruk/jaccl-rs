@@ -1,0 +1,17 @@
+[package]
+name = "jaccl-rs"
+description = "Unofficial Rust-native, wire-compatible port of MLX's JACCL collectives over RDMA on Thunderbolt"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[package.metadata.docs.rs]
+targets = ["aarch64-apple-darwin"]
+
+[lints]
+workspace = true
