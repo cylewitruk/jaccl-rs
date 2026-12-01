@@ -39,8 +39,42 @@ lib.jaccl_rs_free.argtypes = [G]
 lib.jaccl_rs_last_error.restype = ctypes.c_char_p
 
 OK, INVALID, TIMEOUT, ABORTED, FAILED, BUSY = 0, -1, -2, -3, -4, -5
+WOULD_BLOCK, TRUNCATED, CLOSED = -8, -9, -10
 ABORT_CHANNEL = 1 << 1
-NAMES = {0: "OK", -1: "INVALID", -2: "TIMEOUT", -3: "ABORTED", -4: "FAILED", -5: "BUSY"}
+NAMES = {0: "OK", -1: "INVALID", -2: "TIMEOUT", -3: "ABORTED", -4: "FAILED", -5: "BUSY",
+         -8: "WOULD_BLOCK", -9: "TRUNCATED", -10: "CLOSED"}
+
+
+class ChannelOptions(ctypes.Structure):
+    _fields_ = [("size", ctypes.c_uint32), ("recv_slots", ctypes.c_uint32), ("inbox", ctypes.c_uint32),
+                ("send_slots", ctypes.c_uint32), ("max_outstanding", ctypes.c_uint32),
+                ("reserved", ctypes.c_uint32), ("max_recv_payload", ctypes.c_uint64)]
+
+
+class ChannelEvent(ctypes.Structure):
+    _fields_ = [("kind", ctypes.c_uint32), ("reserved", ctypes.c_uint32), ("ticket", ctypes.c_uint64),
+                ("tag", ctypes.c_uint64), ("len", ctypes.c_uint64)]
+
+
+C = ctypes.c_void_p
+u64p, sizep = ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_size_t)
+lib.jaccl_rs_channel_version.restype = ctypes.c_uint32
+lib.jaccl_rs_channel_open.argtypes = [ctypes.c_int32, ctypes.c_char_p, ctypes.c_char_p,
+                                      ctypes.POINTER(ChannelOptions), ctypes.c_int64, ctypes.POINTER(C)]
+lib.jaccl_rs_channel_submit.argtypes = [C, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t,
+                                        ctypes.c_int64, u64p]
+lib.jaccl_rs_channel_reply.argtypes = [C, ctypes.c_uint64, ctypes.c_uint64, ctypes.c_void_p,
+                                       ctypes.c_size_t, ctypes.c_int64]
+lib.jaccl_rs_channel_recv.argtypes = [C, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_size_t,
+                                      ctypes.c_int64, sizep, u64p]
+lib.jaccl_rs_channel_serve.argtypes = [C, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64, sizep,
+                                       u64p, u64p]
+lib.jaccl_rs_channel_poll.argtypes = [C, ctypes.POINTER(ChannelEvent), ctypes.c_uint32,
+                                      ctypes.POINTER(ctypes.c_uint32)]
+lib.jaccl_rs_channel_check.argtypes = [C]
+lib.jaccl_rs_channel_abort_handle_new.argtypes = [C]
+lib.jaccl_rs_channel_abort_handle_new.restype = ctypes.c_void_p
+lib.jaccl_rs_channel_free.argtypes = [C]
 port = base_port
 
 
@@ -208,6 +242,130 @@ def coexist():
     expect("jaccl-rs all_gather after abort and re-init", status, OK)
     lib.jaccl_rs_free(group)
     mlx_gather(40)
+
+
+REQUEST, REPLY = 16 << 10, 80 << 10
+
+
+def open_channel():
+    """Rank 0 (the requester) receives replies; rank 1 receives requests."""
+    global port
+    port += 1
+    options = ChannelOptions(size=ctypes.sizeof(ChannelOptions),
+                             max_recv_payload=REPLY if rank == 0 else REQUEST)
+    channel = C()
+    status = lib.jaccl_rs_channel_open(rank, devices, f"172.31.251.1:{port}".encode(),
+                                       ctypes.byref(options), 30_000_000_000, ctypes.byref(channel))
+    if status != OK:
+        raise SystemExit(f"channel open failed: {NAMES.get(status)} {lib.jaccl_rs_last_error().decode()}")
+    return channel
+
+
+def submit(channel, tag, data, timeout_ns=-1):
+    ticket = ctypes.c_uint64()
+    status = lib.jaccl_rs_channel_submit(channel, tag, data, len(data), timeout_ns, ctypes.byref(ticket))
+    return status, ticket.value
+
+
+def claim(channel, ticket, out, timeout_ns=-1):
+    n, tag = ctypes.c_size_t(), ctypes.c_uint64()
+    status = lib.jaccl_rs_channel_recv(channel, ticket, out, len(out), timeout_ns, ctypes.byref(n),
+                                       ctypes.byref(tag))
+    return status, n.value, tag.value
+
+
+def serve(channel, out, timeout_ns=-1):
+    n, tag, request = ctypes.c_size_t(), ctypes.c_uint64(), ctypes.c_uint64()
+    status = lib.jaccl_rs_channel_serve(channel, out, len(out), timeout_ns, ctypes.byref(n),
+                                        ctypes.byref(tag), ctypes.byref(request))
+    return status, n.value, tag.value, request.value
+
+
+def channel_basic():
+    """dmlx's phase-1.5 shape: a 16 KiB request, an 80 KiB reply, verified."""
+    channel = open_channel()
+    say(f"channel protocol {lib.jaccl_rs_channel_version()}")
+    requests = [payload(i, REQUEST) for i in range(4)]
+    replies = [payload(100 + i, REPLY) for i in range(4)]
+    buf = ctypes.create_string_buffer(REPLY)
+    times = []
+    for i in range(1000):
+        if rank == 0:
+            start = time.perf_counter()
+            status, ticket = submit(channel, i, requests[i % 4])
+            assert status == OK, NAMES.get(status)
+            status, n, tag = claim(channel, ticket, buf)
+            times.append(time.perf_counter() - start)
+            assert status == OK and tag == i and buf.raw[:n] == replies[i % 4], (NAMES.get(status), tag)
+        else:
+            status, n, tag, request = serve(channel, buf)
+            assert status == OK and request != 0 and buf.raw[:n] == requests[tag % 4], NAMES.get(status)
+            status = lib.jaccl_rs_channel_reply(channel, request, tag, replies[tag % 4], REPLY, -1)
+            assert status == OK, NAMES.get(status)
+    if rank == 0:
+        times.sort()
+        say(f"request {REQUEST} B + reply {REPLY} B round trip: median {times[len(times) // 2] * 1e6:.1f} us, "
+            f"p99 {times[int(len(times) * 0.99)] * 1e6:.1f} us (1000 verified)")
+    lib.jaccl_rs_channel_free(channel)
+
+
+def channel_interleave():
+    """Two outstanding tickets; replies in reverse order, claimed through poll."""
+    channel = open_channel()
+    buf = ctypes.create_string_buffer(REPLY)
+    if rank == 0:
+        tickets = {}
+        for stream in (0, 1):
+            status, ticket = submit(channel, stream, payload(stream, REQUEST))
+            expect(f"submit stream {stream}", status, OK)
+            tickets[ticket] = stream
+        events, count, claimed = (ChannelEvent * 4)(), ctypes.c_uint32(), []
+        while len(claimed) < 2:
+            assert lib.jaccl_rs_channel_poll(channel, events, 4, ctypes.byref(count)) == OK
+            for event in events[:count.value]:
+                status, n, tag = claim(channel, event.ticket, buf, 0)
+                ok = status == OK and buf.raw[:n] == payload(50 + tickets[event.ticket], REPLY)
+                claimed.append((tickets[event.ticket], ok))
+        say(f"replies claimed in order {[stream for stream, _ in claimed]}, all verified: {all(ok for _, ok in claimed)}")
+        if claimed != [(1, True), (0, True)]:
+            sys.exit(1)
+    else:
+        served = [serve(channel, buf) for _ in range(2)]
+        for status, _, tag, request in reversed(served):
+            expect(f"reply to stream {tag}", lib.jaccl_rs_channel_reply(
+                channel, request, tag, payload(50 + tag, REPLY), REPLY, -1), OK)
+    lib.jaccl_rs_channel_free(channel)
+
+
+def channel_abort():
+    channel = open_channel()
+    buf = ctypes.create_string_buffer(REPLY)
+    if rank == 0:
+        status, ticket = submit(channel, 0, b"no reply")
+        start = time.monotonic()
+        expect("recv woken by the peer's abort", claim(channel, ticket, buf)[0], ABORTED)
+        say(f"  after {time.monotonic() - start:.3f}s: {lib.jaccl_rs_last_error().decode()}")
+    else:
+        serve(channel, buf)
+        handle = lib.jaccl_rs_channel_abort_handle_new(channel)
+        timer = threading.Timer(0.2, lambda: lib.jaccl_rs_abort(handle, b"pro gave up"))
+        timer.start()
+        timer.join()
+        lib.jaccl_rs_abort_handle_free(handle)
+        expect("check after own abort", lib.jaccl_rs_channel_check(channel), ABORTED)
+    lib.jaccl_rs_channel_free(channel)
+
+
+def channel_close():
+    channel = open_channel()
+    buf = ctypes.create_string_buffer(REPLY)
+    if rank == 0:
+        status, ticket = submit(channel, 0, b"no reply")
+        expect("recv when the peer closes", claim(channel, ticket, buf)[0], CLOSED)
+    else:
+        serve(channel, buf)
+        time.sleep(0.2)
+    lib.jaccl_rs_channel_free(channel)
 
 
 for scenario in scenarios:

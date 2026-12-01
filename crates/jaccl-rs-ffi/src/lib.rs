@@ -35,6 +35,12 @@ pub mod status {
     pub const INTERNAL: i32 = -6;
     /// `librdma.dylib` can't be loaded.
     pub const UNAVAILABLE: i32 = -7;
+    /// Nothing could be done without waiting; nothing was accepted.
+    pub const WOULD_BLOCK: i32 = -8;
+    /// The output buffer is too small; the message stays queued.
+    pub const TRUNCATED: i32 = -9;
+    /// The peer closed the channel.
+    pub const CLOSED: i32 = -10;
 }
 
 /// `jaccl_rs_init` flag: prefer a ring (`JACCL_RS_PREFER_RING`).
@@ -77,6 +83,9 @@ impl From<Error> for Fail {
             Error::Config(_) | Error::InvalidArgument(_) => status::INVALID,
             Error::TimedOut(_) => status::TIMEOUT,
             Error::Aborted(_) => status::ABORTED,
+            Error::WouldBlock => status::WOULD_BLOCK,
+            Error::Truncated { .. } => status::TRUNCATED,
+            Error::Closed(_) => status::CLOSED,
             _ => status::FAILED,
         };
         Self::new(status, error.to_string())
@@ -631,6 +640,8 @@ pub unsafe extern "C" fn jaccl_rs_free(group: *mut jaccl_rs_group) {
 pub extern "C" fn jaccl_rs_last_error() -> *const c_char {
     LAST_ERROR.with(|last| last.borrow().as_ptr())
 }
+
+mod channel;
 
 #[cfg(test)]
 mod tests;

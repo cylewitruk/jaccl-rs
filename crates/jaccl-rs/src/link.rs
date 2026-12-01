@@ -107,23 +107,32 @@ impl<L: Link> Conn<L> {
         &mut self.link
     }
 
+    /// The fault state this connection reports to.
+    pub fn failure(&self) -> &Arc<Failure> {
+        &self.failure
+    }
+
     fn guard<T>(&self, result: Result<T>) -> Result<T> {
         result.map_err(|error| self.failure.record(error))
     }
 
-    fn post_send(&mut self, buf: &L::Frozen, tag: u64) -> Result<()> {
+    /// Posts a send of all of `buf`, latching any failure.
+    pub fn post_send(&mut self, buf: &L::Frozen, tag: u64) -> Result<()> {
         self.failure.check_deadline()?;
         let result = self.link.post_send(buf, tag);
         self.guard(result)
     }
 
-    fn post_recv(&mut self, buf: L::Buf, tag: u64) -> Result<()> {
+    /// Posts a receive into all of `buf`, latching any failure.
+    pub fn post_recv(&mut self, buf: L::Buf, tag: u64) -> Result<()> {
         self.failure.check_deadline()?;
         let result = self.link.post_recv(buf, tag);
         self.guard(result)
     }
 
-    fn poll(
+    /// Polls up to `max` completions, latching any failure; long runs of
+    /// empty polls query the queue pair state.
+    pub fn poll(
         &mut self,
         max: usize,
         on_completion: impl FnMut(u64, Option<L::Buf>),

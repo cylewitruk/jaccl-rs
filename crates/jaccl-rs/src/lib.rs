@@ -49,6 +49,7 @@
 //! runs one scoped thread per extra wire, as JACCL's thread pool does.
 
 mod cancel;
+pub mod channel;
 mod config;
 mod data;
 mod element;
@@ -67,6 +68,7 @@ mod tests;
 pub mod wire;
 
 pub use crate::cancel::AbortHandle;
+pub use crate::channel::{Channel, ChannelOptions, Event, Incoming, Received, RequestId, Ticket};
 pub use crate::config::{Config, Devices};
 pub use crate::element::{Bool, Dtype, Element, ReduceOp};
 pub use crate::error::{Error, Result};

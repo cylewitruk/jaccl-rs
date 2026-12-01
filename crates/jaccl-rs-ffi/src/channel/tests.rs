@@ -1,0 +1,310 @@
+//! The channel ABI's logic on fake channels, through the same generic
+//! functions the exported ones call.
+
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use jaccl_rs::fake::{Fabric, FakeLink};
+
+use super::*;
+use crate::tests::last_error;
+
+const DEVICES: &str = r#"[[null, "rdma_en0"], ["rdma_en0", null]]"#;
+const SECOND: i64 = 1_000_000_000;
+
+/// A connected pair of fake channel handles, rank 0 first.
+fn pair() -> (Arc<ChannelHandle<FakeLink>>, Arc<ChannelHandle<FakeLink>>) {
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let fabric = Arc::new(Fabric::default());
+    let ranks: Vec<_> = (0..2)
+        .map(|rank| {
+            let (fabric, addr) = (Arc::clone(&fabric), addr.clone());
+            thread::spawn(move || {
+                let config = Config::new(rank, Config::parse_devices(DEVICES).unwrap())
+                    .unwrap()
+                    .with_coordinator(addr)
+                    .with_setup_timeout(Some(Duration::from_secs(10)));
+                let channel =
+                    Channel::connect(&mut fabric.backend(), &config, &ChannelOptions::default())
+                        .unwrap();
+                Arc::new(ChannelHandle::new(channel))
+            })
+        })
+        .collect();
+    let mut ranks = ranks.into_iter().map(|rank| rank.join().unwrap());
+    (ranks.next().unwrap(), ranks.next().unwrap())
+}
+
+#[test]
+fn a_request_and_its_reply_through_the_abi() {
+    let (max, pro) = pair();
+    let (max, pro) = (Arc::as_ptr(&max), Arc::as_ptr(&pro));
+    let request = b"request";
+    let mut ticket = 0;
+    // SAFETY: (here and below) live handles, and buffers and out-pointers
+    // valid for the lengths given.
+    let status = unsafe { submit(max, 7, request.as_ptr().cast(), 7, 0, &raw mut ticket) };
+    assert_eq!(status, status::OK);
+
+    let mut buf = [0_u8; 64];
+    let (mut len, mut tag, mut request_id) = (0, 0, 0);
+    // SAFETY: as above.
+    let served = unsafe {
+        serve(
+            pro,
+            buf.as_mut_ptr().cast(),
+            64,
+            SECOND,
+            &raw mut len,
+            &raw mut tag,
+            &raw mut request_id,
+        )
+    };
+    assert_eq!(
+        (served, len, tag, &buf[..len]),
+        (status::OK, 7, 7, &request[..])
+    );
+
+    let mut reply = [0_u8; 4];
+    // SAFETY: as above.
+    let early = unsafe {
+        recv(
+            max,
+            ticket,
+            reply.as_mut_ptr().cast(),
+            4,
+            0,
+            &raw mut len,
+            &raw mut tag,
+        )
+    };
+    assert_eq!(early, status::WOULD_BLOCK);
+
+    let answer = b"the reply";
+    // SAFETY: as above.
+    let replied = unsafe { send(pro, request_id, 8, answer.as_ptr().cast(), 9, SECOND) };
+    assert_eq!(replied, status::OK);
+    // SAFETY: as above.
+    let short = unsafe {
+        recv(
+            max,
+            ticket,
+            reply.as_mut_ptr().cast(),
+            4,
+            SECOND,
+            &raw mut len,
+            &raw mut tag,
+        )
+    };
+    assert_eq!((short, len), (status::TRUNCATED, 9), "{}", last_error());
+    // SAFETY: as above.
+    let claimed = unsafe {
+        recv(
+            max,
+            ticket,
+            buf.as_mut_ptr().cast(),
+            64,
+            SECOND,
+            &raw mut len,
+            &raw mut tag,
+        )
+    };
+    assert_eq!(
+        (claimed, len, tag, &buf[..len]),
+        (status::OK, 9, 8, &answer[..])
+    );
+    // SAFETY: a live handle.
+    assert_eq!(unsafe { check(max) }, status::OK);
+}
+
+#[test]
+fn exchange_and_poll_through_the_abi() {
+    let (max, pro) = pair();
+    let raw_pro = Arc::as_ptr(&pro) as usize;
+    let server = thread::spawn(move || {
+        let pro = raw_pro as *const ChannelHandle<FakeLink>;
+        let mut buf = [0_u8; 16];
+        let (mut len, mut tag, mut request_id) = (0, 0, 0);
+        // SAFETY: the handle outlives the thread (joined below).
+        let served = unsafe {
+            serve(
+                pro,
+                buf.as_mut_ptr().cast(),
+                16,
+                5 * SECOND,
+                &raw mut len,
+                &raw mut tag,
+                &raw mut request_id,
+            )
+        };
+        assert_eq!(served, status::OK);
+        // SAFETY: as above.
+        unsafe { send(pro, request_id, 2, b"pong".as_ptr().cast(), 4, 5 * SECOND) }
+    });
+    let max = Arc::as_ptr(&max);
+    let mut out = [0_u8; 16];
+    let (mut ticket, mut len, mut tag) = (0, 0, 0);
+    // SAFETY: a live handle and buffers of the lengths given.
+    let exchanged = unsafe {
+        exchange(
+            max,
+            1,
+            b"ping".as_ptr().cast(),
+            4,
+            out.as_mut_ptr().cast(),
+            16,
+            5 * SECOND,
+            &raw mut ticket,
+            &raw mut len,
+            &raw mut tag,
+        )
+    };
+    assert_eq!((exchanged, &out[..len], tag), (status::OK, &b"pong"[..], 2));
+    assert_ne!(ticket, 0);
+    assert_eq!(server.join().unwrap(), status::OK);
+
+    // Three one-way messages, polled one event at a time.
+    let pro = Arc::as_ptr(&pro);
+    for tag in 1..=3 {
+        // SAFETY: as above.
+        let sent = unsafe { send(max, 0, tag, b"x".as_ptr().cast(), 1, SECOND) };
+        assert_eq!(sent, status::OK);
+    }
+    let mut seen = Vec::new();
+    while seen.len() < 3 {
+        let mut event = jaccl_rs_channel_event::default();
+        let mut count = 0;
+        // SAFETY: a live handle and room for one event.
+        let polled = unsafe { poll(pro, &raw mut event, 1, &raw mut count) };
+        assert_eq!(polled, status::OK);
+        if count == 1 {
+            assert_eq!((event.kind, event.len), (EVENT_INCOMING, 1));
+            seen.push(event.tag);
+        }
+    }
+    assert_eq!(seen, [1, 2, 3]);
+}
+
+#[test]
+fn rejects_invalid_arguments() {
+    let (max, _pro) = pair();
+    let max = Arc::as_ptr(&max);
+    let mut ticket = 0;
+    // SAFETY: NULL channels and bad arguments are rejected before use.
+    let null = unsafe { submit::<FakeLink>(ptr::null(), 0, ptr::null(), 0, 0, &raw mut ticket) };
+    assert_eq!(null, status::INVALID);
+    assert!(last_error().contains("channel is NULL"), "{}", last_error());
+    // SAFETY: as above.
+    let no_ticket = unsafe { submit(max, 0, ptr::null(), 0, 0, ptr::null_mut()) };
+    assert_eq!(no_ticket, status::INVALID);
+    let big = vec![0_u8; 1 << 17];
+    // SAFETY: as above.
+    let oversized = unsafe { send(max, 0, 0, big.as_ptr().cast(), big.len(), 0) };
+    assert_eq!(oversized, status::INVALID);
+    // SAFETY: as above.
+    let no_request = unsafe { jaccl_rs_channel_reply(ptr::null_mut(), 0, 0, ptr::null(), 0, 0) };
+    assert_eq!(no_request, status::INVALID);
+    // SAFETY: a live handle.
+    assert_eq!(unsafe { check(max) }, status::OK);
+
+    let bad_size = jaccl_rs_channel_options {
+        size: 4,
+        ..jaccl_rs_channel_options::default()
+    };
+    let mut out = ptr::dangling_mut();
+    // SAFETY: valid strings and options, and a writable `out`.
+    let opened = unsafe {
+        jaccl_rs_channel_open(
+            0,
+            c"[[null]]".as_ptr(),
+            c"127.0.0.1:1".as_ptr(),
+            &raw const bad_size,
+            0,
+            &raw mut out,
+        )
+    };
+    assert_eq!(opened, status::INVALID);
+    assert!(out.is_null());
+    assert!(last_error().contains("options size"), "{}", last_error());
+}
+
+#[test]
+fn options_read_only_their_size_until_it_matches() {
+    /// Just the leading size field, aligned like the struct, as an older,
+    /// shorter struct would start.
+    #[repr(C, align(8))]
+    struct Short(u32);
+    let short = Short(4);
+    let options = (&raw const short).cast::<jaccl_rs_channel_options>();
+    // SAFETY: only the `size` field is read before it is rejected.
+    let read = unsafe { super::options(options) };
+    std::assert_matches!(
+        read,
+        Err(Fail {
+            status: status::INVALID,
+            ..
+        })
+    );
+}
+
+#[test]
+fn exchange_posts_nothing_unless_it_can_finish() {
+    let (max, pro) = pair();
+    let (max, pro) = (Arc::as_ptr(&max), Arc::as_ptr(&pro));
+    let mut out = [0_u8; 8];
+    let (mut ticket, mut len, mut tag) = (7, 0, 0);
+    // SAFETY: a live handle; the missing `len` is rejected before posting,
+    // and the stale ticket cleared.
+    let no_len = unsafe {
+        exchange(
+            max,
+            0,
+            b"x".as_ptr().cast(),
+            1,
+            out.as_mut_ptr().cast(),
+            8,
+            SECOND,
+            &raw mut ticket,
+            ptr::null_mut(),
+            &raw mut tag,
+        )
+    };
+    assert_eq!((no_len, ticket), (status::INVALID, 0));
+    // SAFETY: as above.
+    let no_wait = unsafe {
+        exchange(
+            max,
+            0,
+            b"x".as_ptr().cast(),
+            1,
+            out.as_mut_ptr().cast(),
+            8,
+            0,
+            &raw mut ticket,
+            &raw mut len,
+            &raw mut tag,
+        )
+    };
+    assert_eq!((no_wait, ticket), (status::INVALID, 0));
+    // Nothing reached the peer.
+    let (mut request_id, mut served_len, mut served_tag) = (0, 0, 0);
+    // SAFETY: a live handle and an 8-byte buffer.
+    let served = unsafe {
+        serve(
+            pro,
+            out.as_mut_ptr().cast(),
+            8,
+            50_000_000,
+            &raw mut served_len,
+            &raw mut served_tag,
+            &raw mut request_id,
+        )
+    };
+    assert_eq!(served, status::TIMEOUT);
+}

@@ -40,7 +40,7 @@ fn pair() -> Vec<Arc<Handle<FakeLink>>> {
     ranks.into_iter().map(|rank| rank.join().unwrap()).collect()
 }
 
-fn last_error() -> String {
+pub fn last_error() -> String {
     // SAFETY: a NUL-terminated string owned by this thread.
     unsafe { CStr::from_ptr(jaccl_rs_last_error()) }
         .to_string_lossy()

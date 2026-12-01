@@ -50,6 +50,10 @@ JACCL blocks indefinitely on a missing peer. jaccl-rs adds opt-in cancellation:
 
 A failed, timed-out or aborted call poisons the group; form a new one.
 
+`Channel` is a further jaccl-rs extension: point-to-point messages between two jaccl-rs ranks, with
+requests and correlated replies, one-way messages, non-blocking submission and credit-based flow
+control. See its module docs.
+
 The `fake` feature provides an in-process transport for testing without RDMA hardware.
 
 ### Not ported

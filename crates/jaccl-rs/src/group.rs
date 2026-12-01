@@ -1,7 +1,6 @@
 //! Forming a group from a [`Config`] and running collectives on it.
 
 use core::fmt;
-use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,12 +9,14 @@ use librdma_rs::sys::LibRdma;
 use crate::cancel::{AbortHandle, Cancellable as _, Failure};
 use crate::config::Config;
 use crate::element::{Element, ReduceOp};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, during_setup};
 use crate::link::{Backend, Link};
 use crate::mesh::MeshGroup;
 use crate::rdma::{RdmaBackend, RdmaLink};
 use crate::ring::RingGroup;
-use crate::side_channel::{AbortChannel, AbortStreams, AllGather, SideChannel, TcpAllGather};
+use crate::side_channel::{
+    AbortChannel, AbortStreams, AllGather, ControlHooks, SideChannel, TcpAllGather,
+};
 use crate::wire::SizeClasses;
 
 /// A JACCL communication group: a [mesh](MeshGroup) or a [ring](RingGroup).
@@ -129,18 +130,19 @@ impl<L: Link> Group<L> {
             .setup_timeout()
             .and_then(|timeout| Instant::now().checked_add(timeout));
         let tcp = TcpAllGather::connect_until(config.rank(), config.size(), coordinator, deadline)
-            .map_err(setup_error)?;
+            .map_err(during_setup)?;
         let streams = AbortStreams::clone_from(&tcp, config.size())?;
         let side_channel = SideChannel::new(config.size(), tcp);
         let mut group =
-            Self::build(backend, config, shape, side_channel, classes).map_err(setup_error)?;
+            Self::build(backend, config, shape, side_channel, classes).map_err(during_setup)?;
         // The last exchange may have finished after the deadline.
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Err(Error::TimedOut("setup: the setup deadline passed".into()));
         }
         if config.abort_channel() {
             let channel =
-                AbortChannel::start(streams, deadline, &group.failure).map_err(setup_error)?;
+                AbortChannel::start(streams, deadline, &group.failure, ControlHooks::default())
+                    .map_err(during_setup)?;
             group.abort_channel = Some(channel);
         } else {
             streams.release()?;
@@ -317,16 +319,6 @@ impl<L: Link> fmt::Debug for Group<L> {
             .field("abort_channel", &self.abort_channel.is_some())
             .field("failure", &self.failure)
             .finish_non_exhaustive()
-    }
-}
-
-/// Reports a side channel timeout during setup as [`Error::TimedOut`].
-fn setup_error(error: Error) -> Error {
-    match error {
-        Error::SideChannel(error) if error.kind() == io::ErrorKind::TimedOut => {
-            Error::TimedOut(format!("setup: {error}"))
-        }
-        error => error,
     }
 }
 

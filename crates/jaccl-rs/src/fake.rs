@@ -15,7 +15,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -90,9 +90,16 @@ fn deliver(data: &FakeBuf, mut into: FakeBuf, tag: u64) -> Done {
 pub struct Fabric {
     endpoints: Mutex<HashMap<u32, Arc<Endpoint>>>,
     next_qpn: AtomicU32,
+    held: AtomicBool,
 }
 
 impl Fabric {
+    /// While `held`, polls on this fabric's links find nothing: completions
+    /// stay queued, so a test can build up a backlog.
+    pub fn hold_completions(&self, held: bool) {
+        self.held.store(held, Ordering::Release);
+    }
+
     /// A backend opening links on this fabric.
     pub fn backend(self: &Arc<Self>) -> FakeBackend {
         FakeBackend(Arc::clone(self))
@@ -253,6 +260,10 @@ impl Link for FakeLink {
         max: usize,
         mut on_completion: impl FnMut(u64, Option<FakeBuf>),
     ) -> Result<usize> {
+        if self.fabric.held.load(Ordering::Acquire) {
+            thread::yield_now();
+            return Ok(0);
+        }
         let done: Vec<Done> = {
             let mut state = self.ep.lock();
             let n = max.min(state.cq.len());

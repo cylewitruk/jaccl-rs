@@ -108,6 +108,11 @@ impl Failure {
         self.latch(Fault::Aborted, reason);
     }
 
+    /// Records a timeout for `reason`.
+    pub fn time_out(&self, reason: &str) {
+        self.latch(Fault::TimedOut, reason);
+    }
+
     /// Records an abort without notifying, as if the notifier had not run
     /// yet.
     #[cfg(test)]
@@ -238,10 +243,10 @@ mod tests {
     fn an_armed_deadline_clears_when_dropped() {
         let failure = Failure::default();
         {
-            let _armed = failure.arm(Some(Instant::now() + Duration::from_millis(1)));
+            let _armed = failure.arm(Some(Instant::now() + Duration::from_millis(50)));
             assert!(failure.check_deadline().is_ok());
         }
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(100));
         assert!(failure.check_deadline().is_ok());
     }
 

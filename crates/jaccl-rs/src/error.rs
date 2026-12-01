@@ -34,4 +34,26 @@ pub enum Error {
     /// The group was aborted, locally or by a peer; it is unusable.
     #[error("aborted: {0}")]
     Aborted(String),
+    /// Nothing could be done without waiting; nothing was accepted.
+    #[error("the operation would block")]
+    WouldBlock,
+    /// The buffer is too small for the message, which stays queued.
+    #[error("the message needs a {needed}-byte buffer")]
+    Truncated {
+        /// The message's length.
+        needed: usize,
+    },
+    /// The peer closed the channel.
+    #[error("closed: {0}")]
+    Closed(String),
+}
+
+/// Reports a side channel timeout during setup as [`Error::TimedOut`].
+pub fn during_setup(error: Error) -> Error {
+    match error {
+        Error::SideChannel(error) if error.kind() == io::ErrorKind::TimedOut => {
+            Error::TimedOut(format!("setup: {error}"))
+        }
+        error => error,
+    }
 }

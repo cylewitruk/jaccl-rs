@@ -7,7 +7,7 @@ use std::net::{
     Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs as _,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,9 @@ const CONNECT_ATTEMPTS: u32 = 4;
 const CONNECT_WAIT: Duration = Duration::from_millis(1000);
 /// Interval between accept attempts while a deadline is set.
 const ACCEPT_POLL: Duration = Duration::from_millis(1);
+/// Longest pause between connection attempts while a deadline is set: the
+/// deadline bounds setup, so there is no need for JACCL's long back-off.
+const CONNECT_RETRY: Duration = Duration::from_millis(50);
 
 /// Time left before `deadline`: `None` without one, an error once passed.
 fn remaining(deadline: Option<Instant>) -> io::Result<Option<Duration>> {
@@ -109,9 +112,11 @@ impl TcpAllGather {
                     return Err(error.into());
                 }
                 Err(_) => {
-                    let pause = remaining(deadline)?.map_or(wait, |left| left.min(wait));
+                    let pause = remaining(deadline)?.map_or(wait, |left| left.min(CONNECT_RETRY));
                     thread::sleep(pause);
-                    wait *= 2;
+                    // JACCL's back-off; with a deadline the retries are
+                    // short and unbounded, so it must not overflow.
+                    wait = wait.saturating_mul(2);
                     attempt += 1;
                 }
             }
@@ -373,8 +378,14 @@ const ABORT_HELLO: [u8; 8] = *b"jrsabrt\x01";
 const ABORT_FRAME: u8 = 1;
 /// Frame: the sender closed its group normally.
 const CLOSE_FRAME: u8 = 2;
+/// Frame: a credit grant, two little-endian `u64` cumulative totals.
+const CREDIT_FRAME: u8 = 3;
 /// Longest reason sent in an abort frame.
 const MAX_REASON: usize = 1024;
+/// Bound on every write to the control connection after setup (credit,
+/// abort and close frames), so a peer that stopped reading can't hang a
+/// sender or a teardown. Reads stay unbounded: watchers wait for frames.
+const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The setup connections, cloned before setup for the abort channel.
 pub struct AbortStreams {
@@ -409,13 +420,40 @@ impl AbortStreams {
     }
 }
 
+/// What a channel's owner hears from its peers besides aborts.
+#[derive(Default)]
+pub struct ControlHooks {
+    /// A peer granted credit: its cumulative `(posted, inbox)` totals.
+    pub on_credit: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
+    /// A peer closed normally.
+    pub on_close: Option<Box<dyn Fn() + Send + Sync>>,
+}
+
 /// The connections an abort channel writes to.
 struct Peers {
     streams: Vec<TcpStream>,
     closing: AtomicBool,
+    /// Serializes frames, so a credit frame never interleaves with another.
+    writer: Mutex<()>,
 }
 
 impl Peers {
+    /// Sends a credit grant to every peer.
+    fn credit(&self, posted: u64, inbox: u64) -> io::Result<()> {
+        let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.closing.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        let mut frame = [0; 17];
+        frame[0] = CREDIT_FRAME;
+        frame[1..9].copy_from_slice(&posted.to_le_bytes());
+        frame[9..].copy_from_slice(&inbox.to_le_bytes());
+        for mut stream in &self.streams {
+            stream.write_all(&frame)?;
+        }
+        Ok(())
+    }
+
     /// Sends `reason` to every peer and closes the connections.
     fn abort(&self, reason: &str) {
         if self.closing.swap(true, Ordering::AcqRel) {
@@ -437,10 +475,21 @@ impl Peers {
         }
     }
 
+    /// Sends `frame` to every peer (best effort: a peer may be gone) and
+    /// shuts the connections down. If a credit write holds the writer (its
+    /// peer may have stopped reading), the frame is skipped rather than
+    /// waited for: shutting down ends that write too, and the peer reads
+    /// the lost connection as an abort.
     fn send_and_close(&self, frame: &[u8]) {
+        let writer = match self.writer.try_lock() {
+            Ok(writer) => Some(writer),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
         for mut stream in &self.streams {
-            // Best effort: the peer may be gone.
-            let _ = stream.write_all(frame);
+            if writer.is_some() {
+                let _ = stream.write_all(frame);
+            }
             let _ = stream.shutdown(Shutdown::Both);
         }
     }
@@ -471,11 +520,13 @@ impl AbortChannel {
     /// Handshakes with every rank over `streams` (bounded by `deadline`),
     /// then watches them: a peer's abort, or a connection lost before the
     /// peer closed normally, aborts `failure`, and a fault recorded in
-    /// `failure` is sent to every peer.
+    /// `failure` is sent to every peer. Credit grants and normal closes go
+    /// to `hooks`.
     pub fn start(
         streams: AbortStreams,
         deadline: Option<Instant>,
         failure: &Arc<Failure>,
+        hooks: ControlHooks,
     ) -> Result<Self> {
         let rank = streams.rank;
         let mut tcp = TcpAllGather {
@@ -497,15 +548,19 @@ impl AbortChannel {
             ));
         }
         tcp.set_deadline(None)?;
+        for stream in &tcp.streams {
+            stream.set_write_timeout(Some(CONTROL_WRITE_TIMEOUT))?;
+        }
         let mut channel = Self {
             peers: Arc::new(Peers {
                 streams: tcp.streams,
                 closing: AtomicBool::new(false),
+                writer: Mutex::new(()),
             }),
             failure: Arc::clone(failure),
             watchers: Vec::new(),
         };
-        if let Err(error) = channel.spawn_watchers(rank) {
+        if let Err(error) = channel.spawn_watchers(rank, &Arc::new(hooks)) {
             // Peers that finished the handshake must not wait on this rank;
             // dropping the channel then joins the watchers already started.
             channel.peers.abort("its abort channel failed to start");
@@ -522,17 +577,23 @@ impl AbortChannel {
         Ok(channel)
     }
 
-    fn spawn_watchers(&mut self, rank: usize) -> io::Result<()> {
+    /// Sends a credit grant (cumulative totals) to the peers.
+    pub fn send_credit(&self, posted: u64, inbox: u64) -> io::Result<()> {
+        self.peers.credit(posted, inbox)
+    }
+
+    fn spawn_watchers(&mut self, rank: usize, hooks: &Arc<ControlHooks>) -> io::Result<()> {
         for (index, stream) in self.peers.streams.iter().enumerate() {
             let peer = if rank == 0 { index + 1 } else { 0 };
-            let (stream, peers, failure) = (
+            let (stream, peers, failure, hooks) = (
                 stream.try_clone()?,
                 Arc::clone(&self.peers),
                 Arc::clone(&self.failure),
+                Arc::clone(hooks),
             );
             let watcher = thread::Builder::new()
                 .name(format!("jaccl-rs-abort-{peer}"))
-                .spawn(move || watch(stream, peer, &peers, &failure))?;
+                .spawn(move || watch(stream, peer, &peers, &failure, &hooks))?;
             self.watchers.push(watcher);
         }
         Ok(())
@@ -554,19 +615,48 @@ impl Drop for AbortChannel {
 }
 
 /// Reads `peer`'s frames until it closes or aborts.
-fn watch(mut stream: TcpStream, peer: usize, peers: &Peers, failure: &Failure) {
-    let mut kind = [0];
-    let reason = match stream.read_exact(&mut kind) {
-        Ok(()) if kind[0] == CLOSE_FRAME => return,
-        Ok(()) if kind[0] == ABORT_FRAME => match read_reason(&mut stream) {
-            Some(reason) => format!("rank {peer} aborted: {reason}"),
-            None => format!("rank {peer} aborted"),
-        },
-        Ok(()) => format!(
-            "unexpected abort channel frame {} from rank {peer}",
-            kind[0]
-        ),
-        Err(_) => format!("lost the connection to rank {peer}"),
+fn watch(
+    mut stream: TcpStream,
+    peer: usize,
+    peers: &Peers,
+    failure: &Failure,
+    hooks: &ControlHooks,
+) {
+    let reason = loop {
+        let mut kind = [0];
+        match stream.read_exact(&mut kind) {
+            Ok(()) if kind[0] == CREDIT_FRAME => {
+                let mut totals = [0; 16];
+                if stream.read_exact(&mut totals).is_err() {
+                    break format!("lost the connection to rank {peer}");
+                }
+                let total = |at: usize| {
+                    u64::from_le_bytes(totals[at..at + 8].try_into().unwrap_or_default())
+                };
+                if let Some(on_credit) = &hooks.on_credit {
+                    on_credit(total(0), total(8));
+                }
+            }
+            Ok(()) if kind[0] == CLOSE_FRAME => {
+                if let Some(on_close) = &hooks.on_close {
+                    on_close();
+                }
+                return;
+            }
+            Ok(()) if kind[0] == ABORT_FRAME => {
+                break match read_reason(&mut stream) {
+                    Some(reason) => format!("rank {peer} aborted: {reason}"),
+                    None => format!("rank {peer} aborted"),
+                };
+            }
+            Ok(()) => {
+                break format!(
+                    "unexpected abort channel frame {} from rank {peer}",
+                    kind[0]
+                );
+            }
+            Err(_) => break format!("lost the connection to rank {peer}"),
+        }
     };
     // A connection this rank closed is not the peer's fault.
     if !peers.closing.load(Ordering::Acquire) {
@@ -618,7 +708,8 @@ mod tests {
         let results = tcp_ranks(2, |rank, tcp| {
             let failure = Arc::new(Failure::default());
             let streams = AbortStreams::clone_from(&tcp, 2).unwrap();
-            let channel = AbortChannel::start(streams, None, &failure).unwrap();
+            let channel =
+                AbortChannel::start(streams, None, &failure, ControlHooks::default()).unwrap();
             if rank == 1 {
                 // As if the process died: the connection ends without a
                 // close frame.
@@ -641,7 +732,8 @@ mod tests {
         let results = tcp_ranks(2, |rank, tcp| {
             let failure = Arc::new(Failure::default());
             let streams = AbortStreams::clone_from(&tcp, 2).unwrap();
-            let channel = AbortChannel::start(streams, None, &failure).unwrap();
+            let channel =
+                AbortChannel::start(streams, None, &failure, ControlHooks::default()).unwrap();
             if rank == 1 {
                 // The group faulted, but its notifier has not run when the
                 // group is freed.

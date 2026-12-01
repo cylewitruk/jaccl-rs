@@ -30,11 +30,39 @@ cargo build --release -p jaccl-rs-ffi    # target/release/libjaccl_rs_ffi.dylib
 - **Exact lengths.** `jaccl_rs_recv` must be given the exact length the peer sends, because
   message framing depends on it. For variable-size messages, send a fixed-size header first.
 
+## Channels
+
+`jaccl_rs_channel_*` provides point-to-point messages between two jaccl-rs ranks: requests with
+correlated replies, one-way messages and non-blocking submission, for interleaving streams.
+
+Check `jaccl_rs_channel_version() >= 1`; the ABI version stays 1. Unlike groups, channels are
+thread-safe.
+
+| Call | Use |
+| ---- | ---- |
+| `submit` | Posts a request and returns a ticket. `timeout_ns` 0 never waits (`WOULD_BLOCK`). |
+| `recv` | Claims a ticket's reply with its length. `TRUNCATED` reports the size needed and keeps it. |
+| `serve` / `reply` | The serving side: next request (or one-way message), and its answer. |
+| `send` | One-way message. |
+| `exchange` | `submit` then `recv` under one deadline, for callers with nothing to overlap. `*ticket` stays 0 unless posted. |
+| `poll` | Up to `max` unclaimed arrivals, each reported once. `CLOSED` once the peer is gone and nothing is left. |
+
+- **Slot sizes:** each rank sizes its receive slots with `max_recv_payload`, and every message
+  travels as one whole slot of the peer's. Size each side for the largest message it receives.
+- **Timeouts:** a `recv` on a posted request that times out poisons the channel. An idle `serve`,
+  or a `submit` still waiting for credit, does not.
+- **Resources:** a channel uses one queue pair, plus the always-on TCP control connection for
+  credit and aborts.
+
 ## Hardware check
 
-`examples/hardware_check.py` runs scenarios through `ctypes` on two hosts: all-gathers and
-latency, abort, timeout, `BUSY`, recreating groups, a peer process exiting, and coexisting with
-MLX's own JACCL group in one process. It also serves as a reference binding.
+`examples/hardware_check.py` runs scenarios through `ctypes` on two hosts:
+
+- **Groups:** all-gathers and latency, abort, timeout, `BUSY`, recreating groups, a peer process
+  exiting, and coexisting with MLX's own JACCL group in one process.
+- **Channels:** request/reply round trips, interleaved tickets, abort and close.
+
+It also serves as a reference binding.
 
 ## Python
 
