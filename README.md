@@ -45,15 +45,6 @@ so any length works, including beyond Thunderbolt's 16,773,120-byte message limi
 
 ## Building
 
-`librdma-rs` is a path dependency until it is published, so check it out next to this
-repository:
-
-```text
-.
-├── jaccl-rs/
-└── librdma-rs/
-```
-
 ```bash
 cargo nextest run
 ```
@@ -61,6 +52,19 @@ cargo nextest run
 Unit and property tests run the collectives across in-process ranks on fake links that enforce
 Thunderbolt's rules (sends wait for receives, matching frame counts, per-PD registration). No
 test opens an RDMA device.
+
+### Developing against a local librdma-rs
+
+`librdma-rs` comes from crates.io. To build against a local checkout instead, for example to
+change it alongside this crate, add a `.cargo/config.toml` (ignored by Git) that patches it:
+
+```toml
+[patch.crates-io]
+librdma-rs = { path = "../librdma-rs/crates/librdma-rs" }
+librdma-sys = { path = "../librdma-rs/crates/librdma-sys" }
+```
+
+Delete the file once the change is released.
 
 ### On hardware
 

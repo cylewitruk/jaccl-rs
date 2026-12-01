@@ -240,6 +240,8 @@ dependencies = [
 [[package]]
 name = "librdma-rs"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d02b7e7565892db450bfc4f781b10587fc3dfa1d05443f0ffad26b97b323f93"
 dependencies = [
  "arrayvec",
  "bitflags",
@@ -250,6 +252,8 @@ dependencies = [
 [[package]]
 name = "librdma-sys"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4b06f2558cc073d1a26ff436be0fd0d32801dab92c25f567350e9c9ccd8530"
 dependencies = [
  "libc",
  "libloading",
