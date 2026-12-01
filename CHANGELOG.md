@@ -4,6 +4,13 @@ Changes to `jaccl-rs` and `jaccl-rs-ffi`, which are released together.
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/cylewitruk/jaccl-rs/compare/v0.1.0...v0.1.1) - 2026-12-01
+
+### Added
+
+- add a point-to-point message channel with credit-based flow control
+- add cancellation, the abort channel and a C ABI crate
+
 ## [0.1.0](https://github.com/cylewitruk/jaccl-rs/releases/tag/v0.1.0) - 2026-12-01
 
 ### Added
