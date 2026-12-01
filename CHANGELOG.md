@@ -3,3 +3,22 @@
 Changes to `jaccl-rs` and `jaccl-rs-ffi`, which are released together.
 
 ## [Unreleased]
+
+## [0.1.0](https://github.com/cylewitruk/jaccl-rs/releases/tag/v0.1.0) - 2026-12-01
+
+### Added
+
+- add a point-to-point message channel with credit-based flow control
+- add cancellation, the abort channel and a C ABI crate
+- add benchmark example and MLX counterpart
+- add hardware smoke example and MLX peer script
+- port JACCL mesh and ring collectives on librdma-rs
+- add JACCL wire format, TCP side channel, config and element types
+
+### Changed
+
+- Initial commit
+
+### Fixed
+
+- address review findings in staging, ring splits, setup and init
