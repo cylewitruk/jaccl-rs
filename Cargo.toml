@@ -12,11 +12,17 @@ keywords = ["rdma", "thunderbolt", "collectives", "mlx", "macos"]
 categories = ["network-programming", "concurrency", "os::macos-apis"]
 
 [workspace.dependencies]
-# Enable with the first code that uses it (Cargo warns about unused
-# dependencies). A path dependency on a librdma-rs checkout next to this one:
-# Cargo cannot fetch SHA-256 Git repositories, and librdma-rs is not
-# published yet.
-# librdma-rs = { path = "../librdma-rs/crates/librdma-rs" }
+# A path dependency on a librdma-rs checkout next to this one: Cargo cannot
+# fetch SHA-256 Git repositories, and librdma-rs is not published yet.
+librdma-rs = { path = "../librdma-rs/crates/librdma-rs" }
+
+bytemuck = { version = "1", features = ["derive"] }
+half = { version = "2", features = ["bytemuck"] }
+libc = "0.2"
+num-complex = { version = "0.4", default-features = false, features = ["bytemuck"] }
+proptest = "1"
+serde_json = "1"
+thiserror = "2"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -10,6 +10,18 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[dependencies]
+bytemuck.workspace = true
+half.workspace = true
+libc.workspace = true
+librdma-rs.workspace = true
+num-complex.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
 [package.metadata.docs.rs]
 targets = ["aarch64-apple-darwin"]
 
