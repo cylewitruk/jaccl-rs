@@ -36,19 +36,28 @@ pub type jaccl_rs_channel = ChannelHandle;
 pub struct jaccl_rs_channel_options {
     /// `sizeof(jaccl_rs_channel_options)`.
     pub size: u32,
-    /// Receive slots this rank keeps posted (1 to 32).
+    /// Receive slots this rank keeps posted (1 to 32, at most 1,023 frames
+    /// in all).
     pub recv_slots: u32,
     /// Unsolicited messages held unclaimed at most.
     pub inbox: u32,
-    /// Sends in flight at most (1 to 32).
+    /// Segments in flight at most (1 to 32; fewer if the peer's slots would
+    /// exceed 1,023 frames).
     pub send_slots: u32,
     /// Requests awaiting replies at most.
     pub max_outstanding: u32,
     /// Reserved; zero.
     pub reserved: u32,
-    /// The largest payload this rank receives.
+    /// The largest message this rank receives.
     pub max_recv_payload: u64,
+    /// This rank's receive slot size, in whole 4 KiB frames (at most
+    /// 1,023); 0 sizes one slot to fit the largest message, up to that.
+    /// Added in channel version 2.
+    pub recv_slot_bytes: u64,
 }
+
+/// `sizeof` the version 1 options, which end before `recv_slot_bytes`.
+const OPTIONS_V1_SIZE: usize = mem::offset_of!(jaccl_rs_channel_options, recv_slot_bytes);
 
 /// The C type `jaccl_rs_channel_event`.
 #[allow(non_camel_case_types, reason = "C type name")]
@@ -155,22 +164,28 @@ unsafe fn store<T>(out: *mut T, value: T, name: &str) -> Outcome {
 /// # Safety
 ///
 /// `options` is NULL or valid for reads of its leading `size` field and,
-/// if that equals `sizeof(jaccl_rs_channel_options)`, of the whole struct.
+/// if that is the size of a known version of the struct, of that many
+/// bytes.
 unsafe fn options(options: *const jaccl_rs_channel_options) -> Outcome<ChannelOptions> {
     let mut resolved = ChannelOptions::default();
     if options.is_null() {
         return Ok(resolved);
     }
     // SAFETY: the `size` field comes first; readable (caller). Nothing
-    // beyond it is read until it matches.
+    // beyond it is read until it names a known version.
     let size = unsafe { options.cast::<u32>().read() };
-    if usize::try_from(size).ok() != Some(mem::size_of::<jaccl_rs_channel_options>()) {
+    let size = usize::try_from(size).unwrap_or(usize::MAX);
+    if size != OPTIONS_V1_SIZE && size != mem::size_of::<jaccl_rs_channel_options>() {
         return Err(Fail::invalid(format!(
             "options size {size} is not sizeof(jaccl_rs_channel_options)"
         )));
     }
-    // SAFETY: the caller's struct is ours (its size matched).
-    let given = unsafe { options.read() };
+    let mut given = jaccl_rs_channel_options::default();
+    // SAFETY: the caller's struct holds `size` readable bytes, a prefix of
+    // ours (a known version's size).
+    unsafe {
+        ptr::copy_nonoverlapping(options.cast::<u8>(), (&raw mut given).cast::<u8>(), size);
+    }
     let set = |value: u32, field: &mut usize| {
         if value != 0 {
             *field = usize::try_from(value).unwrap_or(usize::MAX);
@@ -184,10 +199,16 @@ unsafe fn options(options: *const jaccl_rs_channel_options) -> Outcome<ChannelOp
         resolved.max_recv_payload = usize::try_from(given.max_recv_payload)
             .map_err(|_| Fail::invalid("max_recv_payload is too large"))?;
     }
+    if given.recv_slot_bytes != 0 {
+        resolved.recv_slot_bytes = Some(
+            usize::try_from(given.recv_slot_bytes)
+                .map_err(|_| Fail::invalid("recv_slot_bytes is too large"))?,
+        );
+    }
     Ok(resolved)
 }
 
-/// The channel protocol version, 1 for this library.
+/// The channel protocol version, 2 for this library.
 #[unsafe(no_mangle)]
 pub extern "C" fn jaccl_rs_channel_version() -> u32 {
     u32::from(PROTOCOL_VERSION)
@@ -551,14 +572,29 @@ unsafe fn exchange<L: Link>(
         let deadline = timeout(timeout_ns).and_then(|after| Instant::now().checked_add(after));
         // SAFETY: checked above; valid and unchanged until return (caller).
         let request = unsafe { bytes(request, request_len) };
-        let posted = handle.call(|channel| channel.submit(tag, request, deadline))?;
+        let (posted, received) = handle.call(|channel| {
+            // SAFETY: checked above; valid and exclusive until return
+            // (caller).
+            unsafe { channel.exchange_raw(tag, request, out.cast(), capacity, deadline) }
+        })?;
+        // Once anything was sent, even if the exchange then failed.
         // SAFETY: as above.
         unsafe { ticket.write(posted.id()) };
-        // SAFETY: checked above; valid and exclusive until return (caller).
-        unsafe {
-            claim_reply(
-                handle, posted, out, capacity, true, deadline, len, reply_tag,
-            )
+        match received {
+            Ok(received) => {
+                // SAFETY: checked non-NULL above; writable (caller).
+                unsafe {
+                    len.write(received.len);
+                    reply_tag.write(received.tag);
+                }
+                Ok(())
+            }
+            Err(Error::Truncated { needed }) => {
+                // SAFETY: as above.
+                unsafe { len.write(needed) };
+                Err(Error::Truncated { needed }.into())
+            }
+            Err(error) => Err(error.into()),
         }
     })
 }
@@ -693,6 +729,68 @@ pub unsafe extern "C" fn jaccl_rs_channel_abort_handle_new(
 ) -> *mut jaccl_rs_abort_handle {
     // SAFETY: forwarded from the caller.
     unsafe { abort_handle_new(channel) }
+}
+
+/// # Safety
+///
+/// As [`jaccl_rs_channel_flush`].
+unsafe fn flush<L: Link>(channel: *const ChannelHandle<L>, timeout_ns: i64) -> i32 {
+    guard(|| {
+        // SAFETY: forwarded from the caller.
+        let handle = unsafe { handle(channel) }?;
+        handle.call(|channel| match Wait::of(timeout_ns) {
+            Wait::Try => channel.try_flush(),
+            Wait::Until(deadline) => channel.flush(deadline),
+        })
+    })
+}
+
+/// Waits for the channel's sends to complete; see `jaccl_rs.h`.
+///
+/// # Safety
+///
+/// `channel` is NULL or live.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jaccl_rs_channel_flush(
+    channel: *mut jaccl_rs_channel,
+    timeout_ns: i64,
+) -> i32 {
+    // SAFETY: forwarded from the caller.
+    unsafe { flush(channel, timeout_ns) }
+}
+
+/// # Safety
+///
+/// As [`jaccl_rs_channel_close`].
+unsafe fn close<L: Link>(channel: *mut ChannelHandle<L>, timeout_ns: i64) -> i32 {
+    guard(|| {
+        if channel.is_null() {
+            return Err(Fail::invalid("channel is NULL"));
+        }
+        // SAFETY: from `Box::into_raw`, freed once, with no call running
+        // (caller).
+        let ChannelHandle { channel } = *unsafe { Box::from_raw(channel) };
+        let deadline = match Wait::of(timeout_ns) {
+            Wait::Try => Some(Instant::now()),
+            Wait::Until(deadline) => deadline,
+        };
+        Ok(channel.close(deadline)?)
+    })
+}
+
+/// Closes a channel, waiting for both sides to confirm delivery, and frees
+/// it; see `jaccl_rs.h`.
+///
+/// # Safety
+///
+/// `channel` is NULL or live with no call running, not used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jaccl_rs_channel_close(
+    channel: *mut jaccl_rs_channel,
+    timeout_ns: i64,
+) -> i32 {
+    // SAFETY: forwarded from the caller.
+    unsafe { close(channel, timeout_ns) }
 }
 
 /// # Safety

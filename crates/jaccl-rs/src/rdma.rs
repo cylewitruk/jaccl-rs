@@ -184,13 +184,15 @@ impl Link for RdmaLink {
     fn poll(
         &mut self,
         max: usize,
-        mut on_completion: impl FnMut(u64, Option<RegisteredBuf>),
+        mut on_completion: impl FnMut(u64, Option<(RegisteredBuf, usize)>),
     ) -> Result<usize> {
         let mut failed: Option<(bool, String)> = None;
         let n = self.cq.poll(max, |completion| {
             let status = completion.status();
             if status.is_success() {
-                on_completion(completion.tag(), completion.into_buffers().into_one().ok());
+                let (tag, len) = (completion.tag(), completion.byte_len());
+                let buf = completion.into_buffers().into_one().ok();
+                on_completion(tag, buf.map(|buf| (buf, len)));
             } else if failed
                 .as_ref()
                 .is_none_or(|(flush, _)| *flush && !status.is_flush())

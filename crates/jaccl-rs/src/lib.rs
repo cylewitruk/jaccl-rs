@@ -46,7 +46,8 @@
 //! # Threads
 //!
 //! Collectives take `&mut self`. With several wires, a large collective
-//! runs one scoped thread per extra wire, as JACCL's thread pool does.
+//! runs each extra wire on a thread the group keeps for its lifetime, as
+//! JACCL's thread pool does.
 
 mod cancel;
 pub mod channel;

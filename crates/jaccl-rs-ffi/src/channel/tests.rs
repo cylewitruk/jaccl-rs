@@ -16,23 +16,28 @@ const SECOND: i64 = 1_000_000_000;
 
 /// A connected pair of fake channel handles, rank 0 first.
 fn pair() -> (Arc<ChannelHandle<FakeLink>>, Arc<ChannelHandle<FakeLink>>) {
+    pair_on(&Arc::new(Fabric::default()), ChannelOptions::default())
+}
+
+/// As [`pair`], on `fabric`, both ranks sized by `options`.
+fn pair_on(
+    fabric: &Arc<Fabric>,
+    options: ChannelOptions,
+) -> (Arc<ChannelHandle<FakeLink>>, Arc<ChannelHandle<FakeLink>>) {
     let addr = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .to_string();
-    let fabric = Arc::new(Fabric::default());
     let ranks: Vec<_> = (0..2)
         .map(|rank| {
-            let (fabric, addr) = (Arc::clone(&fabric), addr.clone());
+            let (fabric, addr) = (Arc::clone(fabric), addr.clone());
             thread::spawn(move || {
                 let config = Config::new(rank, Config::parse_devices(DEVICES).unwrap())
                     .unwrap()
                     .with_coordinator(addr)
                     .with_setup_timeout(Some(Duration::from_secs(10)));
-                let channel =
-                    Channel::connect(&mut fabric.backend(), &config, &ChannelOptions::default())
-                        .unwrap();
+                let channel = Channel::connect(&mut fabric.backend(), &config, &options).unwrap();
                 Arc::new(ChannelHandle::new(channel))
             })
         })
@@ -307,4 +312,64 @@ fn exchange_posts_nothing_unless_it_can_finish() {
         )
     };
     assert_eq!(served, status::TIMEOUT);
+}
+
+#[test]
+fn options_of_either_version_are_read() {
+    let given = jaccl_rs_channel_options {
+        size: u32::try_from(OPTIONS_V1_SIZE).unwrap(),
+        recv_slots: 16,
+        recv_slot_bytes: 3,
+        ..jaccl_rs_channel_options::default()
+    };
+    // SAFETY: a whole struct, of which the version 1 prefix is read.
+    let v1 = unsafe { super::options(&raw const given) }.unwrap();
+    assert_eq!((v1.recv_slots, v1.recv_slot_bytes), (16, None));
+    let given = jaccl_rs_channel_options {
+        size: u32::try_from(mem::size_of::<jaccl_rs_channel_options>()).unwrap(),
+        recv_slot_bytes: 8192,
+        ..given
+    };
+    // SAFETY: a whole struct.
+    let v2 = unsafe { super::options(&raw const given) }.unwrap();
+    assert_eq!(v2.recv_slot_bytes, Some(8192));
+}
+
+#[test]
+fn exchange_reports_its_ticket_once_anything_was_sent() {
+    let fabric = Arc::new(Fabric::default());
+    let options = ChannelOptions {
+        max_recv_payload: 1 << 20,
+        recv_slot_bytes: Some(4096),
+        recv_slots: 4,
+        send_slots: 32,
+        ..ChannelOptions::default()
+    };
+    let (max, _pro) = pair_on(&fabric, options);
+    let max = Arc::as_ptr(&max);
+    // The peer can't re-post: the request stops after four segments, and
+    // the deadline passes mid-stream.
+    fabric.hold_completions(true);
+    let request = vec![1_u8; 10 * 4096];
+    let mut out = [0_u8; 8];
+    let (mut ticket, mut len, mut tag) = (0, 0, 0);
+    // SAFETY: a live handle, and buffers and out-pointers valid for the
+    // lengths given.
+    let status = unsafe {
+        exchange(
+            max,
+            0,
+            request.as_ptr().cast(),
+            request.len(),
+            out.as_mut_ptr().cast(),
+            8,
+            50_000_000,
+            &raw mut ticket,
+            &raw mut len,
+            &raw mut tag,
+        )
+    };
+    assert_eq!(status, status::TIMEOUT);
+    assert_ne!(ticket, 0, "part of the request was sent");
+    fabric.hold_completions(false);
 }

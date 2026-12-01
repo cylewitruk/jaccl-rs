@@ -274,9 +274,42 @@ fn rejects_invalid_options() {
             max_recv_payload: 0,
             ..ChannelOptions::default()
         },
+        // 32 × 33 frames: beyond what the provider accepts posted.
+        ChannelOptions {
+            recv_slot_bytes: Some(135_168),
+            recv_slots: 32,
+            ..ChannelOptions::default()
+        },
+        // The default slot for a 16 MiB message caps at 1,023 frames: two
+        // of them exceed the limit.
+        ChannelOptions {
+            max_recv_payload: 16 << 20,
+            recv_slots: 2,
+            ..ChannelOptions::default()
+        },
+        ChannelOptions {
+            recv_slot_bytes: Some(4097),
+            ..ChannelOptions::default()
+        },
     ] {
         std::assert_matches!(options.validate(), Err(Error::InvalidArgument(_)));
     }
+}
+
+#[test]
+fn send_slots_stay_within_the_posted_frame_limit() {
+    let peer = |slot_bytes| Hello {
+        slot_bytes,
+        max_message: 1,
+        recv_slots: 1,
+        inbox: 1,
+    };
+    let options = ChannelOptions {
+        send_slots: 32,
+        ..ChannelOptions::default()
+    };
+    assert_eq!(send_slots(&options, &peer(135_168)), 31);
+    assert_eq!(send_slots(&options, &peer(69_632)), 32);
 }
 
 #[test]
@@ -357,7 +390,7 @@ fn a_quiet_receiver_still_returns_credit() {
         max.try_send(0, b"fill").unwrap();
     }
     pro.serve(&mut [0; 8], soon()).unwrap();
-    // Pro makes no further calls: its granting thread returns the entry.
+    // Pro makes no further calls: its driver thread returns the entry.
     max.send(0, b"more", soon()).unwrap();
     drop(pro);
 }
@@ -378,31 +411,21 @@ fn a_late_wait_on_a_claimed_ticket_does_not_poison() {
 }
 
 #[test]
-fn closed_is_reported_only_after_queued_completions() {
-    let roomy = ChannelOptions {
-        recv_slots: 32,
-        inbox: 32,
-        send_slots: 32,
-        ..ChannelOptions::default()
-    };
+fn closed_is_reported_only_once_every_announced_segment_arrived() {
     let fabric = Arc::new(Fabric::default());
-    let (max, pro) = pair_on(&fabric, [roomy; 2]);
-    // Sixteen send completions queue ahead of the last arrival.
+    let (max, pro) = pair_on(&fabric, [ChannelOptions::default(); 2]);
     fabric.hold_completions(true);
-    for _ in 0..16 {
-        max.try_send(0, b"x").unwrap();
-    }
     pro.try_send(9, b"last").unwrap();
-    fabric.hold_completions(false);
-    drop(pro);
+    let closer = thread::spawn(move || drop(pro));
+    // Max hears the drain, but the arrival is still queued: not closed.
     let start = Instant::now();
     while max.check().is_ok() && start.elapsed() < Duration::from_secs(5) {
-        thread::sleep(Duration::from_millis(5));
+        thread::sleep(Duration::from_millis(1));
     }
-    // The first poll handles a full batch of sends: no events, and not
-    // closed, as the arrival is still queued.
+    std::assert_matches!(max.check(), Err(Error::Closed(_)));
     let mut events = Vec::new();
     assert_eq!(max.poll(&mut events, 8).unwrap(), 0);
+    fabric.hold_completions(false);
     let error = loop {
         if let Err(error) = max.poll(&mut events, 8) {
             break error;
@@ -410,4 +433,324 @@ fn closed_is_reported_only_after_queued_completions() {
     };
     std::assert_matches!(error, Error::Closed(_));
     assert_eq!(events, [Event::Incoming { tag: 9, len: 4 }]);
+    closer.join().unwrap();
+}
+
+/// Payload bytes per segment with one-frame slots.
+const SEGMENT: usize = FRAME_SIZE - HEADER_BYTES;
+
+/// One-frame slots, so a few kilobytes span several segments.
+fn segmented(recv_slots: usize) -> ChannelOptions {
+    ChannelOptions {
+        max_recv_payload: 1 << 20,
+        recv_slot_bytes: Some(FRAME_SIZE),
+        recv_slots,
+        inbox: 4,
+        send_slots: 32,
+        max_outstanding: 4,
+    }
+}
+
+#[allow(clippy::unnecessary_wraps, reason = "the deadline parameters' type")]
+fn in_ms(ms: u64) -> Option<Instant> {
+    Some(Instant::now() + Duration::from_millis(ms))
+}
+
+#[test]
+fn messages_of_every_length_arrive_whole() {
+    let (max, pro) = pair([segmented(8); 2]);
+    for len in [
+        0,
+        1,
+        SEGMENT - 1,
+        SEGMENT,
+        SEGMENT + 1,
+        3 * SEGMENT,
+        7 * SEGMENT + 5,
+    ] {
+        let ticket = max.submit(1, &bytes(1, len), soon()).unwrap();
+        let mut buf = vec![0; len];
+        let incoming = pro.serve(&mut buf, soon()).unwrap();
+        assert_eq!((incoming.len, &buf), (len, &bytes(1, len)));
+        pro.reply(incoming.request.unwrap(), 2, &bytes(2, len), soon())
+            .unwrap();
+        let mut reply = vec![0; len];
+        let received = max.wait(ticket, &mut reply, soon()).unwrap();
+        assert_eq!((received.len, &reply), (len, &bytes(2, len)));
+    }
+}
+
+#[test]
+fn a_message_beyond_the_window_streams_to_an_idle_receiver() {
+    // Four one-frame slots: 100 segments get through only as Pro's driver
+    // answers NUDGEs, since Pro makes no call until the send returned.
+    let (max, pro) = pair([segmented(4); 2]);
+    let message = bytes(3, 100 * SEGMENT);
+    max.send(5, &message, soon()).unwrap();
+    let mut buf = vec![0; message.len()];
+    let incoming = pro.serve(&mut buf, soon()).unwrap();
+    assert_eq!(
+        (incoming.tag, incoming.len, buf),
+        (5, message.len(), message)
+    );
+}
+
+#[test]
+fn both_sides_stream_while_neither_receives() {
+    let fabric = Arc::new(Fabric::default());
+    let (max, pro) = pair_on(&fabric, [segmented(4); 2]);
+    let (max, pro) = (Arc::new(max), Arc::new(pro));
+    // The NUDGEs arrive before any completion is visible.
+    fabric.hold_completions(true);
+    let senders: Vec<_> = [(Arc::clone(&max), 1), (Arc::clone(&pro), 2)]
+        .into_iter()
+        .map(|(channel, seed)| {
+            thread::spawn(move || channel.send(0, &bytes(seed, 40 * SEGMENT), soon()))
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(20));
+    fabric.hold_completions(false);
+    for sender in senders {
+        sender.join().unwrap().unwrap();
+    }
+    for (channel, seed) in [(&max, 2), (&pro, 1)] {
+        let mut buf = vec![0; 40 * SEGMENT];
+        channel.serve(&mut buf, soon()).unwrap();
+        assert_eq!(buf, bytes(seed, 40 * SEGMENT));
+    }
+}
+
+#[test]
+fn a_try_send_short_of_credit_nudges_an_idle_receiver() {
+    let (max, pro) = pair([segmented(4); 2]);
+    let message = bytes(4, 3 * SEGMENT);
+    max.try_send(0, &message).unwrap();
+    // One credit is left and the next message needs three. Pro makes no
+    // calls: its driver answers the NUDGE.
+    let start = Instant::now();
+    loop {
+        match max.try_send(0, &message) {
+            Ok(()) => break,
+            Err(Error::WouldBlock) if start.elapsed() < Duration::from_secs(5) => {
+                thread::yield_now();
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    for _ in 0..2 {
+        let mut buf = vec![0; message.len()];
+        pro.serve(&mut buf, soon()).unwrap();
+        assert_eq!(buf, message);
+    }
+}
+
+#[test]
+fn a_try_send_beyond_the_window_is_rejected() {
+    let (max, _pro) = pair([segmented(4); 2]);
+    std::assert_matches!(
+        max.try_send(0, &bytes(0, 5 * SEGMENT)),
+        Err(Error::InvalidArgument(_))
+    );
+    assert!(max.check().is_ok());
+}
+
+#[test]
+fn unsolicited_messages_are_served_in_the_order_they_started() {
+    let (max, pro) = pair([segmented(4); 2]);
+    let max = Arc::new(max);
+    let long = bytes(1, 30 * SEGMENT);
+    let streaming = {
+        let (max, long) = (Arc::clone(&max), long.clone());
+        thread::spawn(move || max.send(1, &long, soon()))
+    };
+    thread::sleep(Duration::from_millis(1));
+    max.send(2, b"short", soon()).unwrap();
+    streaming.join().unwrap().unwrap();
+    let mut buf = vec![0; long.len()];
+    let first = pro.serve(&mut buf, soon()).unwrap();
+    let second = pro.serve(&mut buf, soon()).unwrap();
+    assert_eq!((first.tag, second.tag), (1, 2));
+}
+
+#[test]
+fn two_multi_segment_replies_reach_their_tickets() {
+    let (max, pro) = pair([segmented(16); 2]);
+    let first = max.submit(1, b"a", soon()).unwrap();
+    let second = max.submit(2, b"b", soon()).unwrap();
+    for _ in 0..2 {
+        let incoming = pro.serve(&mut [0; 8], soon()).unwrap();
+        let seed = u8::try_from(incoming.tag).unwrap();
+        pro.reply(
+            incoming.request.unwrap(),
+            incoming.tag,
+            &bytes(seed, 6 * SEGMENT),
+            soon(),
+        )
+        .unwrap();
+    }
+    for (ticket, seed) in [(second, 2), (first, 1)] {
+        let mut buf = vec![0; 6 * SEGMENT];
+        max.wait(ticket, &mut buf, soon()).unwrap();
+        assert_eq!(buf, bytes(seed, 6 * SEGMENT));
+    }
+}
+
+#[test]
+fn a_truncated_multi_segment_reply_stays_claimable() {
+    let (max, pro) = pair([segmented(8); 2]);
+    let ticket = max.submit(0, b"q", soon()).unwrap();
+    let request = pro.serve(&mut [0; 8], soon()).unwrap().request.unwrap();
+    let reply = bytes(9, 3 * SEGMENT);
+    pro.reply(request, 0, &reply, soon()).unwrap();
+    std::assert_matches!(
+        max.wait(ticket, &mut [0; 16], soon()),
+        Err(Error::Truncated { needed }) if needed == reply.len()
+    );
+    let mut buf = vec![0; reply.len()];
+    max.wait(ticket, &mut buf, soon()).unwrap();
+    assert_eq!(buf, reply);
+}
+
+#[test]
+fn an_exchange_returns_its_ticket_once_anything_was_sent() {
+    let fabric = Arc::new(Fabric::default());
+    let (max, _pro) = pair_on(&fabric, [segmented(4); 2]);
+    let request = bytes(0, 10 * SEGMENT);
+    // Before anything is sent: no ticket, nothing in doubt.
+    std::assert_matches!(
+        max.exchange(0, &request, &mut [0; 8], Some(Instant::now())),
+        Err(Error::TimedOut(_))
+    );
+    assert!(max.check().is_ok());
+    // Pro can't re-post, so the request stops after four segments and the
+    // deadline passes mid-stream.
+    fabric.hold_completions(true);
+    let (ticket, result) = max.exchange(0, &request, &mut [0; 8], in_ms(50)).unwrap();
+    assert_ne!(ticket.id(), 0);
+    std::assert_matches!(result, Err(Error::TimedOut(_)));
+    std::assert_matches!(max.check(), Err(Error::TimedOut(_)));
+    fabric.hold_completions(false);
+}
+
+#[test]
+fn closing_completes_while_the_peer_is_idle() {
+    let fabric = Arc::new(Fabric::default());
+    let (max, pro) = pair_on(&fabric, [ChannelOptions::default(); 2]);
+    // The last message's completion is visible only after the drain began.
+    fabric.hold_completions(true);
+    max.try_send(3, b"last").unwrap();
+    let release = {
+        let fabric = Arc::clone(&fabric);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            fabric.hold_completions(false);
+        })
+    };
+    max.close(soon()).unwrap();
+    release.join().unwrap();
+    let mut buf = [0; 8];
+    assert_eq!(pro.serve(&mut buf, soon()).unwrap().tag, 3);
+    std::assert_matches!(pro.serve(&mut buf, soon()), Err(Error::Closed(_)));
+}
+
+#[test]
+fn simultaneous_closes_with_traffic_both_ways() {
+    let (max, pro) = pair([segmented(4); 2]);
+    let sent = Arc::new(std::sync::Barrier::new(2));
+    let closers: Vec<_> = [(max, 1), (pro, 2)]
+        .into_iter()
+        .map(|(channel, seed)| {
+            let sent = Arc::clone(&sent);
+            thread::spawn(move || {
+                channel.send(0, &bytes(seed, 30 * SEGMENT), soon())?;
+                // Both sends are posted, with segments still in flight.
+                sent.wait();
+                channel.close(soon())
+            })
+        })
+        .collect();
+    for closer in closers {
+        closer.join().unwrap().unwrap();
+    }
+}
+
+#[test]
+fn closing_lets_the_peer_finish_a_send_short_of_credit() {
+    let fabric = Arc::new(Fabric::default());
+    let (max, pro) = pair_on(&fabric, [segmented(4); 2]);
+    // Pro's send stops after four segments: Max can't re-post yet.
+    fabric.hold_completions(true);
+    let sender = thread::spawn(move || pro.send(0, &bytes(1, 20 * SEGMENT), soon()));
+    thread::sleep(Duration::from_millis(20));
+    let release = {
+        let fabric = Arc::clone(&fabric);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            fabric.hold_completions(false);
+        })
+    };
+    // The drain keeps credit flowing, so the committed send finishes.
+    max.close(soon()).unwrap();
+    sender.join().unwrap().unwrap();
+    release.join().unwrap();
+}
+
+#[test]
+fn a_close_the_peer_never_confirms_times_out_and_aborts() {
+    let fabric = Arc::new(Fabric::default());
+    let (max, pro) = pair_on(&fabric, [ChannelOptions::default(); 2]);
+    fabric.hold_completions(true);
+    max.try_send(0, b"stuck").unwrap();
+    std::assert_matches!(max.close(in_ms(50)), Err(Error::TimedOut(_)));
+    let start = Instant::now();
+    while !matches!(pro.check(), Err(Error::Aborted(_))) {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            pro.check()
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    fabric.hold_completions(false);
+}
+
+#[test]
+fn flush_waits_for_sends_to_complete() {
+    let fabric = Arc::new(Fabric::default());
+    let (max, _pro) = pair_on(&fabric, [ChannelOptions::default(); 2]);
+    fabric.hold_completions(true);
+    max.try_send(0, b"x").unwrap();
+    std::assert_matches!(max.flush(in_ms(20)), Err(Error::TimedOut(_)));
+    assert!(max.check().is_ok(), "a flush timeout doesn't poison");
+    fabric.hold_completions(false);
+    max.flush(soon()).unwrap();
+}
+
+#[test]
+fn try_flush_reports_sends_in_flight_without_waiting() {
+    let fabric = Arc::new(Fabric::default());
+    let (max, _pro) = pair_on(&fabric, [ChannelOptions::default(); 2]);
+    max.try_flush().unwrap();
+    fabric.hold_completions(true);
+    max.try_send(0, b"x").unwrap();
+    std::assert_matches!(max.try_flush(), Err(Error::WouldBlock));
+    fabric.hold_completions(false);
+    max.flush(soon()).unwrap();
+    max.try_flush().unwrap();
+}
+
+#[test]
+fn claims_after_the_peer_closed_return_no_credit_to_it() {
+    let (max, pro) = pair([ChannelOptions::default(); 2]);
+    for tag in 0..4 {
+        max.try_send(tag, b"queued").unwrap();
+    }
+    max.close(soon()).unwrap();
+    // Each claim frees an inbox entry; granting it to the closed peer
+    // would fail and poison the channel before the rest are claimed.
+    for tag in 0..4 {
+        assert_eq!(pro.serve(&mut [0; 8], soon()).unwrap().tag, tag);
+        thread::sleep(Duration::from_millis(1));
+    }
+    std::assert_matches!(pro.serve(&mut [0; 8], soon()), Err(Error::Closed(_)));
 }

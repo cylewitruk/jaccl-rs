@@ -380,6 +380,15 @@ const ABORT_FRAME: u8 = 1;
 const CLOSE_FRAME: u8 = 2;
 /// Frame: a credit grant, two little-endian `u64` cumulative totals.
 const CREDIT_FRAME: u8 = 3;
+/// Frame (channels): the sender is short of credit at the posted total
+/// that follows, a little-endian `u64`.
+const NUDGE_FRAME: u8 = 4;
+/// Frame (channels): the sender started closing and will send no more than
+/// the segment total that follows, a little-endian `u64`.
+const DRAIN_FRAME: u8 = 5;
+/// Frame (channels): the sender received every segment the peer's drain
+/// announced.
+const DONE_FRAME: u8 = 6;
 /// Longest reason sent in an abort frame.
 const MAX_REASON: usize = 1024;
 /// Bound on every write to the control connection after setup (credit,
@@ -424,9 +433,15 @@ impl AbortStreams {
 #[derive(Default)]
 pub struct ControlHooks {
     /// A peer granted credit: its cumulative `(posted, inbox)` totals.
-    pub on_credit: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
+    pub credit: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
     /// A peer closed normally.
-    pub on_close: Option<Box<dyn Fn() + Send + Sync>>,
+    pub close: Option<Box<dyn Fn() + Send + Sync>>,
+    /// A peer is short of credit at this posted total.
+    pub nudge: Option<Box<dyn Fn(u64) + Send + Sync>>,
+    /// A peer started closing, having sent this many segments in total.
+    pub drain: Option<Box<dyn Fn(u64) + Send + Sync>>,
+    /// A peer received everything this rank's drain announced.
+    pub done: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 /// The connections an abort channel writes to.
@@ -438,16 +453,16 @@ struct Peers {
 }
 
 impl Peers {
-    /// Sends a credit grant to every peer.
-    fn credit(&self, posted: u64, inbox: u64) -> io::Result<()> {
+    /// Sends `kind` followed by `words` to every peer.
+    fn frame(&self, kind: u8, words: &[u64]) -> io::Result<()> {
         let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         if self.closing.load(Ordering::Acquire) {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        let mut frame = [0; 17];
-        frame[0] = CREDIT_FRAME;
-        frame[1..9].copy_from_slice(&posted.to_le_bytes());
-        frame[9..].copy_from_slice(&inbox.to_le_bytes());
+        let mut frame = vec![kind];
+        for word in words {
+            frame.extend_from_slice(&word.to_le_bytes());
+        }
         for mut stream in &self.streams {
             stream.write_all(&frame)?;
         }
@@ -569,9 +584,19 @@ impl AbortChannel {
         // Weak: an abort handle outliving the group must not keep its
         // connections open.
         let peers = Arc::downgrade(&channel.peers);
+        // The fault is latched at once; telling the peers writes to their
+        // sockets, which can take up to the write timeout, so it runs on its
+        // own thread rather than under whatever lock the faulting caller
+        // holds. Dropping the channel also aborts, idempotently.
         failure.on_fault(Box::new(move |reason| {
-            if let Some(peers) = Weak::upgrade(&peers) {
-                peers.abort(reason);
+            let Some(peers) = Weak::upgrade(&peers) else {
+                return;
+            };
+            let reason = reason.to_owned();
+            let notifier = thread::Builder::new().name("jaccl-rs-abort".into());
+            let notify = Arc::clone(&peers);
+            if notifier.spawn(move || notify.abort(&reason)).is_err() {
+                peers.abort("could not start the abort thread");
             }
         }));
         Ok(channel)
@@ -579,7 +604,22 @@ impl AbortChannel {
 
     /// Sends a credit grant (cumulative totals) to the peers.
     pub fn send_credit(&self, posted: u64, inbox: u64) -> io::Result<()> {
-        self.peers.credit(posted, inbox)
+        self.peers.frame(CREDIT_FRAME, &[posted, inbox])
+    }
+
+    /// Tells the peers this rank is short of credit at `posted`.
+    pub fn send_nudge(&self, posted: u64) -> io::Result<()> {
+        self.peers.frame(NUDGE_FRAME, &[posted])
+    }
+
+    /// Tells the peers this rank closes, having sent `segments` in total.
+    pub fn send_drain(&self, segments: u64) -> io::Result<()> {
+        self.peers.frame(DRAIN_FRAME, &[segments])
+    }
+
+    /// Tells the peers this rank received everything their drain announced.
+    pub fn send_done(&self) -> io::Result<()> {
+        self.peers.frame(DONE_FRAME, &[])
     }
 
     fn spawn_watchers(&mut self, rank: usize, hooks: &Arc<ControlHooks>) -> io::Result<()> {
@@ -633,13 +673,33 @@ fn watch(
                 let total = |at: usize| {
                     u64::from_le_bytes(totals[at..at + 8].try_into().unwrap_or_default())
                 };
-                if let Some(on_credit) = &hooks.on_credit {
-                    on_credit(total(0), total(8));
+                if let Some(credit) = &hooks.credit {
+                    credit(total(0), total(8));
+                }
+            }
+            Ok(()) if kind[0] == NUDGE_FRAME || kind[0] == DRAIN_FRAME => {
+                let mut word = [0; 8];
+                if stream.read_exact(&mut word).is_err() {
+                    break format!("lost the connection to rank {peer}");
+                }
+                let word = u64::from_le_bytes(word);
+                let hook = if kind[0] == NUDGE_FRAME {
+                    &hooks.nudge
+                } else {
+                    &hooks.drain
+                };
+                if let Some(hook) = hook {
+                    hook(word);
+                }
+            }
+            Ok(()) if kind[0] == DONE_FRAME => {
+                if let Some(done) = &hooks.done {
+                    done();
                 }
             }
             Ok(()) if kind[0] == CLOSE_FRAME => {
-                if let Some(on_close) = &hooks.on_close {
-                    on_close();
+                if let Some(close) = &hooks.close {
+                    close();
                 }
                 return;
             }

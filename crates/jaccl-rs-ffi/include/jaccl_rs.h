@@ -159,24 +159,29 @@ const char *jaccl_rs_last_error(void);
  *
  * Requests with correlated replies, one-way messages and non-blocking
  * submission, for interleaving several streams. Every rank must run
- * jaccl-rs (check jaccl_rs_channel_version() >= 1). A channel uses one
- * queue pair, protection domain and completion queue, plus the TCP
- * connection to rank 0 for credit and aborts (always on) and a thread that
- * sends credit grants.
+ * jaccl-rs, of the same channel version (check jaccl_rs_channel_version();
+ * version 2 rejects a version 1 peer at setup). A channel uses one queue
+ * pair, protection domain and completion queue, plus the TCP connection to
+ * rank 0 for credit, aborts and closing (always on) and a driver thread.
  *
  * Unlike groups, channels are thread-safe: one thread may wait for a reply
- * while another submits or serves. timeout_ns 0 never waits and returns
- * JACCL_RS_ERR_WOULD_BLOCK when it would have to, including while another
- * call holds the channel; negative waits indefinitely. A deadline that has
- * passed is checked before each attempt.
+ * while another submits or serves. timeout_ns 0 never waits for credit or
+ * messages and returns JACCL_RS_ERR_WOULD_BLOCK when it would have to (it
+ * may wait briefly for another call's step to finish); negative waits
+ * indefinitely. A deadline that has passed is checked before each attempt.
  *
  * Faults poison the channel as they do a group: a failed transfer, an
- * abort, or a recv (or exchange) on a submitted request timing out. A
- * submit, send, reply or serve timing out does not: nothing was accepted,
- * or nothing was waiting.
+ * abort, a recv (or exchange) on a submitted request timing out, or a
+ * submit, send or reply timing out after part of its message was sent.
+ * Timing out before anything was sent, or in an idle serve, does not.
  *
- * Every message travels as one whole receive slot of the peer; a payload
- * may be at most the peer's max_recv_payload, exactly.
+ * A message may be at most the peer's max_recv_payload, exactly. It
+ * travels as one or more segments, each one whole receive slot of the
+ * peer, and is delivered once all of them arrived. A submit, send or reply
+ * returns once its whole message is posted: with timeout_ns 0, only if all
+ * of it can be posted at once (else JACCL_RS_ERR_WOULD_BLOCK, nothing
+ * sent; JACCL_RS_ERR_INVALID if it has more segments than could ever be
+ * posted at once); otherwise streaming it as credit allows.
  */
 
 /* The channel protocol version; 0 if the library has no channels. */
@@ -184,16 +189,22 @@ uint32_t jaccl_rs_channel_version(void);
 
 typedef struct jaccl_rs_channel jaccl_rs_channel;
 
-/* Channel sizing. Set size to sizeof(jaccl_rs_channel_options); a zero
- * field takes its default. Only `size` is read until it matches. */
+/* Channel sizing. Set size to sizeof(jaccl_rs_channel_options) (or to the
+ * offset of recv_slot_bytes, the version 1 size); a zero field takes its
+ * default. Only `size` is read until it names a known version. */
 typedef struct {
     uint32_t size;
-    uint32_t recv_slots;      /* receives kept posted, 1 to 32 (default 8) */
+    uint32_t recv_slots;      /* receives kept posted, 1 to 32, at most 1,023 4 KiB frames in
+                                 all, Apple's limit (default 8) */
     uint32_t inbox;           /* unsolicited messages held unclaimed at most (4) */
-    uint32_t send_slots;      /* sends in flight at most, 1 to 32 (4) */
+    uint32_t send_slots;      /* segments in flight at most, 1 to 32 (4); fewer if the peer's
+                                 slots would exceed 1,023 frames */
     uint32_t max_outstanding; /* requests awaiting replies at most (4) */
     uint32_t reserved;        /* zero */
-    uint64_t max_recv_payload; /* largest payload this rank receives, enforced exactly (65536) */
+    uint64_t max_recv_payload; /* largest message this rank receives, enforced exactly (65536) */
+    uint64_t recv_slot_bytes;  /* receive slot size, whole 4 KiB frames up to 4,190,208 (1,023
+                                  frames); each slot carries a 64-byte header and one segment
+                                  (default: one slot fits the largest message, up to that) */
 } jaccl_rs_channel_options;
 
 #define JACCL_RS_EVENT_REPLY 1u    /* a reply can be claimed with jaccl_rs_channel_recv */
@@ -219,8 +230,8 @@ int32_t jaccl_rs_channel_open(int32_t rank, const char *devices_json, const char
 
 /*
  * Submits a request and stores its ticket in `*ticket`. Once this returns
- * JACCL_RS_OK the request is posted and `data` may be reused. Waits (up to
- * `timeout_ns`) only for credit, a send slot or room for another
+ * JACCL_RS_OK the whole request is posted and `data` may be reused. Waits
+ * (up to `timeout_ns`) for credit, send slots or room for another
  * outstanding request.
  */
 int32_t jaccl_rs_channel_submit(jaccl_rs_channel *channel, uint64_t tag, const void *data,
@@ -255,10 +266,10 @@ int32_t jaccl_rs_channel_serve(jaccl_rs_channel *channel, void *out, size_t capa
 /*
  * jaccl_rs_channel_submit then jaccl_rs_channel_recv, under one deadline
  * (`timeout_ns` must not be 0). Every argument is checked before posting.
- * `*ticket` stays 0 unless the request was posted: then a truncated reply
- * can still be claimed with jaccl_rs_channel_recv, and a timeout has
- * poisoned the channel. With `*ticket` 0 nothing was sent, so retrying is
- * safe.
+ * `*ticket` stays 0 unless any of the request was sent: then a truncated
+ * reply can still be claimed with jaccl_rs_channel_recv, and a timeout or
+ * fault has poisoned the channel. With `*ticket` 0 nothing was sent, so
+ * retrying is safe.
  */
 int32_t jaccl_rs_channel_exchange(jaccl_rs_channel *channel, uint64_t tag, const void *request,
                                   size_t request_len, void *out, size_t capacity,
@@ -267,11 +278,11 @@ int32_t jaccl_rs_channel_exchange(jaccl_rs_channel *channel, uint64_t tag, const
 
 /*
  * Makes progress without waiting and stores up to `max` events for
- * messages that arrived and are not claimed yet, each reported once;
+ * messages that arrived whole and are not claimed yet, each reported once
+ * (unsolicited ones in the order they started arriving);
  * `*count` is how many. Events that don't fit wait for the next call, and
  * claiming a message drops its event. Returns JACCL_RS_ERR_CLOSED once the
- * peer closed and nothing is left to report, and JACCL_RS_ERR_WOULD_BLOCK
- * if another call holds the channel.
+ * peer closed and nothing is left to report.
  */
 int32_t jaccl_rs_channel_poll(jaccl_rs_channel *channel, jaccl_rs_channel_event *events,
                               uint32_t max, uint32_t *count);
@@ -286,9 +297,28 @@ int32_t jaccl_rs_channel_check(const jaccl_rs_channel *channel);
 jaccl_rs_abort_handle *jaccl_rs_channel_abort_handle_new(const jaccl_rs_channel *channel);
 
 /*
- * Closes and frees a channel: the peer's pending waits end with
- * JACCL_RS_ERR_CLOSED (or JACCL_RS_ERR_ABORTED if this channel faulted).
- * No call may be running on it. NULL is ignored.
+ * Waits up to `timeout_ns` until every segment posted before the call has
+ * been sent. A timeout returns JACCL_RS_ERR_TIMEOUT without poisoning;
+ * timeout_ns 0 checks once, returning JACCL_RS_ERR_WOULD_BLOCK if sends are
+ * still in flight.
+ */
+int32_t jaccl_rs_channel_flush(jaccl_rs_channel *channel, int64_t timeout_ns);
+
+/*
+ * Closes and frees a channel. Sending stops (calls already sending
+ * finish), and both sides confirm they received everything the other sent
+ * before the queue pair goes away; the peer's pending waits then end with
+ * JACCL_RS_ERR_CLOSED once its messages are claimed. If that doesn't
+ * happen within `timeout_ns`, the peer is aborted and this returns
+ * JACCL_RS_ERR_TIMEOUT. The channel is freed either way. No call may be
+ * running on it.
+ */
+int32_t jaccl_rs_channel_close(jaccl_rs_channel *channel, int64_t timeout_ns);
+
+/*
+ * jaccl_rs_channel_close with a 1 s timeout, ignoring the result (or
+ * aborting the peer at once if this channel faulted); writing an abort to
+ * the peer may take up to 1 s more. NULL is ignored.
  */
 void jaccl_rs_channel_free(jaccl_rs_channel *channel);
 

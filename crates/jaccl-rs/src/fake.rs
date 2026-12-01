@@ -49,7 +49,8 @@ impl DerefMut for FakeBuf {
 
 enum Done {
     Send(u64),
-    Recv(u64, FakeBuf, bool),
+    /// A receive, with the bytes received (`None`: a length error).
+    Recv(u64, FakeBuf, Option<usize>),
 }
 
 struct Incoming {
@@ -82,7 +83,7 @@ fn deliver(data: &FakeBuf, mut into: FakeBuf, tag: u64) -> Done {
     if ok {
         into[..data.len()].copy_from_slice(data);
     }
-    Done::Recv(tag, into, ok)
+    Done::Recv(tag, into, ok.then_some(data.len()))
 }
 
 /// Shared registry of every fake queue pair.
@@ -258,7 +259,7 @@ impl Link for FakeLink {
     fn poll(
         &mut self,
         max: usize,
-        mut on_completion: impl FnMut(u64, Option<FakeBuf>),
+        mut on_completion: impl FnMut(u64, Option<(FakeBuf, usize)>),
     ) -> Result<usize> {
         if self.fabric.held.load(Ordering::Acquire) {
             thread::yield_now();
@@ -277,7 +278,7 @@ impl Link for FakeLink {
         for done in done {
             match done {
                 Done::Send(tag) => on_completion(tag, None),
-                Done::Recv(tag, buf, true) => on_completion(tag, Some(buf)),
+                Done::Recv(tag, buf, Some(len)) => on_completion(tag, Some((buf, len))),
                 Done::Recv(tag, ..) => {
                     return Err(Error::Transfer(format!("receive {tag:#x}: length error")));
                 }

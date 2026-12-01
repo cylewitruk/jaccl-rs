@@ -1,0 +1,222 @@
+//! Times a [`Channel`] between two hosts at dmlx's message sizes: rank 1
+//! serves, replying with as many bytes as each request's tag asks for, and
+//! rank 0 measures.
+//!
+//! ```text
+//! MLX_RANK=0 MLX_IBV_DEVICES=devices.json MLX_JACCL_COORDINATOR=10.0.0.1:12345 \
+//!     cargo run --release --example channel_bench
+//! ```
+//!
+//! `JACCL_CHANNEL_SLOTS=<rank 0>,<rank 1>` sets each rank's receive slot
+//! size in bytes (default `135168,69632`: a 1 MiB reply in 8 segments, a
+//! 132 KiB request in 2). Both ranks must agree on it.
+//! `JACCL_CHANNEL_DEPTH` sets the receive slots per rank (default 31, the
+//! most 132 KiB slots Apple's provider accepts posted at once).
+
+#![allow(clippy::cast_precision_loss, reason = "rates are only reported")]
+
+use std::env;
+use std::error::Error;
+use std::time::{Duration, Instant};
+
+use jaccl_rs::{Channel, ChannelOptions, Config, RdmaBackend};
+
+/// dmlx's largest reply and request: 2,048 rows, 4,096 dims, top-8.
+const MAX_REPLY: usize = 134_283_392;
+const MAX_REQUEST: usize = 16_908_416;
+/// A 16-row decode request and reply.
+const DECODE_REQUEST: usize = 132_224;
+const DECODE_REPLY: usize = 1_049_216;
+/// The tag of the one-way message that stops the server.
+const STOP: u64 = u64::MAX;
+
+type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+
+fn main() -> Result {
+    let config = Config::from_env()?;
+    let rank = config.rank();
+    let slots: Vec<usize> = env::var("JACCL_CHANNEL_SLOTS")
+        .unwrap_or_else(|_| "135168,69632".into())
+        .split(',')
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()?;
+    let depth = env::var("JACCL_CHANNEL_DEPTH").map_or(Ok(31), |depth| depth.parse())?;
+    let options = ChannelOptions {
+        max_recv_payload: if rank == 0 { MAX_REPLY } else { MAX_REQUEST },
+        recv_slot_bytes: Some(
+            *slots
+                .get(rank)
+                .ok_or("JACCL_CHANNEL_SLOTS needs two sizes")?,
+        ),
+        recv_slots: depth,
+        inbox: 4,
+        send_slots: 32,
+        max_outstanding: 4,
+    };
+    let channel = Channel::connect(&mut RdmaBackend::new()?, &config, &options)?;
+    if rank == 1 {
+        serve(&channel)?;
+    } else {
+        println!(
+            "slots: rank 0 {} B, rank 1 {} B, {depth} each",
+            slots[0], slots[1]
+        );
+        measure(&channel)?;
+    }
+    channel.close(Some(Instant::now() + Duration::from_secs(10)))?;
+    Ok(())
+}
+
+fn serve(channel: &Channel) -> Result {
+    let mut request = vec![0; MAX_REQUEST];
+    let reply = vec![7; MAX_REPLY];
+    loop {
+        let incoming = channel.serve(&mut request, None)?;
+        if incoming.tag == STOP {
+            return Ok(());
+        }
+        let len = usize::try_from(incoming.tag)?;
+        let id = incoming.request.ok_or("a request")?;
+        channel.reply(id, 0, &reply[..len], None)?;
+    }
+}
+
+/// Submits `request` asking for a `reply`-byte answer, and waits for it.
+fn exchange(channel: &Channel, request: &[u8], reply: usize, out: &mut [u8]) -> Result<Duration> {
+    let start = Instant::now();
+    let ticket = channel.submit(u64::try_from(reply)?, request, None)?;
+    let received = channel.wait(ticket, out, None)?;
+    if received.len != reply {
+        return Err(format!("a {}-byte reply, expected {reply}", received.len).into());
+    }
+    Ok(start.elapsed())
+}
+
+fn report(name: &str, bytes: usize, mut samples: Vec<Duration>) {
+    samples.sort();
+    let us = |d: Duration| d.as_secs_f64() * 1e6;
+    // Index at percentile `pct`.
+    let at = |pct: usize| samples[(samples.len() - 1) * pct / 100];
+    let median = at(50);
+    println!(
+        "{name:<34} p50 {:>9.1} us  p99 {:>9.1} us  min {:>9.1} us  {:>6.2} GB/s",
+        us(median),
+        us(at(99)),
+        us(samples[0]),
+        bytes as f64 / median.as_secs_f64() / 1e9
+    );
+}
+
+/// Times `iters` sequential exchanges after 5 warm-ups.
+fn sequential(
+    channel: &Channel,
+    name: &str,
+    request: usize,
+    reply: usize,
+    iters: usize,
+    buffers: (&[u8], &mut [u8]),
+) -> Result {
+    let (payload, out) = buffers;
+    let mut samples = Vec::with_capacity(iters);
+    for i in 0..iters + 5 {
+        let time = exchange(channel, &payload[..request], reply, out)?;
+        if i >= 5 {
+            samples.push(time);
+        }
+    }
+    report(name, request + reply, samples);
+    Ok(())
+}
+
+/// Two decode batches in flight: each round claims a batch's reply,
+/// "computes" for `compute`, and submits it again, as dmlx's pipeline will.
+fn pipelined(
+    channel: &Channel,
+    compute: Duration,
+    rounds: usize,
+    buffers: (&[u8], &mut [u8]),
+) -> Result {
+    let (payload, out) = buffers;
+    let request = &payload[..DECODE_REQUEST];
+    let reply = u64::try_from(DECODE_REPLY)?;
+    let mut tickets = [
+        (channel.submit(reply, request, None)?, Instant::now()),
+        (channel.submit(reply, request, None)?, Instant::now()),
+    ];
+    let mut samples = Vec::with_capacity(2 * rounds);
+    let start = Instant::now();
+    for _ in 0..rounds {
+        for (ticket, submitted) in &mut tickets {
+            channel.wait(*ticket, out, None)?;
+            samples.push(submitted.elapsed());
+            let until = Instant::now() + compute;
+            while Instant::now() < until {
+                std::hint::spin_loop();
+            }
+            *ticket = channel.submit(reply, request, None)?;
+            *submitted = Instant::now();
+        }
+    }
+    let elapsed = start.elapsed();
+    for (ticket, _) in tickets {
+        channel.wait(ticket, out, None)?;
+    }
+    report(
+        &format!("2 batches, {} us compute", compute.as_micros()),
+        DECODE_REQUEST + DECODE_REPLY,
+        samples,
+    );
+    println!(
+        "{:<34} {:.0} exchanges/s",
+        "",
+        (2 * rounds) as f64 / elapsed.as_secs_f64()
+    );
+    Ok(())
+}
+
+fn measure(channel: &Channel) -> Result {
+    let payload = vec![1; MAX_REQUEST];
+    let mut out = vec![0; MAX_REPLY];
+    sequential(
+        channel,
+        "ping 64 B / 64 B",
+        64,
+        64,
+        2000,
+        (&payload, &mut out),
+    )?;
+    sequential(
+        channel,
+        "decode 132 KiB / 1 MiB",
+        DECODE_REQUEST,
+        DECODE_REPLY,
+        1000,
+        (&payload, &mut out),
+    )?;
+    for compute in [0, 100, 300] {
+        pipelined(
+            channel,
+            Duration::from_micros(compute),
+            500,
+            (&payload, &mut out),
+        )?;
+    }
+    sequential(
+        channel,
+        "prefill request 16.9 MB / 64 B",
+        MAX_REQUEST,
+        64,
+        10,
+        (&payload, &mut out),
+    )?;
+    sequential(
+        channel,
+        "prefill reply 64 B / 134 MB",
+        64,
+        MAX_REPLY,
+        5,
+        (&payload, &mut out),
+    )?;
+    channel.send(STOP, &[], None)?;
+    Ok(())
+}

@@ -1,0 +1,920 @@
+//! The channel's state behind its lock: posting segments, reassembling
+//! messages, claims, and the closing drain's checks.
+
+use core::mem;
+use std::collections::{HashMap, VecDeque};
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use super::driver::Driver;
+use super::protocol::{self, HEADER_BYTES, Header, Kind};
+use super::{DEADLINE_PASSED, Event, Incoming, Peer, Received, RequestId, Ticket};
+use crate::error::{Error, Result};
+use crate::link::{Conn, Link};
+
+/// Tag bit marking a send completion; the rest is the slot index.
+const SEND: u64 = 1 << 63;
+/// Completions handled per progress step.
+const POLL_BATCH: usize = 16;
+/// Reassembly buffers up to this size are kept for reuse, so steady
+/// traffic doesn't page-fault fresh allocations, without one very large
+/// message pinning its buffer.
+const KEEP_BUFFER: usize = 16 << 20;
+
+/// A whole received message. `buf` may be longer than `len`.
+struct Message {
+    kind: Kind,
+    id: u64,
+    tag: u64,
+    len: usize,
+    buf: Vec<u8>,
+}
+
+/// A request's reply, by ticket.
+enum Reply {
+    /// Not started.
+    Awaiting,
+    /// Its first segment arrived (a ticket binds one message).
+    Bound,
+    Ready(Message),
+}
+
+/// An unsolicited message, in the order its first segment arrived.
+struct Unsolicited {
+    id: u64,
+    /// `None` while segments are missing.
+    message: Option<Message>,
+    /// Reported by `poll`.
+    announced: bool,
+}
+
+/// A message with segments missing.
+struct Partial {
+    kind: Kind,
+    tag: u64,
+    reply_to: u64,
+    len: usize,
+    got: Vec<bool>,
+    missing: usize,
+    buf: Vec<u8>,
+}
+
+/// A message being sent.
+pub struct Outgoing<'a> {
+    kind: Kind,
+    tag: u64,
+    reply_to: u64,
+    payload: &'a [u8],
+    segments: usize,
+    /// The next segment to post.
+    next: usize,
+    id: u64,
+    /// Committed but not fully posted after its first call.
+    streaming: bool,
+}
+
+impl Outgoing<'_> {
+    /// The message id, once committed.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Whether its first segment is posted: from then on it must be sent
+    /// whole, or the channel faults.
+    pub fn committed(&self) -> bool {
+        self.next > 0
+    }
+}
+
+/// How the two ranks sized the channel.
+pub struct Sizes {
+    /// Payload bytes per segment this rank receives and sends.
+    pub segment: usize,
+    pub peer_segment: usize,
+    pub max_message: usize,
+    pub peer_max_message: usize,
+    pub recv_slots: u64,
+    pub peer_recv_slots: u64,
+    pub inbox: usize,
+    pub send_slots: usize,
+    pub max_outstanding: usize,
+}
+
+pub struct State<L: Link> {
+    conn: Conn<L>,
+    sizes: Sizes,
+    /// Idle send slots, and how many leading bytes of each may be non-zero.
+    idle: Vec<(usize, L::Buf, usize)>,
+    /// Posted sends by slot index, with their dirty length.
+    posted: Vec<Option<(L::Frozen, usize)>>,
+    /// Receives this rank has posted, cumulatively.
+    posted_total: u64,
+    /// Inbox entries this rank has granted, cumulatively.
+    inbox_total: u64,
+    driver: Arc<Driver>,
+    /// Segments sent and completed, unsolicited messages sent, and segments
+    /// received, cumulatively.
+    sent: u64,
+    send_done: u64,
+    unsolicited_sent: u64,
+    received: u64,
+    next_id: u64,
+    /// The last message id whose first segment arrived (ids increase).
+    last_id: u64,
+    outstanding: HashMap<u64, Reply>,
+    partial: HashMap<u64, Partial>,
+    inbox: VecDeque<Unsolicited>,
+    /// Arrivals not yet reported or claimed, keyed by message id.
+    events: VecDeque<(u64, Event)>,
+    pool: Vec<Vec<u8>>,
+    /// Committed messages not fully posted.
+    streaming: usize,
+    /// Admissions stopped: the channel is closing.
+    closing: bool,
+    completions: Vec<Completion<L>>,
+}
+
+/// A polled completion: its tag, and for a receive the buffer and the bytes
+/// received.
+type Completion<L> = (u64, Option<(<L as Link>::Buf, usize)>);
+
+impl<L: Link> State<L> {
+    pub fn new(
+        conn: Conn<L>,
+        sizes: Sizes,
+        idle: Vec<(usize, L::Buf, usize)>,
+        driver: Arc<Driver>,
+    ) -> Self {
+        Self {
+            posted: (0..sizes.send_slots).map(|_| None).collect(),
+            posted_total: sizes.recv_slots,
+            inbox_total: u64::try_from(sizes.inbox).unwrap_or(u64::MAX),
+            conn,
+            sizes,
+            idle,
+            driver,
+            sent: 0,
+            send_done: 0,
+            unsolicited_sent: 0,
+            received: 0,
+            next_id: 1,
+            last_id: 0,
+            outstanding: HashMap::new(),
+            partial: HashMap::new(),
+            inbox: VecDeque::new(),
+            events: VecDeque::new(),
+            pool: Vec::new(),
+            streaming: 0,
+            closing: false,
+            completions: Vec::with_capacity(POLL_BATCH),
+        }
+    }
+
+    /// Receives this rank has posted, cumulatively.
+    pub fn posted_total(&self) -> u64 {
+        self.posted_total
+    }
+
+    /// Segments posted, and those whose send completed.
+    pub fn sends(&self) -> (u64, u64) {
+        (self.sent, self.send_done)
+    }
+
+    /// The peer closed and every segment it sent arrived: nothing more
+    /// will.
+    pub fn closed(&self, peer: &Peer) -> bool {
+        peer.drain().is_some_and(|count| self.received >= count)
+    }
+
+    /// Handles up to [`POLL_BATCH`] completions: frees sent slots, copies
+    /// received segments out and re-posts their slots.
+    pub fn progress(&mut self, peer: &Peer) -> Result<()> {
+        let mut completions = mem::take(&mut self.completions);
+        let result = self
+            .conn
+            .poll(POLL_BATCH, |tag, buf| completions.push((tag, buf)))
+            .and_then(|_| {
+                completions
+                    .drain(..)
+                    .try_for_each(|(tag, buf)| self.complete(peer, tag, buf))
+            });
+        completions.clear();
+        self.completions = completions;
+        result
+    }
+
+    fn complete(&mut self, peer: &Peer, tag: u64, received: Option<(L::Buf, usize)>) -> Result<()> {
+        let Some((buf, len)) = received else {
+            let index =
+                usize::try_from(tag & !SEND).map_err(|_| self.fault(protocol("bad send tag")))?;
+            let (frozen, dirty) = self
+                .posted
+                .get_mut(index)
+                .and_then(Option::take)
+                .ok_or_else(|| self.fault(protocol("unknown send completion")))?;
+            let buf = L::try_thaw(frozen)
+                .map_err(|_| self.fault(protocol("send buffer still shared")))?;
+            self.idle.push((index, buf, dirty));
+            self.send_done += 1;
+            return Ok(());
+        };
+        // Every segment fills its slot: anything shorter would leave stale
+        // bytes behind the header's length.
+        if len != buf.len() {
+            return Err(self.fault(protocol("a segment shorter than its slot")));
+        }
+        let header = Header::decode(&buf).map_err(|error| self.fault(error))?;
+        peer.posted.fetch_max(header.posted_total, Ordering::AcqRel);
+        peer.inbox.fetch_max(header.inbox_total, Ordering::AcqRel);
+        self.received += 1;
+        self.reassemble(&header, &buf[HEADER_BYTES..][..header.segment_len])?;
+        self.conn.post_recv(buf, tag)?;
+        self.posted_total += 1;
+        Ok(())
+    }
+
+    /// Records a protocol violation as the channel's fault (the connection
+    /// latches transport errors itself).
+    fn fault(&self, error: Error) -> Error {
+        self.conn.failure().record(error)
+    }
+
+    /// Copies one segment into its message, checking it against the
+    /// message's first segment; delivers the message once complete.
+    fn reassemble(&mut self, header: &Header, payload: &[u8]) -> Result<()> {
+        let segment = self.sizes.segment;
+        let len = header.message_len;
+        if len > self.sizes.max_message {
+            return Err(self.fault(protocol("a message beyond the announced maximum")));
+        }
+        let segments = protocol::segments(len, segment);
+        if header.index >= segments
+            || payload.len() != protocol::segment_len(len, segment, header.index)
+        {
+            return Err(self.fault(protocol("a malformed segment")));
+        }
+        let id = header.message_id;
+        let at = header.index * segment;
+        if header.index == 0 {
+            if id <= self.last_id {
+                return Err(self.fault(protocol("a reused message id")));
+            }
+            self.last_id = id;
+            self.reserve(header)?;
+            let mut buf = self.take_buffer(len);
+            buf[..payload.len()].copy_from_slice(payload);
+            if segments == 1 {
+                self.deliver(header.kind, id, header.tag, header.reply_to, len, buf);
+            } else {
+                let mut got = vec![false; segments];
+                got[0] = true;
+                let partial = Partial {
+                    kind: header.kind,
+                    tag: header.tag,
+                    reply_to: header.reply_to,
+                    len,
+                    got,
+                    missing: segments - 1,
+                    buf,
+                };
+                self.partial.insert(id, partial);
+            }
+            return Ok(());
+        }
+        let matches = self.partial.get(&id).is_some_and(|partial| {
+            partial.kind == header.kind
+                && partial.tag == header.tag
+                && partial.reply_to == header.reply_to
+                && partial.len == len
+                && !partial.got[header.index]
+        });
+        if !matches {
+            return Err(self.fault(protocol("a segment that matches no message in progress")));
+        }
+        let Some(partial) = self.partial.get_mut(&id) else {
+            return Ok(());
+        };
+        partial.buf[at..at + payload.len()].copy_from_slice(payload);
+        partial.got[header.index] = true;
+        partial.missing -= 1;
+        if partial.missing == 0
+            && let Some(partial) = self.partial.remove(&id)
+        {
+            self.deliver(
+                partial.kind,
+                id,
+                partial.tag,
+                partial.reply_to,
+                partial.len,
+                partial.buf,
+            );
+        }
+        Ok(())
+    }
+
+    /// Binds a new message's reservation: an inbox entry, or its request's
+    /// ticket (once).
+    fn reserve(&mut self, header: &Header) -> Result<()> {
+        if header.kind == Kind::Reply {
+            match self.outstanding.get_mut(&header.reply_to) {
+                Some(reply @ Reply::Awaiting) => *reply = Reply::Bound,
+                _ => return Err(self.fault(protocol("a reply to no awaiting request"))),
+            }
+        } else {
+            if self.inbox.len() >= self.sizes.inbox {
+                return Err(self.fault(protocol("the peer overran the inbox")));
+            }
+            self.inbox.push_back(Unsolicited {
+                id: header.message_id,
+                message: None,
+                announced: false,
+            });
+        }
+        Ok(())
+    }
+
+    fn deliver(&mut self, kind: Kind, id: u64, tag: u64, reply_to: u64, len: usize, buf: Vec<u8>) {
+        let message = Message {
+            kind,
+            id,
+            tag,
+            len,
+            buf,
+        };
+        if kind == Kind::Reply {
+            self.outstanding.insert(reply_to, Reply::Ready(message));
+            let ticket = Ticket(reply_to);
+            self.events
+                .push_back((id, Event::Reply { ticket, tag, len }));
+            return;
+        }
+        if let Some(entry) = self.inbox.iter_mut().find(|entry| entry.id == id) {
+            entry.message = Some(message);
+        }
+        // Reported in arrival order: a complete message waits behind an
+        // earlier partial one.
+        for entry in &mut self.inbox {
+            let Some(message) = &entry.message else {
+                break;
+            };
+            if !entry.announced {
+                entry.announced = true;
+                let event = Event::Incoming {
+                    tag: message.tag,
+                    len: message.len,
+                };
+                self.events.push_back((entry.id, event));
+            }
+        }
+    }
+
+    /// A buffer of at least `len` initialized bytes, reused if one is kept.
+    fn take_buffer(&mut self, len: usize) -> Vec<u8> {
+        let at = self
+            .pool
+            .iter()
+            .position(|buf| buf.len() >= len)
+            .or_else(|| self.pool.len().checked_sub(1));
+        let mut buf = at.map_or_default(|at| self.pool.swap_remove(at));
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        buf
+    }
+
+    fn recycle(&mut self, buf: Vec<u8>) {
+        let keep = self.sizes.inbox + self.sizes.max_outstanding;
+        if buf.capacity() <= KEEP_BUFFER && self.pool.len() < keep {
+            self.pool.push(buf);
+        }
+    }
+
+    /// A message to send, not yet committed.
+    pub fn outgoing<'a>(
+        &self,
+        kind: Kind,
+        tag: u64,
+        reply_to: u64,
+        payload: &'a [u8],
+    ) -> Outgoing<'a> {
+        Outgoing {
+            kind,
+            tag,
+            reply_to,
+            payload,
+            segments: protocol::segments(payload.len(), self.sizes.peer_segment),
+            next: 0,
+            id: 0,
+            streaming: false,
+        }
+    }
+
+    /// Commits `message` and posts its first segments: all of them when
+    /// `whole`, else as many as credit allows; returns whether all are
+    /// posted. Before the first post (the commit point) it fails with
+    /// [`Error::WouldBlock`] or a passed deadline, having reserved and
+    /// posted nothing; afterwards any failure is the channel's fault.
+    pub fn start(
+        &mut self,
+        peer: &Peer,
+        message: &mut Outgoing<'_>,
+        whole: bool,
+        deadline: Option<Instant>,
+    ) -> Result<bool> {
+        if self.closing || peer.drain().is_some() {
+            return Err(Error::Closed("the channel is closing".into()));
+        }
+        if message.payload.len() > self.sizes.peer_max_message {
+            return Err(Error::InvalidArgument(format!(
+                "a {}-byte message exceeds the peer's {}-byte limit",
+                message.payload.len(),
+                self.sizes.peer_max_message
+            )));
+        }
+        let window = usize::try_from(self.sizes.peer_recv_slots)
+            .unwrap_or(usize::MAX)
+            .min(self.sizes.send_slots);
+        if whole && message.segments > window {
+            return Err(Error::InvalidArgument(format!(
+                "a {}-segment message can't be posted at once (at most {window}): wait for it to be sent",
+                message.segments
+            )));
+        }
+        let unsolicited = message.kind != Kind::Reply;
+        if (message.kind == Kind::Request && self.outstanding.len() >= self.sizes.max_outstanding)
+            || (unsolicited && self.unsolicited_sent >= peer.inbox.load(Ordering::Acquire))
+        {
+            return Err(Error::WouldBlock);
+        }
+        let need = if whole { message.segments } else { 1 };
+        if !self.has_credit(peer, need) || self.idle.len() < need {
+            return Err(Error::WouldBlock);
+        }
+        let Some((index, mut buf, dirty)) = self.idle.pop() else {
+            return Err(Error::WouldBlock);
+        };
+        message.id = self.next_id;
+        let end = self.stage(&mut buf, dirty, message, 0);
+        // Staging a large segment takes time: never post after the
+        // deadline. The slot goes back unused (its tail is now clean).
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            self.idle.push((index, buf, end));
+            return Err(Error::TimedOut(DEADLINE_PASSED.into()));
+        }
+        self.post_staged(index, buf, end)?;
+        // Committed.
+        self.next_id += 1;
+        message.next = 1;
+        if unsolicited {
+            self.unsolicited_sent += 1;
+        }
+        if message.kind == Kind::Request {
+            self.outstanding.insert(message.id, Reply::Awaiting);
+        }
+        let done = self.pump(peer, message, deadline)?;
+        if !done {
+            message.streaming = true;
+            self.streaming += 1;
+        }
+        Ok(done)
+    }
+
+    /// Posts more of a committed message, as credit and send slots allow,
+    /// never after `deadline`; returns whether all of it is posted.
+    pub fn pump(
+        &mut self,
+        peer: &Peer,
+        message: &mut Outgoing<'_>,
+        deadline: Option<Instant>,
+    ) -> Result<bool> {
+        while message.next < message.segments {
+            if !self.has_credit(peer, 1) {
+                return Ok(false);
+            }
+            let Some((index, mut buf, dirty)) = self.idle.pop() else {
+                return Ok(false);
+            };
+            let end = self.stage(&mut buf, dirty, message, message.next);
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                // The message can't be completed in time: the caller faults
+                // the channel.
+                self.idle.push((index, buf, end));
+                return Err(Error::TimedOut(DEADLINE_PASSED.into()));
+            }
+            self.post_staged(index, buf, end)?;
+            message.next += 1;
+        }
+        if message.streaming {
+            message.streaming = false;
+            self.streaming -= 1;
+        }
+        Ok(true)
+    }
+
+    /// Whether the peer has `need` receives posted beyond those already
+    /// used; if not, asks the driver to NUDGE the peer.
+    fn has_credit(&self, peer: &Peer, need: usize) -> bool {
+        let posted = peer.posted.load(Ordering::Acquire);
+        let need = u64::try_from(need).unwrap_or(u64::MAX);
+        if posted.saturating_sub(self.sent) >= need {
+            return true;
+        }
+        self.driver.short_of_credit(posted);
+        false
+    }
+
+    /// Writes segment `index` of `message` into `buf`; returns its end.
+    fn stage(&self, buf: &mut [u8], dirty: usize, message: &Outgoing<'_>, index: usize) -> usize {
+        let segment = self.sizes.peer_segment;
+        let len = protocol::segment_len(message.payload.len(), segment, index);
+        let from = index * segment;
+        Header {
+            kind: message.kind,
+            segment_len: len,
+            index,
+            message_id: message.id,
+            reply_to: message.reply_to,
+            tag: message.tag,
+            posted_total: self.posted_total,
+            inbox_total: self.inbox_total,
+            message_len: message.payload.len(),
+        }
+        .encode(buf);
+        let end = HEADER_BYTES + len;
+        buf[HEADER_BYTES..end].copy_from_slice(&message.payload[from..from + len]);
+        if dirty > end {
+            buf[end..dirty].fill(0);
+        }
+        end
+    }
+
+    fn post_staged(&mut self, index: usize, buf: L::Buf, end: usize) -> Result<()> {
+        let frozen = L::freeze(buf);
+        let posted = self.conn.post_send(&frozen, SEND | index as u64);
+        // On failure (latched by `conn`) the buffer stays owned.
+        self.posted[index] = Some((frozen, end));
+        posted?;
+        // The header carried the current totals.
+        self.driver.carried((self.posted_total, self.inbox_total));
+        self.sent += 1;
+        Ok(())
+    }
+
+    pub fn claim_reply(&mut self, peer: &Peer, ticket: Ticket, out: Out) -> Result<Received> {
+        let received = match self.outstanding.get(&ticket.0) {
+            None => {
+                return Err(Error::InvalidArgument(format!(
+                    "unknown ticket {}",
+                    ticket.0
+                )));
+            }
+            Some(Reply::Ready(message)) => (copy_out(message, out)?, message.id),
+            Some(_) if self.closed(peer) => {
+                return Err(Error::Closed(
+                    "the peer closed the channel before replying".into(),
+                ));
+            }
+            Some(_) => return Err(Error::WouldBlock),
+        };
+        self.forget_event(received.1);
+        if let Some(Reply::Ready(message)) = self.outstanding.remove(&ticket.0) {
+            self.recycle(message.buf);
+        }
+        Ok(received.0)
+    }
+
+    pub fn claim_incoming(&mut self, peer: &Peer, out: Out) -> Result<Incoming> {
+        let Some(entry) = self.inbox.front() else {
+            return if self.closed(peer) {
+                Err(Error::Closed("the peer closed the channel".into()))
+            } else {
+                Err(Error::WouldBlock)
+            };
+        };
+        let Some(message) = &entry.message else {
+            return Err(Error::WouldBlock);
+        };
+        let Received { tag, len } = copy_out(message, out)?;
+        let id = entry.id;
+        let request = (message.kind == Kind::Request).then_some(RequestId(id));
+        self.forget_event(id);
+        if let Some(Unsolicited {
+            message: Some(message),
+            ..
+        }) = self.inbox.pop_front()
+        {
+            self.recycle(message.buf);
+        }
+        // The entry is free again.
+        self.inbox_total += 1;
+        Ok(Incoming { tag, len, request })
+    }
+
+    /// Hands out up to `max` unreported events.
+    pub fn take_events(
+        &mut self,
+        peer: &Peer,
+        events: &mut Vec<Event>,
+        max: usize,
+    ) -> Result<usize> {
+        if self.events.is_empty() && self.closed(peer) {
+            return Err(Error::Closed("the peer closed the channel".into()));
+        }
+        let n = self.events.len().min(max);
+        events.extend(self.events.drain(..n).map(|(_, event)| event));
+        Ok(n)
+    }
+
+    /// Drops message `id`'s pending event: a claimed message is no longer
+    /// news for `poll`.
+    fn forget_event(&mut self, id: u64) {
+        if let Some(at) = self.events.iter().position(|&(event, _)| event == id) {
+            self.events.remove(at);
+        }
+    }
+
+    /// Records the credit owed to the peer for the driver (due at once
+    /// when `waiting`).
+    pub fn owe(&self, waiting: bool) {
+        let halves = (
+            self.sizes.recv_slots.div_ceil(2),
+            u64::try_from(self.sizes.inbox.div_ceil(2)).unwrap_or(1),
+        );
+        self.driver
+            .owe((self.posted_total, self.inbox_total), waiting, halves);
+    }
+
+    /// Whether `ticket` is outstanding with its reply not complete.
+    pub fn awaiting(&self, ticket: Ticket) -> bool {
+        matches!(
+            self.outstanding.get(&ticket.0),
+            Some(Reply::Awaiting | Reply::Bound)
+        )
+    }
+
+    /// One step of the closing drain: stops admissions. Returns the segment
+    /// total to announce, once nothing committed is unposted (and if not
+    /// `announced` yet), and whether every segment the peer announced has
+    /// arrived, with no message left partial.
+    pub fn drain_step(&mut self, peer: &Peer, announced: bool) -> Result<(Option<u64>, bool)> {
+        self.closing = true;
+        let announce = (!announced && self.streaming == 0).then_some(self.sent);
+        let Some(count) = peer.drain() else {
+            return Ok((announce, false));
+        };
+        if self.received > count {
+            return Err(self.fault(protocol("the peer sent beyond its closing count")));
+        }
+        if self.received < count {
+            return Ok((announce, false));
+        }
+        if !self.partial.is_empty() {
+            return Err(self.fault(protocol("the peer closed with a message partly sent")));
+        }
+        Ok((announce, true))
+    }
+}
+
+fn protocol(what: &str) -> Error {
+    Error::Protocol(format!("channel: {what}"))
+}
+
+/// Where a claimed message is copied: `capacity` writable bytes at `ptr`,
+/// possibly uninitialized, exclusively the call's while it runs.
+#[derive(Clone, Copy)]
+pub struct Out {
+    ptr: *mut u8,
+    capacity: usize,
+}
+
+impl Out {
+    pub fn of(buf: &mut [u8]) -> Self {
+        Self {
+            ptr: buf.as_mut_ptr(),
+            capacity: buf.len(),
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `ptr` is valid for writes of `capacity` bytes, and nothing else
+    /// accesses them, while the `Out` is used.
+    pub unsafe fn raw(ptr: *mut u8, capacity: usize) -> Self {
+        Self { ptr, capacity }
+    }
+}
+
+/// Copies `message`'s payload into `out`, or fails with
+/// [`Error::Truncated`].
+fn copy_out(message: &Message, out: Out) -> Result<Received> {
+    let len = message.len;
+    if len > out.capacity {
+        return Err(Error::Truncated { needed: len });
+    }
+    // SAFETY: `out` holds `capacity >= len` writable bytes (its invariant),
+    // which can't overlap the channel's own copy of the payload.
+    unsafe { ptr::copy_nonoverlapping(message.buf.as_ptr(), out.ptr, len) };
+    Ok(Received {
+        tag: message.tag,
+        len,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::protocol::Hello;
+    use super::*;
+    use crate::cancel::Failure;
+    use crate::fake::{Fabric, FakeLink};
+    use crate::link::Backend as _;
+    use crate::wire::FRAME_SIZE;
+
+    const SEGMENT: usize = FRAME_SIZE - HEADER_BYTES;
+
+    /// A state over an unconnected fake link: reassembly never touches it.
+    fn state() -> (State<FakeLink>, Peer) {
+        let link = Arc::new(Fabric::default()).backend().open("x").unwrap();
+        let conn = Conn::new(link, Arc::new(Failure::default()));
+        let sizes = Sizes {
+            segment: SEGMENT,
+            peer_segment: SEGMENT,
+            max_message: 16 * SEGMENT,
+            peer_max_message: 16 * SEGMENT,
+            recv_slots: 8,
+            peer_recv_slots: 8,
+            inbox: 4,
+            send_slots: 4,
+            max_outstanding: 4,
+        };
+        let state = State::new(conn, sizes, Vec::new(), Arc::new(Driver::new((8, 4))));
+        let peer = Peer::new(&Hello {
+            slot_bytes: FRAME_SIZE,
+            max_message: 16 * SEGMENT,
+            recv_slots: 8,
+            inbox: 4,
+        });
+        (state, peer)
+    }
+
+    fn header(kind: Kind, id: u64, reply_to: u64, len: usize, index: usize) -> Header {
+        Header {
+            kind,
+            segment_len: protocol::segment_len(len, SEGMENT, index),
+            index,
+            message_id: id,
+            reply_to,
+            tag: 0,
+            posted_total: 0,
+            inbox_total: 0,
+            message_len: len,
+        }
+    }
+
+    /// Feeds one segment of an all-`seed` message.
+    fn feed(state: &mut State<FakeLink>, header: &Header, seed: u8) -> Result<()> {
+        state.received += 1;
+        state.reassemble(header, &vec![seed; header.segment_len])
+    }
+
+    fn faults(state: &mut State<FakeLink>, header: &Header) {
+        std::assert_matches!(feed(state, header, 0), Err(Error::Protocol(_)));
+        std::assert_matches!(state.conn.failure().check(), Err(Error::Failed(_)));
+    }
+
+    #[test]
+    fn a_segment_shorter_than_its_slot_faults() {
+        let (mut state, peer) = state();
+        let mut buf = FakeLink::alloc(&[state.conn.link()], FRAME_SIZE).unwrap();
+        header(Kind::OneWay, 1, 0, 1, 0).encode(&mut buf);
+        let result = state.complete(&peer, 0, Some((buf, FRAME_SIZE - 1)));
+        std::assert_matches!(result, Err(Error::Protocol(_)));
+        std::assert_matches!(state.conn.failure().check(), Err(Error::Failed(_)));
+    }
+
+    #[test]
+    fn a_repeated_segment_faults() {
+        let (mut state, _) = state();
+        let first = header(Kind::OneWay, 1, 0, 3 * SEGMENT, 0);
+        feed(&mut state, &first, 1).unwrap();
+        feed(&mut state, &header(Kind::OneWay, 1, 0, 3 * SEGMENT, 1), 1).unwrap();
+        faults(&mut state, &header(Kind::OneWay, 1, 0, 3 * SEGMENT, 1));
+    }
+
+    #[test]
+    fn a_wrong_segment_length_faults() {
+        let (mut state, _) = state();
+        let mut short = header(Kind::OneWay, 1, 0, 2 * SEGMENT, 0);
+        short.segment_len -= 1;
+        faults(&mut state, &short);
+    }
+
+    #[test]
+    fn an_index_beyond_the_message_faults() {
+        let (mut state, _) = state();
+        faults(&mut state, &header(Kind::OneWay, 1, 0, SEGMENT, 1));
+    }
+
+    #[test]
+    fn a_mismatched_segment_faults() {
+        let (mut state, _) = state();
+        feed(&mut state, &header(Kind::OneWay, 1, 0, 2 * SEGMENT, 0), 1).unwrap();
+        let mut other = header(Kind::OneWay, 1, 0, 2 * SEGMENT, 1);
+        other.tag = 9;
+        faults(&mut state, &other);
+    }
+
+    #[test]
+    fn a_segment_of_no_message_faults() {
+        let (mut state, _) = state();
+        faults(&mut state, &header(Kind::OneWay, 1, 0, 2 * SEGMENT, 1));
+    }
+
+    #[test]
+    fn a_reused_id_faults() {
+        let (mut state, _) = state();
+        feed(&mut state, &header(Kind::OneWay, 2, 0, 1, 0), 1).unwrap();
+        faults(&mut state, &header(Kind::OneWay, 2, 0, 1, 0));
+    }
+
+    #[test]
+    fn an_oversized_message_faults() {
+        let (mut state, _) = state();
+        faults(&mut state, &header(Kind::OneWay, 1, 0, 16 * SEGMENT + 1, 0));
+    }
+
+    #[test]
+    fn a_ticket_binds_one_reply() {
+        let (mut state, _) = state();
+        state.outstanding.insert(5, Reply::Awaiting);
+        feed(&mut state, &header(Kind::Reply, 1, 5, 2 * SEGMENT, 0), 1).unwrap();
+        faults(&mut state, &header(Kind::Reply, 2, 5, 2 * SEGMENT, 0));
+    }
+
+    #[test]
+    fn a_reply_to_no_request_faults() {
+        let (mut state, _) = state();
+        faults(&mut state, &header(Kind::Reply, 1, 5, 1, 0));
+    }
+
+    #[test]
+    fn a_complete_message_waits_behind_an_earlier_partial_one() {
+        let (mut state, peer) = state();
+        feed(&mut state, &header(Kind::OneWay, 1, 0, 2 * SEGMENT, 0), 1).unwrap();
+        feed(&mut state, &header(Kind::OneWay, 2, 0, 10, 0), 2).unwrap();
+        let mut buf = vec![0; 2 * SEGMENT];
+        std::assert_matches!(
+            state.claim_incoming(&peer, Out::of(&mut buf)),
+            Err(Error::WouldBlock)
+        );
+        let mut events = Vec::new();
+        assert_eq!(state.take_events(&peer, &mut events, 8).unwrap(), 0);
+        feed(&mut state, &header(Kind::OneWay, 1, 0, 2 * SEGMENT, 1), 1).unwrap();
+        state.take_events(&peer, &mut events, 8).unwrap();
+        assert_eq!(
+            events,
+            [
+                Event::Incoming {
+                    tag: 0,
+                    len: 2 * SEGMENT
+                },
+                Event::Incoming { tag: 0, len: 10 }
+            ]
+        );
+        let first = state.claim_incoming(&peer, Out::of(&mut buf)).unwrap();
+        assert_eq!(
+            (first.len, buf.iter().all(|&b| b == 1)),
+            (2 * SEGMENT, true)
+        );
+        assert_eq!(
+            state.claim_incoming(&peer, Out::of(&mut buf)).unwrap().len,
+            10
+        );
+    }
+
+    #[test]
+    fn an_overrun_inbox_faults() {
+        let (mut state, _) = state();
+        for id in 1..=4 {
+            feed(&mut state, &header(Kind::OneWay, id, 0, 1, 0), 0).unwrap();
+        }
+        faults(&mut state, &header(Kind::OneWay, 5, 0, 1, 0));
+    }
+
+    #[test]
+    fn a_drain_reaching_its_count_with_a_partial_message_faults() {
+        let (mut state, peer) = state();
+        feed(&mut state, &header(Kind::OneWay, 1, 0, 2 * SEGMENT, 0), 1).unwrap();
+        peer.drain.store(1, Ordering::Release);
+        std::assert_matches!(state.drain_step(&peer, false), Err(Error::Protocol(_)));
+    }
+
+    #[test]
+    fn a_drain_beyond_its_count_faults() {
+        let (mut state, peer) = state();
+        feed(&mut state, &header(Kind::OneWay, 1, 0, 1, 0), 1).unwrap();
+        peer.drain.store(0, Ordering::Release);
+        std::assert_matches!(state.drain_step(&peer, false), Err(Error::Protocol(_)));
+    }
+}

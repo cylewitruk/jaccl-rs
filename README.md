@@ -53,7 +53,8 @@ A failed, timed-out or aborted call poisons the group; form a new one.
 
 `Channel` is a further jaccl-rs extension: point-to-point messages between two jaccl-rs ranks, with
 requests and correlated replies, one-way messages, non-blocking submission and credit-based flow
-control. See its module docs.
+control. Messages of any size (up to 4 GiB) travel as segments of the receiver's slot size, and
+closing confirms delivery both ways. See its module docs.
 
 The `fake` feature provides an in-process transport for testing without RDMA hardware.
 
@@ -91,7 +92,9 @@ split across links. The difference here is per-call overhead: MLX is timed from 
 | `all_reduce` (sum, f32) | 64 MiB | 9.28 GB/s | 9.26 GB/s | 18.39 GB/s | 18.27 GB/s |
 
 A `Channel` round trip with a 16 KiB request and an 80 KiB reply takes 31.6 µs median and 42.8 µs
-at p99. That is over one link, timed from Python through `jaccl-rs-ffi`.
+at p99. That is over one link, timed from Python through `jaccl-rs-ffi`. With 132 KiB reply slots
+(`examples/channel_bench.rs`), a 132 KiB request with a 1 MiB reply takes 173 µs, two such
+exchanges in flight sustain about 8,600 a second, and a 134 MB message streams at 8.2 GB/s.
 
 To reproduce, run `examples/bench.rs` (or `crates/jaccl-rs/examples/mlx_bench.py` for MLX) on
 every rank, with the environment shown under [On hardware](#on-hardware). For two links:

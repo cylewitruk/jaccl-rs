@@ -47,13 +47,13 @@ pub trait Link: Send + Sized {
     /// Posts a receive into all of `buf`, completing with `tag` and the
     /// buffer.
     fn post_recv(&mut self, buf: Self::Buf, tag: u64) -> Result<()>;
-    /// Polls up to `max` completions, passing each one's tag and returned
-    /// buffer (receives only) to `on_completion`. Fails if any completion
-    /// failed.
+    /// Polls up to `max` completions, passing each one's tag, returned
+    /// buffer and bytes received (receives only) to `on_completion`. Fails
+    /// if any completion failed.
     fn poll(
         &mut self,
         max: usize,
-        on_completion: impl FnMut(u64, Option<Self::Buf>),
+        on_completion: impl FnMut(u64, Option<(Self::Buf, usize)>),
     ) -> Result<usize>;
 }
 
@@ -135,7 +135,7 @@ impl<L: Link> Conn<L> {
     pub fn poll(
         &mut self,
         max: usize,
-        on_completion: impl FnMut(u64, Option<L::Buf>),
+        on_completion: impl FnMut(u64, Option<(L::Buf, usize)>),
     ) -> Result<usize> {
         self.failure.check_deadline()?;
         let result = self.link.poll(max, on_completion);
@@ -347,9 +347,11 @@ pub fn poll<'c, L: Link + 'c>(
             break;
         }
         let mut error = None;
-        conn.poll(max - polled, |tag, buf| match pool.complete(tag, buf) {
-            Ok(work) => out.push(work),
-            Err(e) => error = Some(e),
+        conn.poll(max - polled, |tag, received| {
+            match pool.complete(tag, received.map(|(buf, _)| buf)) {
+                Ok(work) => out.push(work),
+                Err(e) => error = Some(e),
+            }
         })?;
         if let Some(error) = error {
             return Err(conn.failure.record(error));

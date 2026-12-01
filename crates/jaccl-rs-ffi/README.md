@@ -35,24 +35,33 @@ cargo build --release -p jaccl-rs-ffi    # target/release/libjaccl_rs_ffi.dylib
 `jaccl_rs_channel_*` provides point-to-point messages between two jaccl-rs ranks: requests with
 correlated replies, one-way messages and non-blocking submission, for interleaving streams.
 
-Check `jaccl_rs_channel_version() >= 1`; the ABI version stays 1. Unlike groups, channels are
-thread-safe.
+Check `jaccl_rs_channel_version()`; the ABI version stays 1. Version 2 adds messages larger than one
+receive slot, `flush` and `close`. Both ranks must run the same channel version: version 2 rejects a
+version 1 peer at setup. Unlike groups, channels are thread-safe.
 
 | Call | Use |
 | ---- | ---- |
-| `submit` | Posts a request and returns a ticket. `timeout_ns` 0 never waits (`WOULD_BLOCK`). |
+| `submit` | Posts a whole request and returns a ticket. `timeout_ns` 0 posts all of it at once or nothing (`WOULD_BLOCK`). |
 | `recv` | Claims a ticket's reply with its length. `TRUNCATED` reports the size needed and keeps it. |
 | `serve` / `reply` | The serving side: next request (or one-way message), and its answer. |
 | `send` | One-way message. |
-| `exchange` | `submit` then `recv` under one deadline, for callers with nothing to overlap. `*ticket` stays 0 unless posted. |
+| `exchange` | `submit` then `recv` under one deadline, for callers with nothing to overlap. `*ticket` stays 0 unless any of the request was sent. |
 | `poll` | Up to `max` unclaimed arrivals, each reported once. `CLOSED` once the peer is gone and nothing is left. |
+| `flush` | Waits until everything posted so far has been sent. |
+| `close` | Closes and frees the channel once both sides confirm delivery; `free` does this with a 1 s bound. |
 
-- **Slot sizes:** each rank sizes its receive slots with `max_recv_payload`, and every message
-  travels as one whole slot of the peer's. Size each side for the largest message it receives.
-- **Timeouts:** a `recv` on a posted request that times out poisons the channel. An idle `serve`,
-  or a `submit` still waiting for credit, does not.
+- **Sizes:** each rank sets the largest message it receives (`max_recv_payload`) and its receive
+  slot size (`recv_slot_bytes`). A message travels as one or more segments, each one whole slot of
+  the peer's, so a small message costs one slot on the wire. Choose slots so the common largest
+  message is a whole number of segments, and enough slots (`recv_slots`, up to 32) to hold the
+  messages in flight. Apple's provider accepts at most 1,023 4 KiB frames posted per direction, so
+  `recv_slots × slot frames` must stay within that (31 slots of 132 KiB, for example). Larger
+  messages stream through the window as credit returns.
+- **Timeouts:** a `recv` on a posted request that times out poisons the channel, as does a `submit`,
+  `send` or `reply` timing out after part of its message was sent. An idle `serve`, or a call still
+  waiting before anything was sent, does not.
 - **Resources:** a channel uses one queue pair, plus the always-on TCP control connection for
-  credit and aborts.
+  credit, aborts and closing, and a driver thread.
 
 ## Hardware check
 
