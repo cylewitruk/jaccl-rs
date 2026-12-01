@@ -1,0 +1,42 @@
+# Versioning, changelog, crates.io publishing, the tag and the GitHub Release; see
+# docs/releasing.md.
+
+[workspace]
+# Release only when the release PR is merged, not on every push to main.
+release_always = false
+# Opened as a draft: mark it ready when it is time to release.
+pr_draft = true
+pr_labels = ["release"]
+
+# Both crates share one version, changelog, tag and GitHub Release.
+[[package]]
+name = "jaccl-rs"
+version_group = "jaccl"
+changelog_path = "CHANGELOG.md"
+changelog_include = ["jaccl-rs-ffi"]
+git_tag_name = "v{{ version }}"
+git_release_name = "v{{ version }}"
+
+[[package]]
+name = "jaccl-rs-ffi"
+version_group = "jaccl"
+changelog_update = false
+git_tag_enable = false
+git_release_enable = false
+
+[changelog]
+header = """
+# Changelog
+
+Changes to `jaccl-rs` and `jaccl-rs-ffi`, which are released together.
+
+## [Unreleased]
+"""
+protect_breaking_commits = true
+commit_parsers = [
+  { message = "^Merge ", skip = true },
+  { message = "^feat", group = "Added" },
+  { message = "^fix", group = "Fixed" },
+  { message = "^(docs|chore|ci|test|style|build)(\\(.*\\))?!?:", skip = true },
+  { message = ".*", group = "Changed" },
+]

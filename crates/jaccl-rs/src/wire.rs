@@ -87,6 +87,7 @@ impl SizeClasses {
 }
 
 /// The running macOS version as `(major, minor)`.
+#[cfg(target_os = "macos")]
 fn os_version() -> Option<(u32, u32)> {
     let mut buf = [0_u8; 32];
     let mut len = buf.len();
@@ -107,6 +108,17 @@ fn os_version() -> Option<(u32, u32)> {
     parse_version(version.trim_end_matches('\0'))
 }
 
+/// Unknown elsewhere: there is no `librdma.dylib` to use, but the crate
+/// still builds (for packaging and cross-platform tooling).
+#[cfg(not(target_os = "macos"))]
+fn os_version() -> Option<(u32, u32)> {
+    None
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", test)),
+    allow(dead_code, reason = "macOS only")
+)]
 fn parse_version(version: &str) -> Option<(u32, u32)> {
     let mut parts = version.split('.');
     let major = parts.next()?.parse().ok()?;

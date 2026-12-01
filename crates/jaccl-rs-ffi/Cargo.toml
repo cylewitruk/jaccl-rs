@@ -9,7 +9,7 @@ license.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-include = ["/src", "/include", "/README.md"]
+include = ["/src", "/include", "/README.md", "/LICENSE-APACHE", "/LICENSE-MIT", "/NOTICE"]
 
 [lib]
 name = "jaccl_rs_ffi"
