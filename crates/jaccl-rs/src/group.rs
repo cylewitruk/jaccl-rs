@@ -33,18 +33,64 @@ macro_rules! delegate {
     };
 }
 
+/// The topology a [`Config`] selects, with its connectivity.
+enum Shape {
+    Mesh(Vec<Vec<String>>),
+    Ring {
+        left: Vec<String>,
+        right: Vec<String>,
+    },
+}
+
+impl Shape {
+    /// As JACCL's `init`: a ring if preferred and valid, else a mesh if
+    /// valid, else a ring.
+    fn of(config: &Config) -> Result<Self> {
+        let ring = || {
+            config
+                .ring_connectivity()
+                .map(|(left, right)| Self::Ring { left, right })
+        };
+        if config.prefer_ring() && config.is_valid_ring() {
+            ring()
+        } else if config.is_valid_mesh() {
+            config.mesh_connectivity().map(Self::Mesh)
+        } else if config.is_valid_ring() {
+            ring()
+        } else {
+            Err(Error::Config(
+                "the configuration should define a valid mesh or a valid ring".into(),
+            ))
+        }
+    }
+}
+
 impl<L: Link> Group<L> {
-    /// Forms the group `config` describes, as JACCL's `init` does: a ring
-    /// if preferred and valid, else a mesh if valid, else a ring.
+    /// Forms the group `config` describes, choosing the topology as JACCL's
+    /// `init` does: a ring if preferred and valid, else a mesh if valid,
+    /// else a ring.
     pub fn new<B: Backend<Link = L>>(
         backend: &mut B,
         config: &Config,
         side_channel: SideChannel,
         classes: SizeClasses,
     ) -> Result<Self> {
-        let ring = |backend: &mut B, side_channel| {
-            let (left, right) = config.ring_connectivity()?;
-            RingGroup::new(
+        Self::build(backend, config, Shape::of(config)?, side_channel, classes)
+    }
+
+    fn build<B: Backend<Link = L>>(
+        backend: &mut B,
+        config: &Config,
+        shape: Shape,
+        side_channel: SideChannel,
+        classes: SizeClasses,
+    ) -> Result<Self> {
+        match shape {
+            Shape::Mesh(devices) => {
+                MeshGroup::new(backend, config.rank(), &devices, side_channel, classes)
+                    .map(Self::Mesh)
+            }
+            Shape::Ring { left, right } => RingGroup::new(
                 backend,
                 config.rank(),
                 config.size(),
@@ -53,19 +99,7 @@ impl<L: Link> Group<L> {
                 side_channel,
                 classes,
             )
-            .map(Self::Ring)
-        };
-        if config.prefer_ring() && config.is_valid_ring() {
-            ring(backend, side_channel)
-        } else if config.is_valid_mesh() {
-            let devices = config.mesh_connectivity()?;
-            MeshGroup::new(backend, config.rank(), &devices, side_channel, classes).map(Self::Mesh)
-        } else if config.is_valid_ring() {
-            ring(backend, side_channel)
-        } else {
-            Err(Error::Config(
-                "the configuration should define a valid mesh or a valid ring".into(),
-            ))
+            .map(Self::Ring),
         }
     }
 
@@ -130,23 +164,36 @@ pub fn is_available() -> bool {
 }
 
 /// Forms the group `config` describes over RDMA, exchanging addresses
-/// through JACCL's TCP side channel at the configured coordinator.
+/// through JACCL's TCP side channel at the configured coordinator. An
+/// invalid configuration fails before connecting to any peer.
 pub fn init(config: &Config) -> Result<Group> {
     let coordinator = config.coordinator().ok_or_else(|| {
         Error::Config("no coordinator (JACCL_COORDINATOR/MLX_JACCL_COORDINATOR)".into())
     })?;
-    init_with(
-        config,
-        TcpAllGather::connect(config.rank(), config.size(), coordinator)?,
-    )
+    form(config, || {
+        TcpAllGather::connect(config.rank(), config.size(), coordinator)
+    })
 }
 
 /// As [`init`], exchanging addresses through `all_gather` instead.
 pub fn init_with(config: &Config, all_gather: impl AllGather + 'static) -> Result<Group> {
-    Group::new(
-        &mut RdmaBackend::new()?,
+    form(config, || Ok(all_gather))
+}
+
+/// Chooses the topology and loads `librdma.dylib` before `connect`, so
+/// local errors surface without waiting for peers.
+fn form<A: AllGather + 'static>(
+    config: &Config,
+    connect: impl FnOnce() -> Result<A>,
+) -> Result<Group> {
+    let shape = Shape::of(config)?;
+    let mut backend = RdmaBackend::new()?;
+    let side_channel = SideChannel::new(config.size(), connect()?);
+    Group::build(
+        &mut backend,
         config,
-        SideChannel::new(config.size(), all_gather),
+        shape,
+        side_channel,
         SizeClasses::detect(),
     )
 }

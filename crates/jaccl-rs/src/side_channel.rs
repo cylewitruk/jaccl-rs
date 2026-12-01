@@ -169,7 +169,9 @@ impl SideChannel {
     }
 
     /// Gathers a list of destinations per rank: first every list's length,
-    /// then the lists, each padded with zeros to the longest.
+    /// then the lists, each padded with zeros to the longest. Every rank
+    /// derives its list from the same configuration, so a length other than
+    /// `local`'s is a protocol error, reported before anything is allocated.
     pub fn all_gather_destinations(
         &mut self,
         local: &[Destination],
@@ -183,8 +185,17 @@ impl SideChannel {
                 usize::try_from(len).map_err(|_| Error::Protocol(format!("negative length {len}")))
             })
             .collect::<Result<Vec<_>>>()?;
-        let max_len = lengths.iter().copied().max().unwrap_or(0);
-        let stride = max_len * Destination::SIZE;
+        if let Some((rank, len)) = lengths
+            .iter()
+            .enumerate()
+            .find(|&(_, &len)| len != local.len())
+        {
+            return Err(Error::Protocol(format!(
+                "rank {rank} sent {len} destinations, expected {}",
+                local.len()
+            )));
+        }
+        let stride = local.len() * Destination::SIZE;
         let mut src = vec![0; stride];
         for (chunk, dst) in src
             .as_chunks_mut::<{ Destination::SIZE }>()
@@ -290,30 +301,41 @@ mod tests {
         assert!(parse_address("10.0.0.1").is_err());
     }
 
+    fn destinations(rank: usize, count: usize) -> Vec<Destination> {
+        (0..count)
+            .map(|i| Destination {
+                local_id: i32::try_from(rank).unwrap(),
+                queue_pair_number: i32::try_from(i).unwrap(),
+                packet_sequence_number: 7,
+                gid: Gid::from_bytes([u8::try_from(rank).unwrap(); 16]),
+            })
+            .collect()
+    }
+
     #[test]
-    fn destinations_gather_with_padding() {
+    fn destinations_gather() {
         let results = tcp_ranks(3, |rank, ag| {
             let mut channel = SideChannel::new(3, ag);
-            let local: Vec<_> = (0..=rank)
-                .map(|i| Destination {
-                    local_id: i32::try_from(rank).unwrap(),
-                    queue_pair_number: i32::try_from(i).unwrap(),
-                    packet_sequence_number: 7,
-                    gid: Gid::from_bytes([u8::try_from(rank).unwrap(); 16]),
-                })
-                .collect();
-            let all = channel.all_gather_destinations(&local).unwrap();
+            let all = channel
+                .all_gather_destinations(&destinations(rank, 2))
+                .unwrap();
             channel.barrier().unwrap();
             all
         });
         for all in results {
             for (rank, dsts) in all.iter().enumerate() {
-                assert_eq!(dsts.len(), rank + 1);
-                assert!(
-                    dsts.iter()
-                        .all(|dst| dst.local_id == i32::try_from(rank).unwrap())
-                );
+                assert_eq!(*dsts, destinations(rank, 2));
             }
+        }
+    }
+
+    #[test]
+    fn mismatched_destination_counts_fail_on_every_rank() {
+        let results = tcp_ranks(3, |rank, ag| {
+            SideChannel::new(3, ag).all_gather_destinations(&destinations(rank, rank + 1))
+        });
+        for result in results {
+            std::assert_matches!(result, Err(Error::Protocol(_)));
         }
     }
 }

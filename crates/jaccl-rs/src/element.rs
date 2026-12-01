@@ -38,7 +38,8 @@ pub enum Dtype {
     Complex64,
 }
 
-/// A C++ `bool` as stored in memory: one byte, 0 or 1.
+/// A C++ `bool` as stored in memory: one byte, 0 or 1. Any other value
+/// reads as `true` and is sent as 1.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Pod, Zeroable)]
 #[repr(transparent)]
 pub struct Bool(pub u8);
@@ -67,6 +68,9 @@ pub trait Element: Pod + Send + Sync {
     fn max(acc: Self, x: Self) -> Self;
     /// `acc < x ? acc : x`.
     fn min(acc: Self, x: Self) -> Self;
+    /// Rewrites values about to be sent into the representation JACCL
+    /// peers require. Only [`Bool`] changes anything.
+    fn canonicalize(_data: &mut [Self]) {}
 }
 
 macro_rules! ordered {
@@ -122,6 +126,11 @@ impl Element for Bool {
     }
     fn min(acc: Self, x: Self) -> Self {
         Self::from(bool::from(acc) && bool::from(x))
+    }
+    fn canonicalize(data: &mut [Self]) {
+        for value in data {
+            *value = Self::from(bool::from(*value));
+        }
     }
 }
 

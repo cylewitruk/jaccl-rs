@@ -130,14 +130,15 @@ impl<T: Element> ScatterStep<'_, T> {
         let Framing { sz, n, .. } = self.framing;
         let offset = self.slice.offset[lr] + count * n;
         let len = n.min(self.slice.end[lr].saturating_sub(offset));
-        if len > 0 {
-            let src = if self.first {
-                &self.input[self.in_send[lr] + offset..][..len]
-            } else {
-                &*out.get(offset, len)
-            };
-            wire.pool.stage(send_id(sz, buff, lr), src)?;
-        }
+        // Staged even when empty, so the send carries no stale bytes.
+        let src = if len == 0 {
+            &[]
+        } else if self.first {
+            &self.input[self.in_send[lr] + offset..][..len]
+        } else {
+            &*out.get(offset, len)
+        };
+        wire.pool.stage(send_id(sz, buff, lr), src)?;
         wire.send_to(sz, buff, lr)
     }
 

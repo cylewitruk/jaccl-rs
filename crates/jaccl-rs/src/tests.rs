@@ -1,15 +1,18 @@
 //! Collectives across in-process ranks on fake links.
 
 use std::net::TcpListener;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::Duration;
 
 use proptest::prelude::*;
 
 use crate::config::Config;
-use crate::element::{Element, ReduceOp};
+use crate::element::{Bool, Element, ReduceOp};
+use crate::error::Error;
 use crate::fake::{Fabric, FakeLink, local_all_gathers};
 use crate::group::Group;
+use crate::link::{Link as _, Pool};
 use crate::side_channel::{AllGather, SideChannel, TcpAllGather};
 use crate::wire::SizeClasses;
 
@@ -263,6 +266,11 @@ fn ring_all_gather() {
     }
     check_all_gather(ring(3, 1), 50_001);
     check_all_gather(ring(4, 2), 123_457);
+    // Fewer elements than wires leaves empty slices past each rank's chunk.
+    for len in [1, 2, 3] {
+        check_all_gather(ring(2, 2), len);
+        check_all_gather(ring(3, 2), len);
+    }
 }
 
 #[test]
@@ -419,4 +427,40 @@ proptest! {
         let topology = if is_ring { ring(size, wires) } else { mesh(size, wires) };
         check_all_reduce(topology, len, ReduceOp::Sum, in_place);
     }
+}
+
+#[test]
+fn staging_zeroes_bytes_past_the_new_data() {
+    let mut pool = Pool::<FakeLink>::default();
+    let id = pool.push(Some(FakeLink::alloc(&[], 64).unwrap()));
+    pool.stage(id, &[0xff_u8; 64]).unwrap();
+    pool.stage(id, &[1_u8]).unwrap();
+    let mut expected = [0_u8; 64];
+    expected[0] = 1;
+    assert_eq!(pool.view::<u8>(id, 64).unwrap(), expected);
+    pool.stage::<u8>(id, &[]).unwrap();
+    assert_eq!(pool.view::<u8>(id, 64).unwrap(), [0; 64]);
+}
+
+#[test]
+fn staging_sends_booleans_as_zero_or_one() {
+    let mut pool = Pool::<FakeLink>::default();
+    let id = pool.push(Some(FakeLink::alloc(&[], 4).unwrap()));
+    pool.stage(id, &[Bool(0), Bool(1), Bool(2), Bool(255)])
+        .unwrap();
+    assert_eq!(pool.view::<u8>(id, 4).unwrap(), [0, 1, 1, 1]);
+}
+
+#[test]
+fn init_rejects_an_invalid_topology_before_waiting_for_peers() {
+    let devices = Config::parse_devices("[[null, null], [null, null]]").unwrap();
+    let config = Config::new(0, devices)
+        .unwrap()
+        .with_coordinator("127.0.0.1:0");
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || tx.send(crate::init(&config).map(drop)));
+    let result = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("init waited for peers");
+    std::assert_matches!(result, Err(Error::Config(_)));
 }

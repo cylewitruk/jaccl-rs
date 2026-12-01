@@ -153,10 +153,13 @@ impl<'a, T> Pieces<'a, T> {
             .collect();
         let dirs = slices.first().map_or(1, |slice| slice.dirs);
         for chunk in 0..chunks {
+            // Empty slices may start past their chunk: clamping to it keeps
+            // each piece before the next chunk's.
+            let chunk_end = ((chunk + 1) * stride).min(len);
             for lr in 0..dirs {
                 for (wire, slice) in slices.iter().enumerate() {
-                    let start = (chunk * stride + slice.offset[lr]).min(len);
-                    let end = (chunk * stride + slice.end[lr].max(slice.offset[lr])).min(len);
+                    let start = (chunk * stride + slice.offset[lr]).min(chunk_end);
+                    let end = (chunk * stride + slice.end[lr].max(slice.offset[lr])).min(chunk_end);
                     let skipped = mem::take(&mut rest).split_at_mut(start - cursor).1;
                     let (part, tail) = skipped.split_at_mut(end - start);
                     rest = tail;

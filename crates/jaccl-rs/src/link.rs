@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use bytemuck::Pod;
 
+use crate::element::Element;
 use crate::error::{Error, Result};
 use crate::wire::{Destination, WorkId};
 
@@ -199,17 +200,25 @@ enum Slot<L: Link> {
 /// JACCL work id in the lower, so completions find their buffer.
 pub struct Pool<L: Link> {
     slots: Vec<Slot<L>>,
+    /// Per buffer, how many leading bytes may be non-zero. Sends always
+    /// carry the whole buffer, so [`stage`](Self::stage) zeroes stale bytes
+    /// past the new data rather than resend an earlier message's.
+    dirty: Vec<usize>,
 }
 
 impl<L: Link> Default for Pool<L> {
     fn default() -> Self {
-        Self { slots: Vec::new() }
+        Self {
+            slots: Vec::new(),
+            dirty: Vec::new(),
+        }
     }
 }
 
 impl<L: Link> Pool<L> {
     /// Appends a buffer (or an unused slot); returns its index.
     pub fn push(&mut self, buf: Option<L::Buf>) -> usize {
+        self.dirty.push(buf.as_deref().map_or(0, <[u8]>::len));
         self.slots.push(buf.map_or(Slot::Unused, Slot::Idle));
         self.slots.len() - 1
     }
@@ -228,7 +237,7 @@ impl<L: Link> Pool<L> {
 
     /// Buffer `id`'s bytes, for staging. Fails while a send or receive of
     /// it is outstanding.
-    pub fn bytes_mut(&mut self, id: usize) -> Result<&mut [u8]> {
+    fn bytes_mut(&mut self, id: usize) -> Result<&mut [u8]> {
         self.thaw(id)?;
         match &mut self.slots[id] {
             Slot::Idle(buf) => Ok(buf),
@@ -250,10 +259,19 @@ impl<L: Link> Pool<L> {
         (id as u64) << 32 | u64::from(work.encode())
     }
 
-    /// Copies `src` to the start of buffer `id`.
-    pub fn stage<T: Pod>(&mut self, id: usize, src: &[T]) -> Result<()> {
+    /// Copies `src` to the start of buffer `id`, in the representation
+    /// peers expect ([`Element::canonicalize`]), and zeroes the rest.
+    pub fn stage<T: Element>(&mut self, id: usize, src: &[T]) -> Result<()> {
+        let len = mem::size_of_val(src);
+        let dirty = self.dirty[id];
         let bytes = self.bytes_mut(id)?;
-        bytemuck::cast_slice_mut::<u8, T>(&mut bytes[..mem::size_of_val(src)]).copy_from_slice(src);
+        let staged = bytemuck::cast_slice_mut::<u8, T>(&mut bytes[..len]);
+        staged.copy_from_slice(src);
+        T::canonicalize(staged);
+        if dirty > len {
+            bytes[len..dirty].fill(0);
+        }
+        self.dirty[id] = len;
         Ok(())
     }
 
@@ -310,7 +328,10 @@ impl<L: Link> Pool<L> {
         let work = WorkId::decode(tag as u32).ok_or_else(protocol)?;
         let slot = self.slots.get_mut(id).ok_or_else(protocol)?;
         match (slot, buf) {
-            (slot @ Slot::Receiving, Some(buf)) => *slot = Slot::Idle(buf),
+            (slot @ Slot::Receiving, Some(buf)) => {
+                self.dirty[id] = buf.len();
+                *slot = Slot::Idle(buf);
+            }
             (Slot::Sent { pending, .. }, None) if *pending > 0 => *pending -= 1,
             _ => return Err(protocol()),
         }
