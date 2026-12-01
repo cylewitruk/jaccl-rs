@@ -1,6 +1,11 @@
-//! In-process links for tests: Thunderbolt UC semantics (sends wait for a
-//! receive, matching frame counts, per-queue FIFO completions) without
-//! hardware, plus an in-process all-gather.
+//! An in-process transport for testing without RDMA hardware (feature
+//! `fake`): links with Thunderbolt's UC semantics (sends wait for a
+//! receive, matching frame counts, per-queue FIFO completions), and an
+//! in-process all-gather.
+//!
+//! Every rank's [`FakeBackend`] must come from the same [`Fabric`]; pass it
+//! to [`Group::new`](crate::Group::new) or
+//! [`Group::connect`](crate::Group::connect).
 
 #![allow(
     clippy::unwrap_in_result,

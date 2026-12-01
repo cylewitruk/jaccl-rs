@@ -1,7 +1,13 @@
 //! Forming a group from a [`Config`] and running collectives on it.
 
+use core::fmt;
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use librdma_rs::sys::LibRdma;
 
+use crate::cancel::{AbortHandle, Cancellable as _, Failure};
 use crate::config::Config;
 use crate::element::{Element, ReduceOp};
 use crate::error::{Error, Result};
@@ -9,26 +15,45 @@ use crate::link::{Backend, Link};
 use crate::mesh::MeshGroup;
 use crate::rdma::{RdmaBackend, RdmaLink};
 use crate::ring::RingGroup;
-use crate::side_channel::{AllGather, SideChannel, TcpAllGather};
+use crate::side_channel::{AbortChannel, AbortStreams, AllGather, SideChannel, TcpAllGather};
 use crate::wire::SizeClasses;
 
 /// A JACCL communication group: a [mesh](MeshGroup) or a [ring](RingGroup).
 ///
 /// Collectives must be called in the same order, with matching lengths, on
-/// every rank. Like JACCL, nothing times out: a missing peer blocks the
-/// caller, though a queue pair entering an error state is detected.
-pub enum Group<L: Link = RdmaLink> {
-    /// Fully connected.
+/// every rank. Like JACCL, nothing times out by default: a missing peer
+/// blocks the caller, though a queue pair entering an error state is
+/// detected. jaccl-rs adds:
+///
+/// - a per-call [timeout](Self::set_timeout) and an absolute
+///   [deadline](Self::set_deadline);
+/// - [aborting](Self::abort_handle) from another thread;
+/// - with an [abort channel](Config::with_abort_channel), aborting every
+///   rank when one rank faults or exits.
+///
+/// A failed, timed-out or aborted call poisons the group: every later call
+/// fails with the same error ([`check`](Self::check)). A collective is
+/// never resumed; drop the group and form a new one. Calls return only once
+/// no thread of theirs touches the caller's buffers.
+pub struct Group<L: Link = RdmaLink> {
+    topology: Topology<L>,
+    failure: Arc<Failure>,
+    timeout: Option<Duration>,
+    deadline: Option<Instant>,
+    /// Closed, without aborting the peers, when the group drops.
+    abort_channel: Option<AbortChannel>,
+}
+
+enum Topology<L: Link> {
     Mesh(MeshGroup<L>),
-    /// Neighbours only.
     Ring(RingGroup<L>),
 }
 
 macro_rules! delegate {
-    ($self:ident, $group:ident => $call:expr) => {
-        match $self {
-            Group::Mesh($group) => $call,
-            Group::Ring($group) => $call,
+    ($topology:expr, $group:ident => $call:expr) => {
+        match $topology {
+            Topology::Mesh($group) => $call,
+            Topology::Ring($group) => $call,
         }
     };
 }
@@ -66,16 +91,61 @@ impl Shape {
 }
 
 impl<L: Link> Group<L> {
-    /// Forms the group `config` describes, choosing the topology as JACCL's
-    /// `init` does: a ring if preferred and valid, else a mesh if valid,
-    /// else a ring.
+    /// Forms the group `config` describes, exchanging addresses over
+    /// `side_channel` and choosing the topology as JACCL's `init` does: a
+    /// ring if preferred and valid, else a mesh if valid, else a ring.
+    ///
+    /// The [setup timeout](Config::with_setup_timeout) and
+    /// [abort channel](Config::with_abort_channel) need JACCL's TCP side
+    /// channel: see [`connect`](Self::connect). With another side channel,
+    /// the timeout is not applied and the abort channel is rejected.
     pub fn new<B: Backend<Link = L>>(
         backend: &mut B,
         config: &Config,
         side_channel: SideChannel,
         classes: SizeClasses,
     ) -> Result<Self> {
+        if config.abort_channel() {
+            return Err(Error::InvalidArgument(
+                "the abort channel needs JACCL's TCP side channel".into(),
+            ));
+        }
         Self::build(backend, config, Shape::of(config)?, side_channel, classes)
+    }
+
+    /// Forms the group `config` describes over JACCL's TCP side channel at
+    /// its coordinator, honouring the setup timeout and abort channel. An
+    /// invalid configuration fails before connecting to any peer.
+    pub fn connect<B: Backend<Link = L>>(
+        backend: &mut B,
+        config: &Config,
+        classes: SizeClasses,
+    ) -> Result<Self> {
+        let coordinator = config.coordinator().ok_or_else(|| {
+            Error::Config("no coordinator (JACCL_COORDINATOR/MLX_JACCL_COORDINATOR)".into())
+        })?;
+        let shape = Shape::of(config)?;
+        let deadline = config
+            .setup_timeout()
+            .and_then(|timeout| Instant::now().checked_add(timeout));
+        let tcp = TcpAllGather::connect_until(config.rank(), config.size(), coordinator, deadline)
+            .map_err(setup_error)?;
+        let streams = AbortStreams::clone_from(&tcp, config.size())?;
+        let side_channel = SideChannel::new(config.size(), tcp);
+        let mut group =
+            Self::build(backend, config, shape, side_channel, classes).map_err(setup_error)?;
+        // The last exchange may have finished after the deadline.
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(Error::TimedOut("setup: the setup deadline passed".into()));
+        }
+        if config.abort_channel() {
+            let channel =
+                AbortChannel::start(streams, deadline, &group.failure).map_err(setup_error)?;
+            group.abort_channel = Some(channel);
+        } else {
+            streams.release()?;
+        }
+        Ok(group)
     }
 
     fn build<B: Backend<Link = L>>(
@@ -85,10 +155,10 @@ impl<L: Link> Group<L> {
         side_channel: SideChannel,
         classes: SizeClasses,
     ) -> Result<Self> {
-        match shape {
+        let topology = match shape {
             Shape::Mesh(devices) => {
                 MeshGroup::new(backend, config.rank(), &devices, side_channel, classes)
-                    .map(Self::Mesh)
+                    .map(Topology::Mesh)?
             }
             Shape::Ring { left, right } => RingGroup::new(
                 backend,
@@ -99,18 +169,90 @@ impl<L: Link> Group<L> {
                 side_channel,
                 classes,
             )
-            .map(Self::Ring),
-        }
+            .map(Topology::Ring)?,
+        };
+        let failure = Arc::clone(delegate!(&topology, group => group.failure()));
+        Ok(Self {
+            topology,
+            failure,
+            timeout: None,
+            deadline: None,
+            abort_channel: None,
+        })
     }
 
     /// This rank.
     pub fn rank(&self) -> usize {
-        delegate!(self, group => group.rank())
+        delegate!(&self.topology, group => group.rank())
     }
 
     /// Number of ranks.
     pub fn size(&self) -> usize {
-        delegate!(self, group => group.size())
+        delegate!(&self.topology, group => group.size())
+    }
+
+    /// Whether the group is a ring rather than a mesh.
+    pub fn is_ring(&self) -> bool {
+        matches!(self.topology, Topology::Ring(_))
+    }
+
+    /// Bounds each later call: one that has not finished after `timeout`
+    /// fails with [`Error::TimedOut`], poisoning the group. `None` (the
+    /// default) waits indefinitely, as JACCL does.
+    pub fn set_timeout(&mut self, timeout: Option<Duration>) {
+        self.timeout = timeout;
+    }
+
+    /// The per-call timeout.
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    /// Bounds each later call by an absolute `deadline`, as well as by the
+    /// [timeout](Self::set_timeout): a call still running at whichever
+    /// comes first fails with [`Error::TimedOut`]. `None` (the default)
+    /// sets none.
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
+
+    /// The absolute deadline.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// A handle that aborts this group from any thread.
+    pub fn abort_handle(&self) -> AbortHandle {
+        AbortHandle::new(&self.failure)
+    }
+
+    /// Fails if the group stopped: a call failed or timed out, or the group
+    /// was aborted.
+    pub fn check(&self) -> Result<()> {
+        self.failure.check()
+    }
+
+    /// Runs `op` with the per-call deadline, failing if the group stopped
+    /// before or during it, or `op` finished after the deadline.
+    fn run<R>(&mut self, op: impl FnOnce(&mut Topology<L>) -> Result<R>) -> Result<R> {
+        self.failure.check()?;
+        let after_timeout = self
+            .timeout
+            .and_then(|timeout| Instant::now().checked_add(timeout));
+        let deadline = match (after_timeout, self.deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let _armed = self.failure.arm(deadline);
+        match op(&mut self.topology) {
+            // Rejected before anything was posted; the group is unchanged.
+            Err(error @ (Error::InvalidArgument(_) | Error::Config(_))) => Err(error),
+            // An abort or timeout recorded meanwhile caused or outranks the
+            // operation's own error; otherwise that error is the original.
+            Err(error) => Err(self.failure.interruption().unwrap_or(error)),
+            // Still armed: a late finish is a timeout.
+            Ok(value) => self.failure.check_deadline().map(|()| value),
+        }
     }
 
     /// Reduces `input` across ranks into `output` (same length).
@@ -120,41 +262,71 @@ impl<L: Link> Group<L> {
         input: &[T],
         output: &mut [T],
     ) -> Result<()> {
-        delegate!(self, group => group.all_reduce(op, input, output))
+        self.run(|topology| delegate!(topology, group => group.all_reduce(op, input, output)))
     }
 
     /// Reduces `data` across ranks in place.
     pub fn all_reduce_in_place<T: Element>(&mut self, op: ReduceOp, data: &mut [T]) -> Result<()> {
-        delegate!(self, group => group.all_reduce_in_place(op, data))
+        self.run(|topology| delegate!(topology, group => group.all_reduce_in_place(op, data)))
     }
 
     /// Gathers every rank's `input` into `output`, rank `r`'s at
     /// `output[r * input.len()..]`.
     pub fn all_gather(&mut self, input: &[u8], output: &mut [u8]) -> Result<()> {
-        delegate!(self, group => group.all_gather(input, output))
+        self.run(|topology| delegate!(topology, group => group.all_gather(input, output)))
     }
 
     /// Reduce-scatter with a sum: `input` holds `size` chunks of
     /// `output.len()` elements; rank `r` receives the sum of every rank's
     /// chunk `r`.
     pub fn sum_scatter<T: Element>(&mut self, input: &[T], output: &mut [T]) -> Result<()> {
-        delegate!(self, group => group.sum_scatter(input, output))
+        self.run(|topology| delegate!(topology, group => group.sum_scatter(input, output)))
+    }
+
+    /// Fails unless [`send`](Self::send) and [`recv`](Self::recv) can reach
+    /// `peer`: any other rank in a mesh, a neighbour in a ring.
+    pub fn check_peer(&self, peer: usize) -> Result<()> {
+        delegate!(&self.topology, group => group.check_peer(peer))
     }
 
     /// Sends `data` to rank `dst` (a neighbour, in a ring), which must
     /// receive the same length.
     pub fn send(&mut self, data: &[u8], dst: usize) -> Result<()> {
-        delegate!(self, group => group.send(data, dst))
+        self.run(|topology| delegate!(topology, group => group.send(data, dst)))
     }
 
     /// Receives `out.len()` bytes from rank `src` (a neighbour, in a ring).
     pub fn recv(&mut self, out: &mut [u8], src: usize) -> Result<()> {
-        delegate!(self, group => group.recv(out, src))
+        self.run(|topology| delegate!(topology, group => group.recv(out, src)))
     }
 
     /// Waits for every rank.
     pub fn barrier(&mut self) -> Result<()> {
-        delegate!(self, group => group.barrier())
+        self.run(|topology| delegate!(topology, group => group.barrier()))
+    }
+}
+
+impl<L: Link> fmt::Debug for Group<L> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Group")
+            .field("rank", &self.rank())
+            .field("size", &self.size())
+            .field("ring", &self.is_ring())
+            .field("timeout", &self.timeout)
+            .field("deadline", &self.deadline)
+            .field("abort_channel", &self.abort_channel.is_some())
+            .field("failure", &self.failure)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Reports a side channel timeout during setup as [`Error::TimedOut`].
+fn setup_error(error: Error) -> Error {
+    match error {
+        Error::SideChannel(error) if error.kind() == io::ErrorKind::TimedOut => {
+            Error::TimedOut(format!("setup: {error}"))
+        }
+        error => error,
     }
 }
 
@@ -164,36 +336,19 @@ pub fn is_available() -> bool {
 }
 
 /// Forms the group `config` describes over RDMA, exchanging addresses
-/// through JACCL's TCP side channel at the configured coordinator. An
-/// invalid configuration fails before connecting to any peer.
+/// through JACCL's TCP side channel at the configured coordinator (see
+/// [`Group::connect`]).
 pub fn init(config: &Config) -> Result<Group> {
-    let coordinator = config.coordinator().ok_or_else(|| {
-        Error::Config("no coordinator (JACCL_COORDINATOR/MLX_JACCL_COORDINATOR)".into())
-    })?;
-    form(config, || {
-        TcpAllGather::connect(config.rank(), config.size(), coordinator)
-    })
+    Group::connect(&mut RdmaBackend::new()?, config, SizeClasses::detect())
 }
 
-/// As [`init`], exchanging addresses through `all_gather` instead.
+/// As [`init`], exchanging addresses through `all_gather` instead (see
+/// [`Group::new`]).
 pub fn init_with(config: &Config, all_gather: impl AllGather + 'static) -> Result<Group> {
-    form(config, || Ok(all_gather))
-}
-
-/// Chooses the topology and loads `librdma.dylib` before `connect`, so
-/// local errors surface without waiting for peers.
-fn form<A: AllGather + 'static>(
-    config: &Config,
-    connect: impl FnOnce() -> Result<A>,
-) -> Result<Group> {
-    let shape = Shape::of(config)?;
-    let mut backend = RdmaBackend::new()?;
-    let side_channel = SideChannel::new(config.size(), connect()?);
-    Group::build(
-        &mut backend,
+    Group::new(
+        &mut RdmaBackend::new()?,
         config,
-        shape,
-        side_channel,
+        SideChannel::new(config.size(), all_gather),
         SizeClasses::detect(),
     )
 }

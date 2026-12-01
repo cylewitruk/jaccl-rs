@@ -1,0 +1,318 @@
+//! The ABI's logic on fake groups, through the same generic functions the
+//! exported ones call.
+
+use std::ffi::CStr;
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+use jaccl_rs::fake::{Fabric, FakeLink, local_all_gathers};
+use jaccl_rs::{SideChannel, SizeClasses};
+
+use super::*;
+
+const DEVICES: &CStr = c"[[null, \"rdma_en0\"], [\"rdma_en0\", null]]";
+
+/// A two-rank mesh of fake handles, in rank order.
+fn pair() -> Vec<Arc<Handle<FakeLink>>> {
+    let fabric = Arc::new(Fabric::default());
+    let devices = Config::parse_devices(DEVICES.to_str().unwrap()).unwrap();
+    let ranks: Vec<_> = local_all_gathers(2)
+        .into_iter()
+        .enumerate()
+        .map(|(rank, gather)| {
+            let (fabric, devices) = (Arc::clone(&fabric), devices.clone());
+            thread::spawn(move || {
+                let config = Config::new(rank, devices).unwrap();
+                let channel = SideChannel::new(2, gather);
+                let group = Group::new(
+                    &mut fabric.backend(),
+                    &config,
+                    channel,
+                    SizeClasses::Enabled,
+                )
+                .unwrap();
+                Arc::new(Handle::new(group).unwrap())
+            })
+        })
+        .collect();
+    ranks.into_iter().map(|rank| rank.join().unwrap()).collect()
+}
+
+fn last_error() -> String {
+    // SAFETY: a NUL-terminated string owned by this thread.
+    unsafe { CStr::from_ptr(jaccl_rs_last_error()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A raw handle pointer that can cross threads in tests.
+#[derive(Clone, Copy)]
+struct Raw(*const Handle<FakeLink>);
+
+// SAFETY: `Handle` is `Sync`; tests keep the handle alive while threads use
+// the pointer.
+unsafe impl Send for Raw {}
+
+impl Raw {
+    fn of(handle: &Arc<Handle<FakeLink>>) -> Self {
+        Self(Arc::as_ptr(handle))
+    }
+
+    fn recv(self, len: usize, src: i32, timeout_ns: i64) -> i32 {
+        let mut out = vec![0_u8; len];
+        // SAFETY: a live handle and a buffer of `len` bytes.
+        unsafe { recv(self.0, out.as_mut_ptr().cast(), len, src, timeout_ns) }
+    }
+}
+
+#[test]
+fn reports_the_abi_version() {
+    assert_eq!(jaccl_rs_abi_version(), 1);
+}
+
+#[test]
+fn all_gather_through_the_abi() {
+    let handles = pair();
+    let threads: Vec<_> = handles
+        .iter()
+        .map(|handle| {
+            let raw = Raw::of(handle);
+            thread::spawn(move || {
+                let rank = u8::try_from(raw.recv_rank()).unwrap();
+                let input = [rank; 4];
+                let mut output = [0_u8; 8];
+                // SAFETY: a live handle and buffers of the given lengths.
+                let status = unsafe {
+                    all_gather(
+                        raw.0,
+                        input.as_ptr().cast(),
+                        4,
+                        output.as_mut_ptr().cast(),
+                        8,
+                        -1,
+                    )
+                };
+                (status, output)
+            })
+        })
+        .collect();
+    for thread in threads {
+        assert_eq!(
+            thread.join().unwrap(),
+            (status::OK, [0, 0, 0, 0, 1, 1, 1, 1])
+        );
+    }
+}
+
+impl Raw {
+    fn recv_rank(self) -> i32 {
+        // SAFETY: a live handle.
+        unsafe { &*self.0 }.rank
+    }
+}
+
+#[test]
+fn a_second_call_is_busy_and_an_abort_ends_the_first() {
+    let handles = pair();
+    let raw = Raw::of(&handles[0]);
+    let first = thread::spawn(move || raw.recv(64, 1, -1));
+    thread::sleep(Duration::from_millis(50));
+    let mut output = [0xaa_u8; 64];
+    // SAFETY: a live handle and a 64-byte buffer.
+    let busy = unsafe { recv(raw.0, output.as_mut_ptr().cast(), 64, 1, -1) };
+    assert_eq!(busy, status::BUSY);
+    assert!(last_error().contains("another call"), "{}", last_error());
+    assert_eq!(
+        output, [0xaa; 64],
+        "a rejected call leaves its output untouched"
+    );
+
+    // SAFETY: a live handle.
+    let abort = unsafe { abort_handle_new(raw.0) };
+    // SAFETY: a live abort handle and a NUL-terminated reason.
+    let aborted = unsafe { jaccl_rs_abort(abort, c"watchdog".as_ptr()) };
+    assert_eq!(aborted, status::OK);
+    assert_eq!(first.join().unwrap(), status::ABORTED);
+    // SAFETY: a live handle.
+    assert_eq!(unsafe { check(raw.0) }, status::ABORTED);
+    assert!(last_error().contains("watchdog"), "{}", last_error());
+    // SAFETY: allocated above, freed once.
+    unsafe { jaccl_rs_abort_handle_free(abort) };
+}
+
+#[test]
+fn a_timeout_poisons_the_group() {
+    let handles = pair();
+    let raw = Raw::of(&handles[0]);
+    assert_eq!(raw.recv(64, 1, 100_000_000), status::TIMEOUT);
+    // SAFETY: a live handle.
+    assert_eq!(unsafe { check(raw.0) }, status::TIMEOUT);
+    // SAFETY: as above.
+    assert_eq!(unsafe { barrier(raw.0, -1) }, status::TIMEOUT);
+}
+
+#[test]
+fn a_panic_aborts_the_group() {
+    let handles = pair();
+    let outcome = handles[0].call(
+        None,
+        |_| Ok(()),
+        |_, ()| -> jaccl_rs::Result<()> { panic!("boom") },
+    );
+    let fail = outcome.unwrap_err();
+    assert_eq!(fail.status, status::INTERNAL);
+    assert!(fail.message.contains("boom"), "{}", fail.message);
+    std::assert_matches!(
+        handles[0].check(),
+        Err(Fail {
+            status: status::ABORTED,
+            ..
+        })
+    );
+}
+
+#[test]
+fn rejects_invalid_arguments_without_poisoning() {
+    let handles = pair();
+    let raw = Raw::of(&handles[0]).0;
+    let input = [0_u8; 8];
+    let mut output = [0_u8; 16];
+    let (input, output) = (input.as_ptr().cast(), output.as_mut_ptr().cast());
+    let expect = |status: i32, message: &str| {
+        assert_eq!(status, status::INVALID, "{message}");
+        assert!(
+            last_error().contains(message),
+            "{message}: {}",
+            last_error()
+        );
+    };
+    // SAFETY: (here and below) a live handle and buffers at least as
+    // long as claimed, or the invalid argument under test, which is
+    // rejected before use.
+    let small = unsafe { all_gather(raw, input, 8, output, 15, -1) };
+    expect(small, "output holds");
+    // SAFETY: as above.
+    let null_input = unsafe { all_gather(raw, ptr::null(), 8, output, 16, -1) };
+    expect(null_input, "input is NULL");
+    // SAFETY: as above.
+    let overlap = unsafe { all_gather(raw, output, 8, output, 16, -1) };
+    expect(overlap, "overlap");
+    // SAFETY: as above.
+    let negative = unsafe { send(raw, input, 8, -1, -1) };
+    expect(negative, "dst -1");
+    // SAFETY: as above.
+    let null_group = unsafe { jaccl_rs_all_gather(ptr::null_mut(), input, 8, output, 16, -1) };
+    expect(null_group, "group is NULL");
+    let mut sentinel = [0xaa_u8; 8];
+    // SAFETY: as above.
+    let no_peer = unsafe { recv(raw, sentinel.as_mut_ptr().cast(), 8, 2, -1) };
+    expect(no_peer, "no connection to rank 2");
+    assert_eq!(
+        sentinel, [0xaa; 8],
+        "an invalid call leaves its output untouched"
+    );
+    // SAFETY: as above.
+    let to_self = unsafe { send(raw, input, 8, 0, -1) };
+    expect(to_self, "no connection to rank 0");
+    // SAFETY: NULL is allowed.
+    assert_eq!(unsafe { jaccl_rs_rank(ptr::null()) }, status::INVALID);
+    // SAFETY: a live handle.
+    assert_eq!(unsafe { check(raw) }, status::OK);
+}
+
+#[test]
+fn an_abort_handle_may_outlive_its_group() {
+    let handles = pair();
+    // SAFETY: a live handle.
+    let abort = unsafe { abort_handle_new(Raw::of(&handles[0]).0) };
+    drop(handles);
+    // SAFETY: a live abort handle; NULL reason allowed.
+    assert_eq!(unsafe { jaccl_rs_abort(abort, ptr::null()) }, status::OK);
+    // SAFETY: allocated above, freed once.
+    unsafe { jaccl_rs_abort_handle_free(abort) };
+    // SAFETY: NULL is allowed.
+    assert!(unsafe { abort_handle_new::<FakeLink>(ptr::null()) }.is_null());
+}
+
+/// Calls `jaccl_rs_init`, starting with a non-NULL `*out`.
+fn init(
+    rank: i32,
+    devices: Option<&CStr>,
+    coordinator: Option<&CStr>,
+    flags: u32,
+    timeout_ns: i64,
+) -> (i32, bool) {
+    let mut out = ptr::dangling_mut::<jaccl_rs_group>();
+    let as_ptr = |text: Option<&CStr>| text.map_or(ptr::null(), CStr::as_ptr);
+    // SAFETY: NULL or NUL-terminated strings, and a writable `out`.
+    let status = unsafe {
+        jaccl_rs_init(
+            rank,
+            as_ptr(devices),
+            as_ptr(coordinator),
+            flags,
+            timeout_ns,
+            &raw mut out,
+        )
+    };
+    if !out.is_null() {
+        // SAFETY: a group `jaccl_rs_init` returned.
+        unsafe { jaccl_rs_free(out) };
+    }
+    (status, out.is_null())
+}
+
+#[test]
+fn init_rejects_invalid_arguments() {
+    let coordinator = Some(c"127.0.0.1:1");
+    let expect = |(status, cleared): (i32, bool), message: &str| {
+        assert_eq!(status, status::INVALID, "{message}");
+        assert!(cleared, "{message}: *out not cleared");
+        assert!(
+            last_error().contains(message),
+            "{message}: {}",
+            last_error()
+        );
+    };
+    expect(
+        init(0, Some(DEVICES), coordinator, 1 << 7, -1),
+        "unknown flags",
+    );
+    expect(init(-1, Some(DEVICES), coordinator, 0, -1), "rank -1");
+    expect(init(0, None, coordinator, 0, -1), "devices_json is NULL");
+    expect(init(0, Some(DEVICES), None, 0, -1), "coordinator is NULL");
+    expect(init(0, Some(c"[[null"), coordinator, 0, -1), "invalid");
+    expect(init(5, Some(DEVICES), coordinator, 0, -1), "out of range");
+    // SAFETY: NULL `out` is rejected.
+    let status = unsafe {
+        jaccl_rs_init(
+            0,
+            DEVICES.as_ptr(),
+            c"127.0.0.1:1".as_ptr(),
+            0,
+            -1,
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(status, status::INVALID);
+}
+
+#[test]
+fn init_times_out_without_peers() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let coordinator = CString::new(format!("127.0.0.1:{port}")).unwrap();
+    let (status, cleared) = init(0, Some(DEVICES), Some(&coordinator), 0, 100_000_000);
+    // Without librdma.dylib, init stops before connecting.
+    assert!(
+        status == status::TIMEOUT || status == status::UNAVAILABLE,
+        "{status}: {}",
+        last_error()
+    );
+    assert!(cleared);
+}

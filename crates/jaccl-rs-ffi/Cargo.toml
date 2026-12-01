@@ -1,0 +1,28 @@
+[package]
+name = "jaccl-rs-ffi"
+description = "C ABI for jaccl-rs: blocking JACCL collectives with timeouts and abort, for ctypes and C callers"
+readme = "README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+include = ["/src", "/include", "/README.md"]
+
+[lib]
+name = "jaccl_rs_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jaccl-rs.workspace = true
+
+[dev-dependencies]
+jaccl-rs = { workspace = true, features = ["fake"] }
+
+[package.metadata.docs.rs]
+targets = ["aarch64-apple-darwin"]
+
+[lints]
+workspace = true

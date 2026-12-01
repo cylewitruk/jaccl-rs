@@ -1,14 +1,15 @@
 //! The transport abstraction the algorithms run on, and the shared
-//! connection bookkeeping: failure latching, stall detection and staging
-//! buffer ownership.
+//! connection bookkeeping: fault latching, deadlines, stall detection and
+//! staging buffer ownership.
 
 use core::mem;
 use core::ops::DerefMut;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytemuck::Pod;
 
+use crate::cancel::Failure;
 use crate::element::Element;
 use crate::error::{Error, Result};
 use crate::wire::{Destination, WorkId};
@@ -65,25 +66,6 @@ pub trait Backend {
     fn open(&mut self, device: &str) -> Result<Self::Link>;
 }
 
-/// A group's first failure, shared by all its connections.
-#[derive(Debug, Default)]
-pub struct Failure(OnceLock<String>);
-
-impl Failure {
-    /// Fails if a failure was recorded.
-    pub fn check(&self) -> Result<()> {
-        self.0
-            .get()
-            .map_or(Ok(()), |reason| Err(Error::Failed(reason.clone())))
-    }
-
-    /// Records `error` unless a failure was already recorded; returns it.
-    pub fn record(&self, error: Error) -> Error {
-        let _ = self.0.set(error.to_string());
-        error
-    }
-}
-
 /// Empty polls between stall checks.
 const STALL_CHECK_POLLS: u64 = 1024;
 /// Interval between queue pair queries while stalled.
@@ -92,7 +74,8 @@ const STALL_QUERY_INTERVAL: Duration = Duration::from_millis(100);
 const STALL_WAKE_QUERY: Duration = Duration::from_millis(2);
 
 /// A link with JACCL's per-connection bookkeeping: errors latch the group's
-/// [`Failure`], and long runs of empty polls query the queue pair state.
+/// [`Failure`], every post and poll checks it and the operation's deadline,
+/// and long runs of empty polls query the queue pair state.
 pub struct Conn<L> {
     link: L,
     failure: Arc<Failure>,
@@ -129,13 +112,13 @@ impl<L: Link> Conn<L> {
     }
 
     fn post_send(&mut self, buf: &L::Frozen, tag: u64) -> Result<()> {
-        self.failure.check()?;
+        self.failure.check_deadline()?;
         let result = self.link.post_send(buf, tag);
         self.guard(result)
     }
 
     fn post_recv(&mut self, buf: L::Buf, tag: u64) -> Result<()> {
-        self.failure.check()?;
+        self.failure.check_deadline()?;
         let result = self.link.post_recv(buf, tag);
         self.guard(result)
     }
@@ -145,6 +128,7 @@ impl<L: Link> Conn<L> {
         max: usize,
         on_completion: impl FnMut(u64, Option<L::Buf>),
     ) -> Result<usize> {
+        self.failure.check_deadline()?;
         let result = self.link.poll(max, on_completion);
         let n = self.guard(result)?;
         if n > 0 {

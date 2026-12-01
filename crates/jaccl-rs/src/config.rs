@@ -1,6 +1,7 @@
 //! Group configuration: rank, device connectivity and coordinator, as
 //! JACCL reads them.
 
+use std::time::Duration;
 use std::{env, fs};
 
 use serde_json::Value;
@@ -18,6 +19,8 @@ pub struct Config {
     devices: Devices,
     coordinator: Option<String>,
     prefer_ring: bool,
+    setup_timeout: Option<Duration>,
+    abort_channel: bool,
 }
 
 /// The first set variable of `names`.
@@ -50,6 +53,8 @@ impl Config {
             devices,
             coordinator: None,
             prefer_ring: false,
+            setup_timeout: None,
+            abort_channel: false,
         })
     }
 
@@ -133,6 +138,29 @@ impl Config {
         self
     }
 
+    /// Bounds [`init`](crate::init): connecting to the coordinator, the
+    /// address exchange and the abort channel handshake fail with
+    /// [`Error::TimedOut`] once `timeout` has passed. By default, as in
+    /// JACCL, setup waits for every rank.
+    #[must_use]
+    pub fn with_setup_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.setup_timeout = timeout;
+        self
+    }
+
+    /// Keeps the TCP side channel open after [`init`](crate::init) to
+    /// carry aborts: a rank's abort, timeout or failure, or its process
+    /// exiting, aborts every rank, waking calls blocked in collectives.
+    ///
+    /// A jaccl-rs extension: every rank must enable it, so it can't be used
+    /// with MLX ranks. Setup then waits for every rank's handshake, bounded
+    /// by the [setup timeout](Self::with_setup_timeout).
+    #[must_use]
+    pub fn with_abort_channel(mut self, enabled: bool) -> Self {
+        self.abort_channel = enabled;
+        self
+    }
+
     /// This rank.
     pub fn rank(&self) -> usize {
         self.rank
@@ -151,6 +179,16 @@ impl Config {
     /// Whether a ring is preferred.
     pub fn prefer_ring(&self) -> bool {
         self.prefer_ring
+    }
+
+    /// The bound on setup, if any.
+    pub fn setup_timeout(&self) -> Option<Duration> {
+        self.setup_timeout
+    }
+
+    /// Whether the abort channel is enabled.
+    pub fn abort_channel(&self) -> bool {
+        self.abort_channel
     }
 
     /// Whether every pair of ranks is connected.

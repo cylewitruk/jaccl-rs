@@ -108,11 +108,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "rank {} of {}: {}",
         group.rank(),
         group.size(),
-        if matches!(group, Group::Ring(_)) {
-            "ring"
-        } else {
-            "mesh"
-        }
+        if group.is_ring() { "ring" } else { "mesh" }
     );
     run(&mut group)
 }

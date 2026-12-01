@@ -1,0 +1,70 @@
+# jaccl-rs-ffi
+
+C ABI for [jaccl-rs](../../README.md): blocking JACCL collectives on host buffers, with per-call
+timeouts and abort, for C callers and Python's `ctypes`. The contract is
+[`include/jaccl_rs.h`](include/jaccl_rs.h).
+
+```bash
+cargo build --release -p jaccl-rs-ffi    # target/release/libjaccl_rs_ffi.dylib
+```
+
+## Semantics
+
+- **One call at a time per group.** A second data call on a group while one runs returns
+  `JACCL_RS_ERR_BUSY`. `jaccl_rs_rank`, `jaccl_rs_size`, `jaccl_rs_check` and the abort-handle
+  functions work from any thread at any time.
+- **Faults poison the group.** A call that fails, times out or is aborted leaves the group
+  unusable: later calls return the same status. Free it, then form a new one.
+- **Timeouts.** Each call takes `timeout_ns`; a negative value waits indefinitely. When a call
+  runs under an overall deadline, pass the time remaining.
+- **Abort.** `jaccl_rs_abort` (through a handle from `jaccl_rs_abort_handle_new`) wakes calls
+  blocked in the group. With `JACCL_RS_ABORT_CHANNEL` on every rank, it also aborts the peers.
+  So does a timeout or failure on any rank, or its process exiting.
+- **What abort doesn't cover.** A silent network partition needs a timeout, and a stuck call
+  inside the provider still needs a process-level watchdog.
+- **Setup.** `jaccl_rs_init` blocks until every rank connects, bounded by `setup_timeout_ns`.
+  A watchdog can't abort it, because no handle exists yet.
+- **Beside MLX's own JACCL group.** Apple allows 3 queue pairs per process. A 2-rank mesh with
+  one device per pair (one wire) uses 1 queue pair, protection domain and completion queue. Give
+  each group its own coordinator port, and form the groups in the same order on every rank.
+- **Exact lengths.** `jaccl_rs_recv` must be given the exact length the peer sends, because
+  message framing depends on it. For variable-size messages, send a fixed-size header first.
+
+## Hardware check
+
+`examples/hardware_check.py` runs scenarios through `ctypes` on two hosts: all-gathers and
+latency, abort, timeout, `BUSY`, recreating groups, a peer process exiting, and coexisting with
+MLX's own JACCL group in one process. It also serves as a reference binding.
+
+## Python
+
+```python
+import ctypes
+
+lib = ctypes.CDLL("libjaccl_rs_ffi.dylib")  # CDLL releases the GIL during calls
+group_p = ctypes.c_void_p
+lib.jaccl_rs_init.argtypes = [ctypes.c_int32, ctypes.c_char_p, ctypes.c_char_p,
+                              ctypes.c_uint32, ctypes.c_int64, ctypes.POINTER(group_p)]
+lib.jaccl_rs_all_gather.argtypes = [group_p, ctypes.c_void_p, ctypes.c_size_t,
+                                    ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
+lib.jaccl_rs_abort_handle_new.argtypes = [group_p]
+lib.jaccl_rs_abort_handle_new.restype = ctypes.c_void_p
+lib.jaccl_rs_abort.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+lib.jaccl_rs_last_error.restype = ctypes.c_char_p
+lib.jaccl_rs_free.argtypes = [group_p]
+
+ABORT_CHANNEL = 1 << 1
+group = group_p()
+devices = open("devices.json", "rb").read()
+status = lib.jaccl_rs_init(rank, devices, b"172.31.251.1:12400", ABORT_CHANNEL,
+                           30_000_000_000, ctypes.byref(group))
+if status != 0:
+    raise RuntimeError(lib.jaccl_rs_last_error().decode())
+
+abort = lib.jaccl_rs_abort_handle_new(group)  # for the watchdog thread
+
+src = numpy.ascontiguousarray(frame, dtype=numpy.uint8)
+out = numpy.empty(size * src.nbytes, dtype=numpy.uint8)
+status = lib.jaccl_rs_all_gather(group, src.ctypes.data, src.nbytes,
+                                 out.ctypes.data, out.nbytes, remaining_ns)
+```

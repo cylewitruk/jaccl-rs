@@ -3,11 +3,12 @@
 use core::mem;
 use std::sync::Arc;
 
+use crate::cancel::{Cancellable, Failure};
 use crate::config::neighbours;
 use crate::data::{Pieces, WireSlice, check_len};
 use crate::element::{Element, ReduceOp};
 use crate::error::{Error, Result};
-use crate::link::{self, Backend, Conn, Failure, Link, Pool};
+use crate::link::{self, Backend, Conn, Link, Pool};
 use crate::side_channel::SideChannel;
 use crate::split;
 use crate::wire::{
@@ -566,6 +567,12 @@ pub struct RingGroup<L: Link> {
     _side_channel: SideChannel,
 }
 
+impl<L: Link> Cancellable for RingGroup<L> {
+    fn failure(&self) -> &Arc<Failure> {
+        &self.failure
+    }
+}
+
 impl<L: Link> RingGroup<L> {
     /// Connects rank `rank` of a `size`-rank ring through `left` and
     /// `right` (one device name per connection towards each neighbour).
@@ -672,7 +679,7 @@ impl<L: Link> RingGroup<L> {
     ) -> Result<()> {
         self.failure.check()?;
         let jobs: Vec<_> = self.wires.iter_mut().zip(jobs).collect();
-        split::dispatch(jobs, |(wire, job)| f(wire, job))
+        split::dispatch(jobs, &self.failure, |(wire, job)| f(wire, job))
     }
 
     /// Splits `data` (`chunks` chunks of `chunk` elements) over `wires`
@@ -779,14 +786,22 @@ impl<L: Link> RingGroup<L> {
         })
     }
 
-    fn neighbour_dir(&self, peer: usize, op: &str) -> Result<bool> {
+    /// Fails unless [`send`](Self::send) and [`recv`](Self::recv) can
+    /// reach `peer`: a direct neighbour.
+    pub fn check_peer(&self, peer: usize) -> Result<()> {
         let (left, right) = neighbours(self.rank, self.size);
         if peer != left && peer != right {
             return Err(Error::InvalidArgument(format!(
-                "in ring mode {op} is only supported to direct neighbors, not {peer} from {}",
+                "in ring mode send and recv are only supported to direct neighbors, not {peer} from {}",
                 self.rank
             )));
         }
+        Ok(())
+    }
+
+    fn neighbour_dir(&self, peer: usize, op: &str) -> Result<bool> {
+        self.check_peer(peer)?;
+        let (left, right) = neighbours(self.rank, self.size);
         Ok(match op {
             // With two ranks left is right: sends go left, receives right.
             "send" => peer == left,

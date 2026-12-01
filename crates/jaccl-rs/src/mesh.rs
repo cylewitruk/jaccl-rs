@@ -3,10 +3,11 @@
 use core::mem;
 use std::sync::Arc;
 
+use crate::cancel::{Cancellable, Failure};
 use crate::data::{Io, check_len};
 use crate::element::{Element, ReduceOp};
 use crate::error::{Error, Result};
-use crate::link::{self, Backend, Conn, Failure, Link, Pool};
+use crate::link::{self, Backend, Conn, Link, Pool};
 use crate::side_channel::SideChannel;
 use crate::split;
 use crate::wire::{
@@ -589,6 +590,12 @@ pub struct MeshGroup<L: Link> {
     _side_channel: SideChannel,
 }
 
+impl<L: Link> Cancellable for MeshGroup<L> {
+    fn failure(&self) -> &Arc<Failure> {
+        &self.failure
+    }
+}
+
 impl<L: Link> MeshGroup<L> {
     /// Connects rank `rank` of a mesh: `devices[wire][peer]` names the
     /// device to reach each peer on each wire (empty for `rank`).
@@ -703,7 +710,7 @@ impl<L: Link> MeshGroup<L> {
     ) -> Result<()> {
         self.failure.check()?;
         let jobs: Vec<_> = self.wires.iter_mut().zip(jobs).collect();
-        split::dispatch(jobs, |(wire, job)| f(wire, job))
+        split::dispatch(jobs, &self.failure, |(wire, job)| f(wire, job))
     }
 
     /// Reduces `input` across ranks into `output` (same length).
@@ -780,9 +787,22 @@ impl<L: Link> MeshGroup<L> {
         })
     }
 
+    /// Fails unless [`send`](Self::send) and [`recv`](Self::recv) can
+    /// reach `peer`: any other rank.
+    pub fn check_peer(&self, peer: usize) -> Result<()> {
+        if peer >= self.size || peer == self.rank {
+            return Err(Error::InvalidArgument(format!(
+                "no connection to rank {peer} from {} of {}",
+                self.rank, self.size
+            )));
+        }
+        Ok(())
+    }
+
     /// Sends `data` to rank `dst`, which must [`recv`](Self::recv) the same
     /// length.
     pub fn send(&mut self, data: &[u8], dst: usize) -> Result<()> {
+        self.check_peer(dst)?;
         let split = self.wires_for(data.len(), data.len());
         let jobs: Vec<_> = split
             .iter()
@@ -793,6 +813,7 @@ impl<L: Link> MeshGroup<L> {
 
     /// Receives `out.len()` bytes from rank `src`.
     pub fn recv(&mut self, out: &mut [u8], src: usize) -> Result<()> {
+        self.check_peer(src)?;
         let split = self.wires_for(out.len(), out.len());
         let jobs = split::split_mut(out, split.iter().map(|&(_, len)| len));
         self.run(jobs, |wire, out| wire.recv(out, src))

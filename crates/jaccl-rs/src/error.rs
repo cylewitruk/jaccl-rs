@@ -28,4 +28,10 @@ pub enum Error {
     /// An earlier operation failed; the group is unusable.
     #[error("group failed earlier: {0}")]
     Failed(String),
+    /// An operation's deadline passed; the group is unusable.
+    #[error("timed out: {0}")]
+    TimedOut(String),
+    /// The group was aborted, locally or by a peer; it is unusable.
+    #[error("aborted: {0}")]
+    Aborted(String),
 }

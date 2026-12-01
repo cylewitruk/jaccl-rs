@@ -10,6 +10,10 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+# An in-process transport (`jaccl_rs::fake`) for testing without RDMA hardware.
+fake = []
+
 [dependencies]
 bytemuck.workspace = true
 half.workspace = true

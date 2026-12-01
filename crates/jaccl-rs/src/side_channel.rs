@@ -1,11 +1,17 @@
 //! The side channel ranks use to exchange queue pair addresses during
-//! setup, and JACCL's TCP implementation of it.
+//! setup, JACCL's TCP implementation of it, and jaccl-rs's abort channel
+//! over the same connections.
 
 use std::io::{self, Read as _, Write as _};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs as _};
-use std::thread;
-use std::time::Duration;
+use std::net::{
+    Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs as _,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
+use crate::cancel::Failure;
 use crate::error::{Error, Result};
 use crate::wire::Destination;
 
@@ -29,55 +35,131 @@ impl<F: FnMut(&[u8], &mut [u8]) -> io::Result<()> + Send> AllGather for F {
 /// coordinator address, every other rank connects and sends its rank as a
 /// little-endian `i32`. Rank 0 then collects each rank's bytes in rank
 /// order and sends the concatenation back to all.
+///
+/// With a [deadline](Self::set_deadline), connecting, accepting and every
+/// read and write fail with [`io::ErrorKind::TimedOut`] once it passes.
 #[derive(Debug)]
 pub struct TcpAllGather {
     rank: usize,
     /// Rank 0: one stream per rank `1..size`, in order. Others: rank 0.
     streams: Vec<TcpStream>,
+    deadline: Option<Instant>,
 }
 
-/// Connection attempts before giving up, as in JACCL.
+/// Connection attempts before giving up without a deadline, as in JACCL.
 const CONNECT_ATTEMPTS: u32 = 4;
 /// First delay between attempts; doubled after each.
 const CONNECT_WAIT: Duration = Duration::from_millis(1000);
+/// Interval between accept attempts while a deadline is set.
+const ACCEPT_POLL: Duration = Duration::from_millis(1);
+
+/// Time left before `deadline`: `None` without one, an error once passed.
+fn remaining(deadline: Option<Instant>) -> io::Result<Option<Duration>> {
+    let Some(deadline) = deadline else {
+        return Ok(None);
+    };
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the setup deadline passed",
+        ));
+    }
+    Ok(Some(left))
+}
+
+/// Reports a socket timeout (`WouldBlock` on macOS) as `TimedOut`.
+fn timed_out(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        io::Error::new(io::ErrorKind::TimedOut, "the setup deadline passed")
+    } else {
+        error
+    }
+}
 
 impl TcpAllGather {
     /// Connects rank `rank` of `size` through the coordinator at
     /// `coordinator` (`ip:port`), which rank 0 listens on.
     pub fn connect(rank: usize, size: usize, coordinator: &str) -> Result<Self> {
+        Self::connect_until(rank, size, coordinator, None)
+    }
+
+    /// As [`connect`](Self::connect), with a deadline (see the type docs).
+    /// With one, connection attempts continue until it passes.
+    pub fn connect_until(
+        rank: usize,
+        size: usize,
+        coordinator: &str,
+        deadline: Option<Instant>,
+    ) -> Result<Self> {
         let addr = parse_address(coordinator)?;
         if rank == 0 {
-            return Self::serve(&TcpListener::bind(addr)?, size);
+            return Self::serve_until(&TcpListener::bind(addr)?, size, deadline);
         }
         let mut wait = CONNECT_WAIT;
         let mut attempt = 0;
-        let mut stream = loop {
-            match TcpStream::connect(addr) {
+        let stream = loop {
+            let connected = match remaining(deadline)? {
+                Some(left) => TcpStream::connect_timeout(&addr, left),
+                None => TcpStream::connect(addr),
+            };
+            match connected {
                 Ok(stream) => break stream,
-                Err(error) if attempt + 1 >= CONNECT_ATTEMPTS => return Err(error.into()),
+                Err(error) if deadline.is_none() && attempt + 1 >= CONNECT_ATTEMPTS => {
+                    return Err(error.into());
+                }
                 Err(_) => {
-                    thread::sleep(wait);
+                    let pause = remaining(deadline)?.map_or(wait, |left| left.min(wait));
+                    thread::sleep(pause);
                     wait *= 2;
                     attempt += 1;
                 }
             }
         };
         stream.set_nodelay(true)?;
-        stream.write_all(&rank_bytes(rank)?)?;
-        Ok(Self {
+        let mut channel = Self {
             rank,
-            streams: vec![stream],
-        })
+            streams: Vec::new(),
+            deadline,
+        };
+        channel.write_fully(&stream, &rank_bytes(rank)?)?;
+        channel.streams.push(stream);
+        Ok(channel)
     }
 
     /// Rank 0: accepts the other `size - 1` ranks on `listener`.
     pub fn serve(listener: &TcpListener, size: usize) -> Result<Self> {
+        Self::serve_until(listener, size, None)
+    }
+
+    /// As [`serve`](Self::serve), with a deadline (see the type docs).
+    pub fn serve_until(
+        listener: &TcpListener,
+        size: usize,
+        deadline: Option<Instant>,
+    ) -> Result<Self> {
+        let mut channel = Self {
+            rank: 0,
+            streams: Vec::new(),
+            deadline,
+        };
+        listener.set_nonblocking(deadline.is_some())?;
         let mut slots: Vec<Option<TcpStream>> = (1..size).map(|_| None).collect();
         for _ in 1..size {
-            let (mut stream, _) = listener.accept()?;
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        remaining(deadline)?;
+                        thread::sleep(ACCEPT_POLL);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            stream.set_nonblocking(false)?;
             stream.set_nodelay(true)?;
             let mut rank = [0; 4];
-            stream.read_exact(&mut rank)?;
+            channel.read_fully(&stream, &mut rank)?;
             let rank = i32::from_le_bytes(rank);
             let slot = usize::try_from(rank)
                 .ok()
@@ -86,10 +168,68 @@ impl TcpAllGather {
                 .ok_or_else(|| Error::Protocol(format!("unexpected or repeated rank {rank}")))?;
             *slot = Some(stream);
         }
-        Ok(Self {
-            rank: 0,
-            streams: slots.into_iter().flatten().collect(),
-        })
+        channel.streams = slots.into_iter().flatten().collect();
+        Ok(channel)
+    }
+
+    /// Sets (or with `None` clears) the deadline for later all-gathers.
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) -> io::Result<()> {
+        self.deadline = deadline;
+        if deadline.is_none() {
+            for stream in &self.streams {
+                stream.set_read_timeout(None)?;
+                stream.set_write_timeout(None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bounds `stream`'s next reads and writes by the deadline.
+    fn arm(&self, stream: &TcpStream) -> io::Result<()> {
+        if self.deadline.is_some() {
+            let left = remaining(self.deadline)?;
+            stream.set_read_timeout(left)?;
+            stream.set_write_timeout(left)?;
+        }
+        Ok(())
+    }
+
+    fn read_from(&self, index: usize, dst: &mut [u8]) -> io::Result<()> {
+        self.read_fully(&self.streams[index], dst)
+    }
+
+    fn write_to(&self, index: usize, src: &[u8]) -> io::Result<()> {
+        self.write_fully(&self.streams[index], src)
+    }
+
+    /// Fills `dst` from `stream`, re-arming the deadline before each read
+    /// so a message arriving in pieces can't outlast it.
+    fn read_fully(&self, mut stream: &TcpStream, mut dst: &mut [u8]) -> io::Result<()> {
+        while !dst.is_empty() {
+            self.arm(stream)?;
+            match stream.read(dst) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => dst = &mut dst[n..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(timed_out(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes all of `src` to `stream`, re-arming the deadline before each
+    /// write.
+    fn write_fully(&self, mut stream: &TcpStream, mut src: &[u8]) -> io::Result<()> {
+        while !src.is_empty() {
+            self.arm(stream)?;
+            match stream.write(src) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => src = &src[n..],
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(timed_out(error)),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -98,20 +238,18 @@ impl AllGather for TcpAllGather {
         let n = src.len();
         if self.rank == 0 {
             dst[..n].copy_from_slice(src);
-            for (stream, chunk) in self
-                .streams
-                .iter_mut()
-                .zip(dst[n..].chunks_exact_mut(n.max(1)))
-            {
-                stream.read_exact(&mut chunk[..n])?;
+            for (index, chunk) in dst[n..].chunks_exact_mut(n.max(1)).enumerate() {
+                if index == self.streams.len() {
+                    break;
+                }
+                self.read_from(index, &mut chunk[..n])?;
             }
-            for stream in &mut self.streams {
-                stream.write_all(dst)?;
+            for index in 0..self.streams.len() {
+                self.write_to(index, dst)?;
             }
         } else {
-            let stream = &mut self.streams[0];
-            stream.write_all(src)?;
-            stream.read_exact(dst)?;
+            self.write_to(0, src)?;
+            self.read_from(0, dst)?;
         }
         Ok(())
     }
@@ -229,6 +367,222 @@ impl SideChannel {
     }
 }
 
+/// Handshake sent by every rank before the abort channel starts.
+const ABORT_HELLO: [u8; 8] = *b"jrsabrt\x01";
+/// Frame: an abort, followed by a little-endian `u16` length and a reason.
+const ABORT_FRAME: u8 = 1;
+/// Frame: the sender closed its group normally.
+const CLOSE_FRAME: u8 = 2;
+/// Longest reason sent in an abort frame.
+const MAX_REASON: usize = 1024;
+
+/// The setup connections, cloned before setup for the abort channel.
+pub struct AbortStreams {
+    rank: usize,
+    size: usize,
+    streams: Vec<TcpStream>,
+}
+
+impl AbortStreams {
+    /// Clones `tcp`'s connections, for a group of `size` ranks.
+    pub fn clone_from(tcp: &TcpAllGather, size: usize) -> io::Result<Self> {
+        Ok(Self {
+            rank: tcp.rank,
+            size,
+            streams: tcp
+                .streams
+                .iter()
+                .map(TcpStream::try_clone)
+                .collect::<io::Result<_>>()?,
+        })
+    }
+
+    /// Clears the setup deadline's socket timeouts, for when no abort
+    /// channel starts.
+    pub fn release(self) -> io::Result<()> {
+        TcpAllGather {
+            rank: self.rank,
+            streams: self.streams,
+            deadline: None,
+        }
+        .set_deadline(None)
+    }
+}
+
+/// The connections an abort channel writes to.
+struct Peers {
+    streams: Vec<TcpStream>,
+    closing: AtomicBool,
+}
+
+impl Peers {
+    /// Sends `reason` to every peer and closes the connections.
+    fn abort(&self, reason: &str) {
+        if self.closing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let reason = truncate(reason, MAX_REASON);
+        let len = u16::try_from(reason.len()).unwrap_or(u16::MAX);
+        let mut frame = vec![ABORT_FRAME];
+        frame.extend_from_slice(&len.to_le_bytes());
+        frame.extend_from_slice(reason.as_bytes());
+        self.send_and_close(&frame);
+    }
+
+    /// Tells every peer this rank closed normally and closes the
+    /// connections.
+    fn close(&self) {
+        if !self.closing.swap(true, Ordering::AcqRel) {
+            self.send_and_close(&[CLOSE_FRAME]);
+        }
+    }
+
+    fn send_and_close(&self, frame: &[u8]) {
+        for mut stream in &self.streams {
+            // Best effort: the peer may be gone.
+            let _ = stream.write_all(frame);
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// The longest prefix of `text` of at most `max` bytes, on a character
+/// boundary.
+fn truncate(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// jaccl-rs's abort channel: the setup TCP connections stay open after
+/// setup, and a fault on any rank (an abort, a timeout, a failed transfer,
+/// or its process exiting) aborts every rank. Rank 0 relays between the
+/// others. Dropping the channel closes it, aborting the peers only if this
+/// rank's group faulted.
+pub struct AbortChannel {
+    peers: Arc<Peers>,
+    failure: Arc<Failure>,
+    watchers: Vec<JoinHandle<()>>,
+}
+
+impl AbortChannel {
+    /// Handshakes with every rank over `streams` (bounded by `deadline`),
+    /// then watches them: a peer's abort, or a connection lost before the
+    /// peer closed normally, aborts `failure`, and a fault recorded in
+    /// `failure` is sent to every peer.
+    pub fn start(
+        streams: AbortStreams,
+        deadline: Option<Instant>,
+        failure: &Arc<Failure>,
+    ) -> Result<Self> {
+        let rank = streams.rank;
+        let mut tcp = TcpAllGather {
+            rank,
+            streams: streams.streams,
+            deadline,
+        };
+        let mut all = vec![0; ABORT_HELLO.len() * streams.size];
+        tcp.all_gather(&ABORT_HELLO, &mut all)?;
+        remaining(deadline)?;
+        if all
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .any(|hello| *hello != ABORT_HELLO)
+        {
+            return Err(Error::Protocol(
+                "every rank must enable the abort channel".into(),
+            ));
+        }
+        tcp.set_deadline(None)?;
+        let mut channel = Self {
+            peers: Arc::new(Peers {
+                streams: tcp.streams,
+                closing: AtomicBool::new(false),
+            }),
+            failure: Arc::clone(failure),
+            watchers: Vec::new(),
+        };
+        if let Err(error) = channel.spawn_watchers(rank) {
+            // Peers that finished the handshake must not wait on this rank;
+            // dropping the channel then joins the watchers already started.
+            channel.peers.abort("its abort channel failed to start");
+            return Err(error.into());
+        }
+        // Weak: an abort handle outliving the group must not keep its
+        // connections open.
+        let peers = Arc::downgrade(&channel.peers);
+        failure.on_fault(Box::new(move |reason| {
+            if let Some(peers) = Weak::upgrade(&peers) {
+                peers.abort(reason);
+            }
+        }));
+        Ok(channel)
+    }
+
+    fn spawn_watchers(&mut self, rank: usize) -> io::Result<()> {
+        for (index, stream) in self.peers.streams.iter().enumerate() {
+            let peer = if rank == 0 { index + 1 } else { 0 };
+            let (stream, peers, failure) = (
+                stream.try_clone()?,
+                Arc::clone(&self.peers),
+                Arc::clone(&self.failure),
+            );
+            let watcher = thread::Builder::new()
+                .name(format!("jaccl-rs-abort-{peer}"))
+                .spawn(move || watch(stream, peer, &peers, &failure))?;
+            self.watchers.push(watcher);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for AbortChannel {
+    fn drop(&mut self) {
+        // After a fault, the peers must hear an abort even if the notifier
+        // has not run yet; otherwise a close would end their watch quietly.
+        match self.failure.reason() {
+            Some(reason) => self.peers.abort(reason),
+            None => self.peers.close(),
+        }
+        for watcher in self.watchers.drain(..) {
+            let _ = watcher.join();
+        }
+    }
+}
+
+/// Reads `peer`'s frames until it closes or aborts.
+fn watch(mut stream: TcpStream, peer: usize, peers: &Peers, failure: &Failure) {
+    let mut kind = [0];
+    let reason = match stream.read_exact(&mut kind) {
+        Ok(()) if kind[0] == CLOSE_FRAME => return,
+        Ok(()) if kind[0] == ABORT_FRAME => match read_reason(&mut stream) {
+            Some(reason) => format!("rank {peer} aborted: {reason}"),
+            None => format!("rank {peer} aborted"),
+        },
+        Ok(()) => format!(
+            "unexpected abort channel frame {} from rank {peer}",
+            kind[0]
+        ),
+        Err(_) => format!("lost the connection to rank {peer}"),
+    };
+    // A connection this rank closed is not the peer's fault.
+    if !peers.closing.load(Ordering::Acquire) {
+        failure.abort(&reason);
+    }
+}
+
+fn read_reason(stream: &mut TcpStream) -> Option<String> {
+    let mut len = [0; 2];
+    stream.read_exact(&mut len).ok()?;
+    let len = usize::from(u16::from_le_bytes(len)).min(MAX_REASON);
+    let mut reason = vec![0; len];
+    stream.read_exact(&mut reason).ok()?;
+    Some(String::from_utf8_lossy(&reason).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use librdma_rs::Gid;
@@ -255,6 +609,57 @@ mod tests {
         std::iter::once(first)
             .chain(handles.into_iter().map(|handle| handle.join().unwrap()))
             .collect()
+    }
+
+    #[test]
+    fn a_lost_connection_aborts_the_peer() {
+        use std::sync::Arc;
+
+        let results = tcp_ranks(2, |rank, tcp| {
+            let failure = Arc::new(Failure::default());
+            let streams = AbortStreams::clone_from(&tcp, 2).unwrap();
+            let channel = AbortChannel::start(streams, None, &failure).unwrap();
+            if rank == 1 {
+                // As if the process died: the connection ends without a
+                // close frame.
+                tcp.streams[0].shutdown(Shutdown::Both).unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while failure.check().is_ok() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            drop(channel);
+            failure.check()
+        });
+        std::assert_matches!(&results[0], Err(Error::Aborted(reason)) if reason.contains("rank 1"));
+    }
+
+    #[test]
+    fn dropping_a_faulted_channel_aborts_the_peer() {
+        use std::sync::Arc;
+
+        let results = tcp_ranks(2, |rank, tcp| {
+            let failure = Arc::new(Failure::default());
+            let streams = AbortStreams::clone_from(&tcp, 2).unwrap();
+            let channel = AbortChannel::start(streams, None, &failure).unwrap();
+            if rank == 1 {
+                // The group faulted, but its notifier has not run when the
+                // group is freed.
+                failure.abort_unnotified("watchdog");
+                drop(channel);
+                return failure.check();
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while failure.check().is_ok() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            drop(channel);
+            failure.check()
+        });
+        std::assert_matches!(
+            &results[0],
+            Err(Error::Aborted(reason)) if reason == "rank 1 aborted: watchdog"
+        );
     }
 
     #[test]

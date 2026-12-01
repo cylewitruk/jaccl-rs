@@ -48,12 +48,13 @@
 //! Collectives take `&mut self`. With several wires, a large collective
 //! runs one scoped thread per extra wire, as JACCL's thread pool does.
 
+mod cancel;
 mod config;
 mod data;
 mod element;
 mod error;
-#[cfg(test)]
-mod fake;
+#[cfg(any(test, feature = "fake"))]
+pub mod fake;
 mod group;
 mod link;
 mod mesh;
@@ -65,6 +66,7 @@ mod split;
 mod tests;
 pub mod wire;
 
+pub use crate::cancel::AbortHandle;
 pub use crate::config::{Config, Devices};
 pub use crate::element::{Bool, Dtype, Element, ReduceOp};
 pub use crate::error::{Error, Result};

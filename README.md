@@ -7,7 +7,14 @@ Wire-compatible with JACCL as shipped in MLX 0.32.5, built on
 
 > **Unofficial.** Not affiliated with, endorsed by or supported by Apple or the MLX project.
 
-**Status:** ported and tested against in-process fakes; not yet run on hardware or against MLX.
+**Status:** tested on two Thunderbolt 5 Macs, against itself and against MLX 0.32.4's JACCL
+(mesh and ring, either side as rank 0). Large messages match JACCL's throughput, and small
+messages have 3–4× lower latency than going through MLX.
+
+| Crate | Description |
+| ---- | ---- |
+| [`jaccl-rs`](crates/jaccl-rs) | The port, as a Rust library. |
+| [`jaccl-rs-ffi`](crates/jaccl-rs-ffi) | A C ABI over it (`libjaccl_rs_ffi.dylib`), for C callers and Python's `ctypes`. |
 
 ## Usage
 
@@ -30,6 +37,20 @@ group.all_reduce_in_place(ReduceOp::Sum, &mut data)?;
 
 Messages are staged through registered buffers of JACCL's 8 size classes (4 KiB to 512 KiB),
 so any length works, including beyond Thunderbolt's 16,773,120-byte message limit.
+
+### Beyond JACCL
+
+JACCL blocks indefinitely on a missing peer. jaccl-rs adds opt-in cancellation:
+
+- `Group::set_timeout`: a per-call deadline.
+- `Group::abort_handle`: abort from another thread.
+- `Config::with_setup_timeout`: bound setup.
+- `Config::with_abort_channel`: keep the TCP side channel open, so a fault on any rank, or its
+  process exiting, aborts every rank. Every rank must enable it, so not with MLX ranks.
+
+A failed, timed-out or aborted call poisons the group; form a new one.
+
+The `fake` feature provides an in-process transport for testing without RDMA hardware.
 
 ### Not ported
 

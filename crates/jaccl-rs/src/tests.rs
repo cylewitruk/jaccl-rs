@@ -1,9 +1,9 @@
 //! Collectives across in-process ranks on fake links.
 
 use std::net::TcpListener;
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 
@@ -95,7 +95,7 @@ impl Topology {
                         self.classes,
                     )
                     .expect("group setup");
-                    assert_eq!(matches!(group, Group::Ring(_)), self.ring);
+                    assert_eq!(group.is_ring(), self.ring);
                     assert_eq!((group.rank(), group.size()), (rank, self.size));
                     f(rank, &mut group)
                 })
@@ -452,15 +452,210 @@ fn staging_sends_booleans_as_zero_or_one() {
 }
 
 #[test]
-fn init_rejects_an_invalid_topology_before_waiting_for_peers() {
+fn connect_rejects_an_invalid_topology_before_waiting_for_peers() {
     let devices = Config::parse_devices("[[null, null], [null, null]]").unwrap();
     let config = Config::new(0, devices)
         .unwrap()
         .with_coordinator("127.0.0.1:0");
     let (tx, rx) = mpsc::channel();
-    thread::spawn(move || tx.send(crate::init(&config).map(drop)));
+    thread::spawn(move || {
+        let fabric = Arc::new(Fabric::default());
+        let group = Group::connect(&mut fabric.backend(), &config, SizeClasses::Enabled);
+        tx.send(group.map(drop))
+    });
     let result = rx
         .recv_timeout(Duration::from_secs(10))
         .expect("init waited for peers");
     std::assert_matches!(result, Err(Error::Config(_)));
+}
+
+/// A loopback coordinator address with a free port.
+fn coordinator() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().to_string()
+}
+
+/// Connects every rank of `topology` over TCP at a fresh coordinator, each
+/// with its config adjusted by `configure`, and runs `f` on the result.
+fn connect_ranks<T: Send + 'static>(
+    topology: Topology,
+    configure: impl Fn(usize, Config) -> Config + Send + Sync + 'static,
+    f: impl Fn(usize, crate::Result<Group<FakeLink>>) -> T + Send + Sync + 'static,
+) -> Vec<T> {
+    let fabric = Arc::new(Fabric::default());
+    let addr = coordinator();
+    let (configure, f) = (Arc::new(configure), Arc::new(f));
+    let handles: Vec<_> = (0..topology.size)
+        .map(|rank| {
+            let (fabric, addr, configure, f) = (
+                Arc::clone(&fabric),
+                addr.clone(),
+                Arc::clone(&configure),
+                Arc::clone(&f),
+            );
+            thread::spawn(move || {
+                let config = configure(rank, topology.config(rank).with_coordinator(addr));
+                f(
+                    rank,
+                    Group::connect(&mut fabric.backend(), &config, topology.classes),
+                )
+            })
+        })
+        .collect();
+    handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect()
+}
+
+fn with_abort_channel(_: usize, config: Config) -> Config {
+    config
+        .with_abort_channel(true)
+        .with_setup_timeout(Some(Duration::from_secs(10)))
+}
+
+#[test]
+fn a_timed_out_call_poisons_the_group() {
+    let done = Arc::new(Barrier::new(2));
+    let results = mesh(2, 1).run(move |rank, group| {
+        let result = (rank == 0).then(|| {
+            group.set_timeout(Some(Duration::from_millis(100)));
+            let start = Instant::now();
+            let first = group.all_gather(&[1; 64], &mut [0; 128]);
+            let elapsed = start.elapsed();
+            let later = group.barrier();
+            (first, elapsed, later)
+        });
+        done.wait();
+        result
+    });
+    let (first, elapsed, later) = results.into_iter().next().flatten().unwrap();
+    std::assert_matches!(first, Err(Error::TimedOut(_)));
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+    std::assert_matches!(later, Err(Error::TimedOut(_)));
+}
+
+#[test]
+fn an_abort_wakes_a_blocked_call() {
+    let done = Arc::new(Barrier::new(2));
+    let results = mesh(2, 1).run(move |rank, group| {
+        let result = (rank == 0).then(|| {
+            let handle = group.abort_handle();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                handle.abort("watchdog");
+            });
+            group.all_gather(&[1; 64], &mut [0; 128])
+        });
+        done.wait();
+        result
+    });
+    std::assert_matches!(
+        results.into_iter().next().flatten(),
+        Some(Err(Error::Aborted(reason))) if reason == "watchdog"
+    );
+}
+
+#[test]
+fn the_abort_channel_needs_the_tcp_side_channel() {
+    let fabric = Arc::new(Fabric::default());
+    let gather = local_all_gathers(2).into_iter().next().unwrap();
+    let result = Group::new(
+        &mut fabric.backend(),
+        &mesh(2, 1).config(0).with_abort_channel(true),
+        SideChannel::new(2, gather),
+        SizeClasses::Enabled,
+    );
+    std::assert_matches!(result, Err(Error::InvalidArgument(_)));
+}
+
+#[test]
+fn the_abort_channel_aborts_a_peer_blocked_in_a_collective() {
+    let results = connect_ranks(mesh(2, 1), with_abort_channel, |rank, group| {
+        let mut group = group.unwrap();
+        if rank == 1 {
+            thread::sleep(Duration::from_millis(50));
+            group.abort_handle().abort("rank one gave up");
+        }
+        group.all_gather(&[1; 64], &mut [0; 128])
+    });
+    std::assert_matches!(
+        &results[0],
+        Err(Error::Aborted(reason)) if reason.contains("rank 1 aborted: rank one gave up")
+    );
+    std::assert_matches!(&results[1], Err(Error::Aborted(_)));
+}
+
+#[test]
+fn rank_0_relays_an_abort_to_the_other_ranks() {
+    let results = connect_ranks(mesh(3, 1), with_abort_channel, |rank, group| {
+        let mut group = group.unwrap();
+        if rank == 2 {
+            thread::sleep(Duration::from_millis(50));
+            group.abort_handle().abort("rank two gave up");
+        }
+        group.all_gather(&[1; 64], &mut [0; 192])
+    });
+    for result in &results {
+        std::assert_matches!(result, Err(Error::Aborted(reason)) if reason.contains("rank two gave up"));
+    }
+}
+
+#[test]
+fn a_timeout_aborts_the_peers_too() {
+    let results = connect_ranks(mesh(2, 1), with_abort_channel, |rank, group| {
+        let mut group = group.unwrap();
+        // Both wait for a message neither sends; only rank 0 has a timeout.
+        if rank == 0 {
+            group.set_timeout(Some(Duration::from_millis(100)));
+        }
+        group.recv(&mut [0; 64], 1 - rank)
+    });
+    std::assert_matches!(&results[0], Err(Error::TimedOut(_)));
+    std::assert_matches!(&results[1], Err(Error::Aborted(_)));
+}
+
+#[test]
+fn closing_a_group_normally_does_not_abort_its_peers() {
+    let closed = Arc::new(Barrier::new(2));
+    let results = connect_ranks(mesh(2, 1), with_abort_channel, move |rank, group| {
+        let mut group = group.unwrap();
+        group.all_gather(&[1; 64], &mut [0; 128]).unwrap();
+        if rank == 1 {
+            drop(group);
+            closed.wait();
+            return Ok(());
+        }
+        closed.wait();
+        thread::sleep(Duration::from_millis(100));
+        group.check()
+    });
+    assert!(results.iter().all(Result::is_ok), "{results:?}");
+}
+
+#[test]
+fn setup_times_out_without_peers() {
+    let config = mesh(2, 1)
+        .config(0)
+        .with_coordinator(coordinator())
+        .with_setup_timeout(Some(Duration::from_millis(200)));
+    let fabric = Arc::new(Fabric::default());
+    let start = Instant::now();
+    let result = Group::connect(&mut fabric.backend(), &config, SizeClasses::Enabled);
+    std::assert_matches!(result, Err(Error::TimedOut(_)));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn the_abort_channel_needs_every_rank() {
+    let results = connect_ranks(
+        mesh(2, 1),
+        |rank, config| {
+            config
+                .with_abort_channel(rank == 0)
+                .with_setup_timeout(Some(Duration::from_millis(500)))
+        },
+        |_, group| group.map(drop),
+    );
+    assert!(results[0].is_err(), "{results:?}");
 }
