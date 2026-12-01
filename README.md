@@ -1,13 +1,41 @@
 # jaccl-rs
 
 Unofficial Rust-native port of MLX's JACCL: collective communication (all-reduce, all-gather,
-send/recv) for Apple silicon Macs over RDMA on Thunderbolt 5 (macOS 26.2+). Wire-compatible with
-JACCL, built on [librdma-rs](https://github.com/cylewitruk/librdma-rs), with zero-copy buffer
-handling and no C++ toolchain.
+reduce-scatter, send/recv) for Apple silicon Macs over RDMA on Thunderbolt 5 (macOS 26.2+).
+Wire-compatible with JACCL as shipped in MLX 0.32.5, built on
+[librdma-rs](https://github.com/cylewitruk/librdma-rs), with no C++ toolchain.
 
 > **Unofficial.** Not affiliated with, endorsed by or supported by Apple or the MLX project.
 
-**Status:** scaffold; nothing is implemented yet.
+**Status:** ported and tested against in-process fakes; not yet run on hardware or against MLX.
+
+## Usage
+
+```rust
+use jaccl_rs::{Config, ReduceOp};
+
+// JACCL_RANK, JACCL_IBV_DEVICES and JACCL_COORDINATOR (or the MLX_* names),
+// as for MLX's `jaccl` backend.
+let mut group = jaccl_rs::init(&Config::from_env()?)?;
+let mut data = vec![1.0_f32; 1024];
+group.all_reduce_in_place(ReduceOp::Sum, &mut data)?;
+```
+
+| JACCL | jaccl-rs |
+| ---- | ---- |
+| side channel (TCP via rank 0, or a custom all-gather) | `TcpAllGather`, `AllGather` |
+| `MeshGroup`, `RingGroup`, `init` | `MeshGroup`, `RingGroup`, `Group`, `init` |
+| `all_sum` / `all_max` / `all_min` | `all_reduce` / `all_reduce_in_place` with `ReduceOp` |
+| `all_gather`, `sum_scatter`, `send`, `recv`, `barrier` | same names |
+
+Messages are staged through registered buffers of JACCL's 8 size classes (4 KiB to 512 KiB),
+so any length works, including beyond Thunderbolt's 16,773,120-byte message limit.
+
+### Not ported
+
+- MLX's `GroupImpl` adapter (array plumbing; MLX-side only) and group `split` (unsupported in
+  JACCL too).
+- JACCL's fixed thread pool: extra wires run on scoped threads per collective.
 
 ## Requirements
 
@@ -28,6 +56,23 @@ repository:
 
 ```bash
 cargo nextest run
+```
+
+Unit and property tests run the collectives across in-process ranks on fake links that enforce
+Thunderbolt's rules (sends wait for receives, matching frame counts, per-PD registration). No
+test opens an RDMA device.
+
+### On hardware
+
+`examples/smoke.rs` runs a fixed sequence of all-gathers, all-reduces and send/recv and verifies
+the results; `examples/mlx_peer.py` runs the same sequence through MLX, so either side can be
+JACCL:
+
+```bash
+# Every rank: the same environment as for MLX's jaccl backend.
+export MLX_RANK=0 MLX_IBV_DEVICES=devices.json MLX_JACCL_COORDINATOR=172.31.251.1:12345
+cargo run --release --example smoke             # jaccl-rs rank
+python crates/jaccl-rs/examples/mlx_peer.py     # or an MLX rank
 ```
 
 ## License

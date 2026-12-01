@@ -5,8 +5,8 @@ Licensed under the MIT license or the Apache License, Version 2.0, at your optio
 -------------------------------------------------------------------------------
 
 jaccl-rs is a port of JACCL, part of MLX (https://github.com/ml-explore/mlx).
-Its protocol, framing and algorithms are derived from MLX's JACCL sources,
-used under the MIT license:
+Its protocol, framing and algorithms are derived from MLX's JACCL sources
+(mlx/distributed/jaccl at MLX v0.32.5), used under the MIT license:
 
   MIT License
 

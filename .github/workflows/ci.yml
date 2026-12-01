@@ -42,6 +42,5 @@ jobs:
           tool: cargo-nextest
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
-      # `--no-tests=pass` until the crate has tests.
-      - run: cargo nextest run --all-features --no-tests=pass
+      - run: cargo nextest run --all-features
       - run: cargo test --workspace --all-features --doc
