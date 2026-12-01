@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
@@ -15,7 +15,7 @@ categories = ["network-programming", "concurrency", "os::macos-apis"]
 # To build against a local librdma-rs checkout, see "Developing against a local
 # librdma-rs" in the README.
 librdma-rs = "0.1"
-jaccl-rs = { path = "crates/jaccl-rs", version = "0.1.1" }
+jaccl-rs = { path = "crates/jaccl-rs", version = "0.1.2" }
 
 bytemuck = { version = "1", features = ["derive"] }
 half = { version = "2", features = ["bytemuck"] }
