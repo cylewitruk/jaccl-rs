@@ -64,6 +64,14 @@ TLS-wrapped one) or one a `Rendezvous` establishes (`TcpDial`, `TcpAccept`). Ide
 cancellable `SetupContext` are optional. Each channel uses one queue pair, and Apple's provider
 allows 3 per process (shared with any group), so one process reaches at most 3 peers.
 
+`ChannelSet` opens a process's channels to several peers as one operation with one agreed outcome:
+every member commits, or every member fails (a member that voted to commit but couldn't learn the
+outcome reports `Error::OutcomeUnknown`). Members find each other through a bootstrap `Store`
+(`set` and `try_get` to implement your own: a launcher, etcd, Redis), with `MemoryStore`,
+`ScopedStore` and `TcpStore` provided. `TcpStore` detects members that disappear, so the others
+fail promptly instead of at a deadline. `ChannelSet::from_config` sets one up from a JACCL config,
+with rank 0 hosting the store at the coordinator.
+
 The `fake` feature provides an in-process transport for testing without RDMA hardware.
 
 ### Not ported

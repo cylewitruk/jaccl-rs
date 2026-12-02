@@ -11,8 +11,8 @@ use std::{mem, ptr};
 
 use jaccl_rs::channel::PROTOCOL_VERSION;
 use jaccl_rs::{
-    Backend, Channel, ChannelBuilder, ChannelOptions, Config, Error, Event, Link, RdmaBackend,
-    RdmaLink, Ready, RequestId, SetupContext, Ticket,
+    Backend, Channel, ChannelBuilder, ChannelOptions, ChannelSet, Config, Error, Event, Link,
+    RdmaBackend, RdmaLink, Ready, RequestId, SetupContext, Ticket,
 };
 
 use super::{
@@ -354,6 +354,163 @@ where
         let handle = Box::into_raw(Box::new(ChannelHandle::new(channel)));
         // SAFETY: checked non-NULL above; writable (caller).
         unsafe { store(out, handle, "out") }
+    })
+}
+
+/// Opens this rank's channels to `peers` as one set; see `jaccl_rs.h`.
+///
+/// # Safety
+///
+/// `devices_json` and `coordinator` are NULL or NUL-terminated; `peers` is
+/// NULL or valid for `n_peers` reads; `options` is NULL or valid for
+/// `n_peers` reads of pointers, each NULL or a valid options struct;
+/// `advertise` is NULL or NUL-terminated; `out` is NULL or valid for
+/// `n_peers` writes.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments, reason = "mirrors the C signature")]
+pub unsafe extern "C" fn jaccl_rs_channel_set_open(
+    rank: i32,
+    devices_json: *const c_char,
+    coordinator: *const c_char,
+    generation: u64,
+    n_peers: u32,
+    peers: *const i32,
+    options: *const *const jaccl_rs_channel_options,
+    advertise: *const c_char,
+    flags: u32,
+    timeout_ns: i64,
+    out: *mut *mut jaccl_rs_channel,
+) -> i32 {
+    let backend = || {
+        if !jaccl_rs::is_available() {
+            return Err(Fail::new(
+                status::UNAVAILABLE,
+                "librdma.dylib can't be loaded (macOS 26.2 or later is required)",
+            ));
+        }
+        Ok(RdmaBackend::new()?)
+    };
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        set_open(
+            backend,
+            (rank, devices_json, coordinator, generation),
+            (n_peers, peers, options),
+            advertise,
+            flags,
+            timeout_ns,
+            out,
+        )
+    }
+}
+
+/// # Safety
+///
+/// As [`jaccl_rs_channel_set_open`].
+unsafe fn set_open<B: Backend>(
+    backend: impl FnOnce() -> Outcome<B>,
+    (rank, devices_json, coordinator, generation): (i32, *const c_char, *const c_char, u64),
+    (n_peers, peers, options): (u32, *const i32, *const *const jaccl_rs_channel_options),
+    advertise: *const c_char,
+    flags: u32,
+    timeout_ns: i64,
+    out: *mut *mut ChannelHandle<B::Link>,
+) -> i32
+where
+    B::Link: 'static,
+{
+    guard(|| {
+        let n = usize::try_from(n_peers).map_err(|_| Fail::invalid("n_peers is too large"))?;
+        if !out.is_null() {
+            for i in 0..n {
+                // SAFETY: valid for `n_peers` writes (caller).
+                unsafe { out.add(i).write(ptr::null_mut()) };
+            }
+        }
+        // Errors that keep this rank from joining: returned at once.
+        let rank = index(rank, "rank")?;
+        // SAFETY: NULL or NUL-terminated (caller).
+        let devices = unsafe { string(devices_json, "devices_json") }?;
+        // SAFETY: as above.
+        let coordinator = unsafe { string(coordinator, "coordinator") }?;
+        let config =
+            Config::new(rank, Config::parse_devices(devices)?)?.with_coordinator(coordinator);
+        // Everything else fails the set collectively, the backend starting
+        // included (only for this rank's first edge).
+        let mut builder = ChannelSet::from_config(&config, generation);
+        let mut ids = Vec::with_capacity(n);
+        if n > 0 && peers.is_null() {
+            builder = builder.local_error("peers is NULL");
+        }
+        if n > 0 && out.is_null() {
+            builder = builder.local_error("out is NULL");
+        }
+        if flags != 0 {
+            builder = builder.local_error(format!("unknown flags {flags:#x}"));
+        }
+        if !advertise.is_null() {
+            // SAFETY: NUL-terminated (caller).
+            match unsafe { string(advertise, "advertise") }.map(str::parse) {
+                Ok(Ok(ip)) => builder = builder.advertise(ip),
+                _ => builder = builder.local_error("advertise is not an IP address"),
+            }
+        }
+        if !peers.is_null() {
+            for i in 0..n {
+                // SAFETY: valid for `n_peers` reads (caller).
+                let peer = unsafe { peers.add(i).read() };
+                let element = if options.is_null() {
+                    ptr::null()
+                } else {
+                    // SAFETY: valid for `n_peers` reads (caller).
+                    unsafe { options.add(i).read() }
+                };
+                // SAFETY: NULL or a valid options struct (caller).
+                let resolved = unsafe { self::options(element) };
+                match (u64::try_from(peer), resolved) {
+                    (Ok(peer), Ok(resolved)) => {
+                        ids.push(peer);
+                        builder = builder.peer(peer, resolved);
+                    }
+                    (Err(_), _) => {
+                        builder = builder.local_error(format!("peer {peer} is negative"));
+                    }
+                    (_, Err(fail)) => {
+                        builder = builder.local_error(format!("options[{i}]: {}", fail.message));
+                    }
+                }
+            }
+        }
+        let cx = SetupContext::new(
+            timeout(timeout_ns).and_then(|timeout| Instant::now().checked_add(timeout)),
+            None,
+        );
+        let mut init = Some(backend);
+        let mut started: Option<B> = None;
+        let open = |device: &str| -> jaccl_rs::Result<B::Link> {
+            if started.is_none()
+                && let Some(init) = init.take()
+            {
+                started = Some(init().map_err(|fail| Error::Config(fail.message))?);
+            }
+            match started.as_mut() {
+                Some(backend) => backend.open(device),
+                None => Err(Error::Config("the RDMA backend didn't start".into())),
+            }
+        };
+        let mut set = builder.connect_with(open, &cx)?;
+        // Every handle staged before any is published.
+        let handles: Vec<_> = ids
+            .iter()
+            .map(|peer| set.take(*peer).map(ChannelHandle::new))
+            .collect::<Option<_>>()
+            .ok_or_else(|| Fail::new(status::INTERNAL, "a committed set lacks a channel"))?;
+        for (i, handle) in handles.into_iter().enumerate() {
+            // SAFETY: non-NULL (a NULL `out` failed the set) and valid for
+            // `n_peers` writes (caller).
+            unsafe { out.add(i).write(Box::into_raw(Box::new(handle))) };
+        }
+        Ok(())
     })
 }
 

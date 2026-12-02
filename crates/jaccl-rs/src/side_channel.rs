@@ -276,7 +276,7 @@ fn rank_bytes(rank: usize) -> Result<[u8; 4]> {
 
 /// Parses `ip:port` (split at the first colon, as JACCL does) to an IPv4
 /// socket address.
-fn parse_address(ip_port: &str) -> Result<SocketAddr> {
+pub fn parse_address(ip_port: &str) -> Result<SocketAddr> {
     let invalid = || Error::Config(format!("can't parse address {ip_port}"));
     let (ip, port) = ip_port.split_once(':').ok_or_else(invalid)?;
     let port: u16 = port.parse().map_err(|_| invalid())?;

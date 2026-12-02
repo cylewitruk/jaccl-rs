@@ -41,6 +41,9 @@ pub mod status {
     pub const TRUNCATED: i32 = -9;
     /// The peer closed the channel.
     pub const CLOSED: i32 = -10;
+    /// A channel set's member voted to commit but couldn't learn the
+    /// decision: the set may have committed.
+    pub const OUTCOME_UNKNOWN: i32 = -11;
 }
 
 /// `jaccl_rs_init` flag: prefer a ring (`JACCL_RS_PREFER_RING`).
@@ -87,6 +90,7 @@ fn status_of(error: &Error) -> i32 {
         Error::WouldBlock => status::WOULD_BLOCK,
         Error::Truncated { .. } => status::TRUNCATED,
         Error::Closed(_) => status::CLOSED,
+        Error::OutcomeUnknown(_) => status::OUTCOME_UNKNOWN,
         _ => status::FAILED,
     }
 }

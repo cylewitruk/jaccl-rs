@@ -60,6 +60,7 @@ extern "C" {
 #define JACCL_RS_ERR_TRUNCATED (-9)
 /* Channels: the peer closed the channel. */
 #define JACCL_RS_ERR_CLOSED (-10)
+#define JACCL_RS_ERR_OUTCOME_UNKNOWN (-11) /* a channel set member couldn't learn the outcome */
 
 /* jaccl_rs_init flags. */
 /* Prefer a ring to a mesh when the devices form both. */
@@ -267,6 +268,46 @@ int32_t jaccl_rs_channel_connect_fd(int fd, const char *device,
                                     const jaccl_rs_channel_options *options, uint64_t local_id,
                                     uint64_t expected_peer_id, int64_t timeout_ns,
                                     jaccl_rs_channel **out);
+
+/*
+ * Opens rank `rank`'s channels to `peers` (`n_peers` ranks, NULL only when
+ * 0) as one set with one agreed outcome. Every rank of `devices_json`
+ * calls this with the same `generation`, which must differ between
+ * attempts; a rank with no peers still calls it (n_peers 0). Rank 0 hosts
+ * the set's store at `coordinator` (not while a group is being set up
+ * through it); each channel uses the device matrix's first device to its
+ * peer.
+ *
+ * `options` is NULL (all defaults) or `n_peers` pointers, each NULL
+ * (defaults) or a sized options struct. `advertise` is NULL (this rank's
+ * address towards the coordinator) or the IP peers dial for its edges.
+ * `flags` must be 0. `timeout_ns` bounds every wait (negative: none);
+ * without one, a lost rank is still detected through the store.
+ *
+ * Returns at once, without joining, if `rank`, `devices_json` or
+ * `coordinator` is invalid, or if the store can't be reached before the
+ * timeout (joining retries until the host listens); the other ranks then
+ * fail at their deadline. Once joined, a rank that disappears is detected,
+ * so the others fail promptly. Every other problem (NULL `peers` or `out`,
+ * unknown flags, a bad `advertise` or options element, a missing device,
+ * librdma failing to load) fails every rank together. A rank with no
+ * peers never loads librdma. Rank 0 serves the store until every rank that
+ * joined has finished, then stops (the next generation can reuse the
+ * address); a rank that starts later retries its join until its timeout,
+ * so pass every rank a finite `timeout_ns`.
+ *
+ * Every `out[i]` is cleared first and, if the set commits, set to the
+ * channel to `peers[i]`. JACCL_RS_ERR_ABORTED means the set failed (the
+ * last error names why); JACCL_RS_ERR_OUTCOME_UNKNOWN means this rank voted
+ * to commit but couldn't learn the decision (its channels were faulted, so
+ * its peers' channels fault). Added after channel protocol version 2:
+ * detect it by its symbol.
+ */
+int32_t jaccl_rs_channel_set_open(int32_t rank, const char *devices_json, const char *coordinator,
+                                  uint64_t generation, uint32_t n_peers, const int32_t *peers,
+                                  const jaccl_rs_channel_options *const *options,
+                                  const char *advertise, uint32_t flags, int64_t timeout_ns,
+                                  jaccl_rs_channel **out);
 
 /*
  * Submits a request and stores its ticket in `*ticket`. Once this returns

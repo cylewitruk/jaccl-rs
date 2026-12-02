@@ -39,7 +39,7 @@ Check `jaccl_rs_channel_version()`; the ABI version stays 1. Version 2 adds mess
 receive slot, `flush` and `close`. Both ends must run the same channel version: version 2 rejects a
 version 1 peer at setup. Unlike groups, channels are thread-safe.
 
-Open a channel in one of two ways:
+Open channels in one of three ways:
 
 - **`open`:** the two ranks of a two-rank device matrix, through the TCP coordinator. Compatible
   with jaccl-rs 0.2.0 peers.
@@ -48,6 +48,12 @@ Open a channel in one of two ways:
   `expected_peer_id` must match the peer's. `UINT64_MAX` means none. The library owns the fd from
   the call on: a failed call closes it, and a channel keeps it until it's closed or freed. It was
   added without changing the channel version, so detect it by its symbol.
+- **`set_open`:** this rank's channels to several peers, as one set with one agreed outcome. Every
+  rank of the device matrix calls it with the same `generation` (new for each attempt), and rank 0
+  hosts the set's store at the coordinator. Invalid arguments fail every rank together, except a
+  bad `rank`, `devices_json` or `coordinator`, which return at once (the others then fail at their
+  deadline). `OUTCOME_UNKNOWN` means this rank voted to commit but couldn't learn the outcome. Also
+  detect it by its symbol.
 
 | Call | Use |
 | ---- | ---- |

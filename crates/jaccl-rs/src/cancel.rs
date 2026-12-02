@@ -431,6 +431,15 @@ impl SetupContext {
         self.deadline
     }
 
+    /// This context, ending no later than `deadline`; cancelled with it.
+    #[must_use]
+    pub fn bounded(&self, deadline: Instant) -> Self {
+        Self {
+            deadline: Some(self.deadline.map_or(deadline, |own| own.min(deadline))),
+            cancel: self.cancel.clone(),
+        }
+    }
+
     /// Whether it was cancelled.
     pub fn is_cancelled(&self) -> bool {
         self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)

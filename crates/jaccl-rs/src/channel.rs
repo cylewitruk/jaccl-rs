@@ -31,6 +31,7 @@
 
 mod driver;
 mod protocol;
+mod set;
 mod setup;
 mod state;
 
@@ -44,6 +45,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub use self::protocol::{HEADER_BYTES, PROTOCOL_VERSION};
+pub use self::set::{ChannelSet, ChannelSetBuilder, ConfigSetBuilder};
 pub use self::setup::ChannelBuilder;
 
 use self::driver::Driver;

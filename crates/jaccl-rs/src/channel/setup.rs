@@ -313,6 +313,31 @@ impl ChannelBuilder {
     where
         B::Link: 'static,
     {
+        let device = self.device.clone();
+        self.connect_with(
+            |steps| steps.at("open", backend.open(&device)),
+            rendezvous,
+            cx,
+        )
+    }
+
+    /// As [`connect`](Self::connect), over a link already opened on this
+    /// builder's device (a channel set opens its links one after another).
+    pub fn connect_opened<L: Link + 'static>(
+        self,
+        link: L,
+        rendezvous: impl Rendezvous,
+        cx: &SetupContext,
+    ) -> Result<Channel<L>> {
+        self.connect_with(|_| Ok(link), rendezvous, cx)
+    }
+
+    fn connect_with<L: Link + 'static>(
+        self,
+        open: impl FnOnce(&Steps<'_>) -> Result<L>,
+        rendezvous: impl Rendezvous,
+        cx: &SetupContext,
+    ) -> Result<Channel<L>> {
         let stream = Box::new(rendezvous).establish(cx)?;
         let spoke = Spoke::new(stream.split()?);
         let origin = Arc::new(Origin::default());
@@ -328,11 +353,10 @@ impl ChannelBuilder {
             .expect_peer
             .map_or_else(|| "the peer".into(), |id| format!("peer {id}"));
         let prepared = self.options.validate().and_then(|()| {
-            Steps {
+            open(&Steps {
                 device: &self.device,
                 peer: &expected,
-            }
-            .at("open", backend.open(&self.device))
+            })
         });
         let reason = prepared.as_ref().err().map(ToString::to_string);
         let (prefix, reason) = encode_header(reason.as_deref(), self.local_id);

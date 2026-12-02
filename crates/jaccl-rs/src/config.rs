@@ -214,6 +214,11 @@ impl Config {
             })
     }
 
+    /// The first device rank `src` reaches rank `dst` through, if any.
+    pub fn device(&self, src: usize, dst: usize) -> Option<&str> {
+        self.devices.get(src)?.get(dst)?.first().map(String::as_str)
+    }
+
     /// This rank's mesh devices: `[wire][peer]`, empty for this rank. The
     /// wire count is the fewest devices between any pair.
     pub fn mesh_connectivity(&self) -> Result<Vec<Vec<String>>> {

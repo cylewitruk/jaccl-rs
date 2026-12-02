@@ -65,13 +65,15 @@ mod rdma;
 mod ring;
 mod side_channel;
 mod split;
+mod store;
 #[cfg(test)]
 mod tests;
 pub mod wire;
 
 pub use crate::cancel::{AbortHandle, CancelRegistration, CancelToken, SetupContext};
 pub use crate::channel::{
-    Channel, ChannelBuilder, ChannelOptions, Event, Incoming, Received, RequestId, Ticket,
+    Channel, ChannelBuilder, ChannelOptions, ChannelSet, ChannelSetBuilder, ConfigSetBuilder,
+    Event, Incoming, Received, RequestId, Ticket,
 };
 pub use crate::config::{Config, Devices};
 pub use crate::control::{
@@ -86,4 +88,5 @@ pub use crate::mesh::MeshGroup;
 pub use crate::rdma::{RdmaBackend, RdmaLink};
 pub use crate::ring::RingGroup;
 pub use crate::side_channel::{AllGather, SideChannel, TcpAllGather};
+pub use crate::store::{MemoryStore, ScopedStore, Store, TcpStore, TcpStoreHost};
 pub use crate::wire::{Destination, SizeClasses};

@@ -49,6 +49,11 @@ pub enum Error {
     /// Setup was cancelled through its [`SetupContext`](crate::SetupContext).
     #[error("setup was cancelled")]
     Cancelled,
+    /// This member of a [`ChannelSet`](crate::ChannelSet) voted to commit
+    /// but couldn't learn the set's decision: the set may have committed.
+    /// Its channels were faulted, so its peers' channels fault in turn.
+    #[error("the channel set's outcome is unknown: {0}")]
+    OutcomeUnknown(String),
     /// A channel setup step on the RDMA provider failed.
     #[error("channel setup: {step} on {device} (to {peer}): {source}")]
     Setup {

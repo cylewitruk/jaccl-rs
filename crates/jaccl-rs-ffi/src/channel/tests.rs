@@ -596,3 +596,136 @@ mod connect_fd {
         assert_eq!(b.read_to_end(&mut rest).unwrap(), 0);
     }
 }
+
+mod set_open {
+    use std::ffi::CString;
+    use std::ptr;
+
+    use super::*;
+
+    const TRIANGLE: &str = r#"[[null, "rdma_en0", "rdma_en1"], ["rdma_en0", null, "rdma_en2"], ["rdma_en1", "rdma_en2", null]]"#;
+
+    /// Runs `set_open` for every rank of `TRIANGLE` on `fabric`, rank `r`
+    /// asking for `peers[r]`; returns each rank's status and outputs.
+    fn open_all(
+        peers: [Vec<i32>; 3],
+        bad_options_on: Option<usize>,
+        flags: u32,
+    ) -> Vec<(i32, Vec<usize>)> {
+        let fabric = Arc::new(Fabric::default());
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .to_string();
+        let handles: Vec<_> = peers
+            .into_iter()
+            .enumerate()
+            .map(|(rank, peers)| {
+                let (fabric, addr) = (Arc::clone(&fabric), addr.clone());
+                thread::spawn(move || {
+                    let devices = CString::new(TRIANGLE).unwrap();
+                    let coordinator = CString::new(addr).unwrap();
+                    let bad = jaccl_rs_channel_options {
+                        size: 3,
+                        ..jaccl_rs_channel_options::default()
+                    };
+                    let options: Vec<*const jaccl_rs_channel_options> = peers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| {
+                            if bad_options_on == Some(rank) && i + 1 == peers.len() {
+                                &raw const bad
+                            } else {
+                                ptr::null()
+                            }
+                        })
+                        .collect();
+                    // Anything but NULL: the call must clear them.
+                    let mut out: Vec<*mut ChannelHandle<FakeLink>> =
+                        vec![ptr::dangling_mut(); peers.len()];
+                    let peers_ptr = if peers.is_empty() {
+                        ptr::null()
+                    } else {
+                        peers.as_ptr()
+                    };
+                    let out_ptr = if peers.is_empty() {
+                        ptr::null_mut()
+                    } else {
+                        out.as_mut_ptr()
+                    };
+                    let options_ptr = if peers.is_empty() {
+                        ptr::null()
+                    } else {
+                        options.as_ptr()
+                    };
+                    // SAFETY: strings, arrays and outputs are valid for the
+                    // lengths given.
+                    let status = unsafe {
+                        super::set_open(
+                            || Ok(fabric.backend()),
+                            (
+                                i32::try_from(rank).unwrap(),
+                                devices.as_ptr(),
+                                coordinator.as_ptr(),
+                                1,
+                            ),
+                            (u32::try_from(peers.len()).unwrap(), peers_ptr, options_ptr),
+                            ptr::null(),
+                            flags,
+                            10 * SECOND,
+                            out_ptr,
+                        )
+                    };
+                    let out = out.into_iter().map(|handle| handle as usize).collect();
+                    (status, out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect()
+    }
+
+    fn free(handles: &[usize]) {
+        for &handle in handles {
+            // SAFETY: made by `Box::into_raw` in `set_open`, freed once.
+            drop(unsafe { Box::from_raw(handle as *mut ChannelHandle<FakeLink>) });
+        }
+    }
+
+    #[test]
+    fn a_triangle_opens_through_the_abi() {
+        let results = open_all([vec![1, 2], vec![0, 2], vec![0, 1]], None, 0);
+        for (status, out) in &results {
+            assert_eq!(*status, status::OK, "{}", last_error());
+            assert!(out.iter().all(|&handle| handle != 0));
+            free(out);
+        }
+    }
+
+    #[test]
+    fn ranks_without_peers_pass_null_arrays() {
+        let results = open_all([vec![1], vec![0], vec![]], None, 0);
+        assert!(results.iter().all(|(status, _)| *status == status::OK));
+        for (_, out) in &results {
+            free(out);
+        }
+    }
+
+    #[test]
+    fn a_bad_later_options_element_fails_every_rank_and_clears_outputs() {
+        let results = open_all([vec![1, 2], vec![0, 2], vec![0, 1]], Some(1), 0);
+        for (status, out) in &results {
+            assert_eq!(*status, status::ABORTED);
+            assert!(out.iter().all(|&handle| handle == 0));
+        }
+    }
+
+    #[test]
+    fn unknown_flags_fail_every_rank() {
+        let results = open_all([vec![1], vec![0], vec![]], None, 1 << 7);
+        assert!(results.iter().all(|(status, _)| *status == status::ABORTED));
+    }
+}

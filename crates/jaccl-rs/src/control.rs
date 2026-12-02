@@ -185,7 +185,7 @@ where
 /// return at once (EOF or an error), so there's nothing left to bound.
 /// Ignored only when the socket confirms it (it polls as hung up); any other
 /// `EINVAL` is reported.
-fn unless_shut_down(set: io::Result<()>, fd: std::os::fd::RawFd) -> io::Result<()> {
+pub fn unless_shut_down(set: io::Result<()>, fd: std::os::fd::RawFd) -> io::Result<()> {
     match set {
         Err(error)
             if cfg!(target_vendor = "apple")
