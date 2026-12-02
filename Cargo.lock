@@ -226,6 +226,7 @@ name = "jaccl-rs-ffi"
 version = "0.2.1"
 dependencies = [
  "jaccl-rs",
+ "libc",
 ]
 
 [[package]]

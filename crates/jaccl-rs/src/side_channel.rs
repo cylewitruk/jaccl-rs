@@ -3,15 +3,17 @@
 //! over the same connections.
 
 use std::io::{self, Read as _, Write as _};
-use std::net::{
-    Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs as _,
-};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs as _};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::cancel::Failure;
+use crate::control::{
+    ControlRead, ControlShutdown, ControlStream as _, FrameWriter, Parked, ShutdownGuard, Spoke,
+    read_exact_until,
+};
 use crate::error::{Error, Result};
 use crate::wire::Destination;
 
@@ -57,7 +59,7 @@ const ACCEPT_POLL: Duration = Duration::from_millis(1);
 const CONNECT_RETRY: Duration = Duration::from_millis(50);
 
 /// Time left before `deadline`: `None` without one, an error once passed.
-fn remaining(deadline: Option<Instant>) -> io::Result<Option<Duration>> {
+pub fn remaining(deadline: Option<Instant>) -> io::Result<Option<Duration>> {
     let Some(deadline) = deadline else {
         return Ok(None);
     };
@@ -175,6 +177,12 @@ impl TcpAllGather {
         }
         channel.streams = slots.into_iter().flatten().collect();
         Ok(channel)
+    }
+
+    /// The connections: rank 0's to each other rank, in order; another
+    /// rank's to rank 0.
+    pub fn into_streams(self) -> Vec<TcpStream> {
+        self.streams
     }
 
     /// Sets (or with `None` clears) the deadline for later all-gathers.
@@ -373,7 +381,7 @@ impl SideChannel {
 }
 
 /// Handshake sent by every rank before the abort channel starts.
-const ABORT_HELLO: [u8; 8] = *b"jrsabrt\x01";
+pub const ABORT_HELLO: [u8; 8] = *b"jrsabrt\x01";
 /// Frame: an abort, followed by a little-endian `u16` length and a reason.
 const ABORT_FRAME: u8 = 1;
 /// Frame: the sender closed its group normally.
@@ -394,7 +402,7 @@ const MAX_REASON: usize = 1024;
 /// Bound on every write to the control connection after setup (credit,
 /// abort and close frames), so a peer that stopped reading can't hang a
 /// sender or a teardown. Reads stay unbounded: watchers wait for frames.
-const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
+pub const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The setup connections, cloned before setup for the abort channel.
 pub struct AbortStreams {
@@ -444,27 +452,40 @@ pub struct ControlHooks {
     pub done: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
+/// One connection's sending side.
+struct Outbound {
+    /// Serializes this connection's frames, so a frame never interleaves
+    /// with another.
+    writer: Mutex<FrameWriter>,
+    shutdown: Arc<dyn ControlShutdown>,
+}
+
 /// The connections an abort channel writes to.
-struct Peers {
-    streams: Vec<TcpStream>,
+pub struct Peers {
+    outbound: Vec<Outbound>,
     closing: AtomicBool,
-    /// Serializes frames, so a credit frame never interleaves with another.
-    writer: Mutex<()>,
 }
 
 impl Peers {
-    /// Sends `kind` followed by `words` to every peer.
+    /// Sends `kind` followed by `words` to every peer, each frame bounded by
+    /// [`CONTROL_WRITE_TIMEOUT`]. Checked under each connection's lock, so
+    /// nothing follows a close or abort frame. A frame cut short breaks its
+    /// writer (nothing follows it either); the caller records the error,
+    /// which aborts the peers and shuts the connections down.
     fn frame(&self, kind: u8, words: &[u64]) -> io::Result<()> {
-        let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.closing.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::NotConnected.into());
-        }
         let mut frame = vec![kind];
         for word in words {
             frame.extend_from_slice(&word.to_le_bytes());
         }
-        for mut stream in &self.streams {
-            stream.write_all(&frame)?;
+        for outbound in &self.outbound {
+            let mut writer = outbound
+                .writer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if self.closing.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::NotConnected.into());
+            }
+            writer.send(&frame, Some(Instant::now() + CONTROL_WRITE_TIMEOUT))?;
         }
         Ok(())
     }
@@ -491,21 +512,21 @@ impl Peers {
     }
 
     /// Sends `frame` to every peer (best effort: a peer may be gone) and
-    /// shuts the connections down. If a credit write holds the writer (its
-    /// peer may have stopped reading), the frame is skipped rather than
-    /// waited for: shutting down ends that write too, and the peer reads
-    /// the lost connection as an abort.
+    /// shuts the connections down. Where a credit write holds a
+    /// connection's writer (its peer may have stopped reading), the frame
+    /// is skipped there rather than waited for: shutting down ends that
+    /// write too, and that peer reads the lost connection as an abort.
     fn send_and_close(&self, frame: &[u8]) {
-        let writer = match self.writer.try_lock() {
-            Ok(writer) => Some(writer),
-            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        };
-        for mut stream in &self.streams {
-            if writer.is_some() {
-                let _ = stream.write_all(frame);
+        for outbound in &self.outbound {
+            let writer = match outbound.writer.try_lock() {
+                Ok(writer) => Some(writer),
+                Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                Err(TryLockError::WouldBlock) => None,
+            };
+            if let Some(mut writer) = writer {
+                let _ = writer.send(frame, Some(Instant::now() + CONTROL_WRITE_TIMEOUT));
             }
-            let _ = stream.shutdown(Shutdown::Both);
+            let _ = outbound.shutdown.shutdown();
         }
     }
 }
@@ -520,11 +541,34 @@ fn truncate(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-/// jaccl-rs's abort channel: the setup TCP connections stay open after
-/// setup, and a fault on any rank (an abort, a timeout, a failed transfer,
-/// or its process exiting) aborts every rank. Rank 0 relays between the
-/// others. Dropping the channel closes it, aborting the peers only if this
-/// rank's group faulted.
+/// A connection's watcher thread, started before the setup's last exchange
+/// and parked until the abort channel runs.
+pub struct Watcher(Parked<(Box<dyn ControlRead>, Arc<Peers>)>);
+
+impl Watcher {
+    /// Parks a watcher for the peer `label` names ("rank 1", say).
+    pub fn spawn(
+        label: String,
+        failure: &Arc<Failure>,
+        hooks: &Arc<ControlHooks>,
+    ) -> io::Result<Self> {
+        let (failure, hooks) = (Arc::clone(failure), Arc::clone(hooks));
+        let name = format!("jaccl-rs-abort-{label}");
+        Parked::spawn(
+            &name,
+            move |(reader, peers): (Box<dyn ControlRead>, Arc<Peers>)| {
+                watch(reader, &label, &peers, &failure, &hooks);
+            },
+        )
+        .map(Self)
+    }
+}
+
+/// jaccl-rs's abort channel: the setup connections stay open after setup,
+/// and a fault on any rank (an abort, a timeout, a failed transfer, or its
+/// process exiting) aborts every rank. Rank 0 relays between the others.
+/// Dropping the channel closes it, aborting the peers only if this rank's
+/// group faulted.
 pub struct AbortChannel {
     peers: Arc<Peers>,
     failure: Arc<Failure>,
@@ -536,21 +580,41 @@ impl AbortChannel {
     /// then watches them: a peer's abort, or a connection lost before the
     /// peer closed normally, aborts `failure`, and a fault recorded in
     /// `failure` is sent to every peer. Credit grants and normal closes go
-    /// to `hooks`.
+    /// to `hooks`. On failure, every connection is shut down, so no peer
+    /// waits on this rank.
     pub fn start(
         streams: AbortStreams,
         deadline: Option<Instant>,
         failure: &Arc<Failure>,
         hooks: ControlHooks,
     ) -> Result<Self> {
-        let rank = streams.rank;
-        let mut tcp = TcpAllGather {
+        let AbortStreams {
             rank,
-            streams: streams.streams,
-            deadline,
-        };
-        let mut all = vec![0; ABORT_HELLO.len() * streams.size];
-        tcp.all_gather(&ABORT_HELLO, &mut all)?;
+            size,
+            streams,
+        } = streams;
+        let mut spokes = streams
+            .into_iter()
+            .map(|stream| Ok(Spoke::new(Box::new(stream).split()?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        let shutdowns: Vec<_> = spokes
+            .iter()
+            .map(|spoke| Arc::clone(&spoke.shutdown))
+            .collect();
+        let guards: Vec<_> = shutdowns
+            .iter()
+            .map(|shutdown| ShutdownGuard::new(&**shutdown))
+            .collect();
+        let hooks = Arc::new(hooks);
+        // Parked first: a spawn failure must fail this rank's handshake.
+        let watchers = (0..spokes.len())
+            .map(|index| {
+                let peer = if rank == 0 { index + 1 } else { 0 };
+                Watcher::spawn(format!("rank {peer}"), failure, &hooks)
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut all = vec![0; ABORT_HELLO.len() * size];
+        star_gather(rank, &mut spokes, &ABORT_HELLO, &mut all, deadline)?;
         remaining(deadline)?;
         if all
             .as_chunks::<8>()
@@ -562,44 +626,64 @@ impl AbortChannel {
                 "every rank must enable the abort channel".into(),
             ));
         }
-        tcp.set_deadline(None)?;
-        for stream in &tcp.streams {
-            stream.set_write_timeout(Some(CONTROL_WRITE_TIMEOUT))?;
+        for spoke in &mut spokes {
+            spoke.runtime_timeouts(CONTROL_WRITE_TIMEOUT)?;
         }
-        let mut channel = Self {
-            peers: Arc::new(Peers {
-                streams: tcp.streams,
-                closing: AtomicBool::new(false),
-                writer: Mutex::new(()),
-            }),
-            failure: Arc::clone(failure),
-            watchers: Vec::new(),
-        };
-        if let Err(error) = channel.spawn_watchers(rank, &Arc::new(hooks)) {
-            // Peers that finished the handshake must not wait on this rank;
-            // dropping the channel then joins the watchers already started.
-            channel.peers.abort("its abort channel failed to start");
-            return Err(error.into());
+        for guard in guards {
+            guard.defuse();
         }
+        Ok(Self::run(spokes, watchers, failure))
+    }
+
+    /// Starts watching `spokes` with their parked `watchers`, in order, and
+    /// sends a fault recorded in `failure` to every peer. Can't fail.
+    pub fn run(spokes: Vec<Spoke>, watchers: Vec<Watcher>, failure: &Arc<Failure>) -> Self {
+        let mut readers = Vec::with_capacity(spokes.len());
+        let outbound = spokes
+            .into_iter()
+            .map(|spoke| {
+                readers.push(spoke.reader);
+                Outbound {
+                    writer: Mutex::new(spoke.writer),
+                    shutdown: spoke.shutdown,
+                }
+            })
+            .collect();
+        let peers = Arc::new(Peers {
+            outbound,
+            closing: AtomicBool::new(false),
+        });
+        let watchers = watchers
+            .into_iter()
+            .zip(readers)
+            .filter_map(|(watcher, reader)| watcher.0.release((reader, Arc::clone(&peers))))
+            .collect();
         // Weak: an abort handle outliving the group must not keep its
         // connections open.
-        let peers = Arc::downgrade(&channel.peers);
+        let notify = Arc::downgrade(&peers);
         // The fault is latched at once; telling the peers writes to their
         // sockets, which can take up to the write timeout, so it runs on its
         // own thread rather than under whatever lock the faulting caller
         // holds. Dropping the channel also aborts, idempotently.
         failure.on_fault(Box::new(move |reason| {
-            let Some(peers) = Weak::upgrade(&peers) else {
+            let Some(peers) = Weak::upgrade(&notify) else {
                 return;
             };
             let reason = reason.to_owned();
             let notifier = thread::Builder::new().name("jaccl-rs-abort".into());
-            let notify = Arc::clone(&peers);
-            if notifier.spawn(move || notify.abort(&reason)).is_err() {
+            let peers_for_thread = Arc::clone(&peers);
+            if notifier
+                .spawn(move || peers_for_thread.abort(&reason))
+                .is_err()
+            {
                 peers.abort("could not start the abort thread");
             }
         }));
-        Ok(channel)
+        Self {
+            peers,
+            failure: Arc::clone(failure),
+            watchers,
+        }
     }
 
     /// Sends a credit grant (cumulative totals) to the peers.
@@ -621,23 +705,6 @@ impl AbortChannel {
     pub fn send_done(&self) -> io::Result<()> {
         self.peers.frame(DONE_FRAME, &[])
     }
-
-    fn spawn_watchers(&mut self, rank: usize, hooks: &Arc<ControlHooks>) -> io::Result<()> {
-        for (index, stream) in self.peers.streams.iter().enumerate() {
-            let peer = if rank == 0 { index + 1 } else { 0 };
-            let (stream, peers, failure, hooks) = (
-                stream.try_clone()?,
-                Arc::clone(&self.peers),
-                Arc::clone(&self.failure),
-                Arc::clone(hooks),
-            );
-            let watcher = thread::Builder::new()
-                .name(format!("jaccl-rs-abort-{peer}"))
-                .spawn(move || watch(stream, peer, &peers, &failure, &hooks))?;
-            self.watchers.push(watcher);
-        }
-        Ok(())
-    }
 }
 
 impl Drop for AbortChannel {
@@ -654,21 +721,47 @@ impl Drop for AbortChannel {
     }
 }
 
+/// JACCL's TCP all-gather over `spokes` (rank 0: one per other rank, in
+/// order; others: rank 0's): rank 0 collects every rank's `src` in rank
+/// order and sends the concatenation back to all.
+pub fn star_gather(
+    rank: usize,
+    spokes: &mut [Spoke],
+    src: &[u8],
+    dst: &mut [u8],
+    deadline: Option<Instant>,
+) -> io::Result<()> {
+    let n = src.len();
+    if rank == 0 {
+        dst[..n].copy_from_slice(src);
+        for (spoke, chunk) in spokes.iter_mut().zip(dst[n..].chunks_exact_mut(n.max(1))) {
+            read_exact_until(&mut *spoke.reader, &mut chunk[..n], deadline)?;
+        }
+        for spoke in spokes {
+            spoke.writer.send(dst, deadline)?;
+        }
+    } else if let Some(spoke) = spokes.first_mut() {
+        spoke.writer.send(src, deadline)?;
+        read_exact_until(&mut *spoke.reader, dst, deadline)?;
+    }
+    Ok(())
+}
+
 /// Reads `peer`'s frames until it closes or aborts.
 fn watch(
-    mut stream: TcpStream,
-    peer: usize,
+    mut reader: Box<dyn ControlRead>,
+    peer: &str,
     peers: &Peers,
     failure: &Failure,
     hooks: &ControlHooks,
 ) {
     let reason = loop {
         let mut kind = [0];
-        match stream.read_exact(&mut kind) {
+        match reader.read_exact(&mut kind) {
             Ok(()) if kind[0] == CREDIT_FRAME => {
                 let mut totals = [0; 16];
-                if stream.read_exact(&mut totals).is_err() {
-                    break format!("lost the connection to rank {peer}");
+                if reader.read_exact(&mut totals).is_err() {
+                    break format!("lost the connection to {peer}");
                 }
                 let total = |at: usize| {
                     u64::from_le_bytes(totals[at..at + 8].try_into().unwrap_or_default())
@@ -679,8 +772,8 @@ fn watch(
             }
             Ok(()) if kind[0] == NUDGE_FRAME || kind[0] == DRAIN_FRAME => {
                 let mut word = [0; 8];
-                if stream.read_exact(&mut word).is_err() {
-                    break format!("lost the connection to rank {peer}");
+                if reader.read_exact(&mut word).is_err() {
+                    break format!("lost the connection to {peer}");
                 }
                 let word = u64::from_le_bytes(word);
                 let hook = if kind[0] == NUDGE_FRAME {
@@ -704,18 +797,15 @@ fn watch(
                 return;
             }
             Ok(()) if kind[0] == ABORT_FRAME => {
-                break match read_reason(&mut stream) {
-                    Some(reason) => format!("rank {peer} aborted: {reason}"),
-                    None => format!("rank {peer} aborted"),
+                break match read_reason(&mut *reader) {
+                    Some(reason) => format!("{peer} aborted: {reason}"),
+                    None => format!("{peer} aborted"),
                 };
             }
             Ok(()) => {
-                break format!(
-                    "unexpected abort channel frame {} from rank {peer}",
-                    kind[0]
-                );
+                break format!("unexpected abort channel frame {} from {peer}", kind[0]);
             }
-            Err(_) => break format!("lost the connection to rank {peer}"),
+            Err(_) => break format!("lost the connection to {peer}"),
         }
     };
     // A connection this rank closed is not the peer's fault.
@@ -724,18 +814,22 @@ fn watch(
     }
 }
 
-fn read_reason(stream: &mut TcpStream) -> Option<String> {
+fn read_reason(reader: &mut dyn ControlRead) -> Option<String> {
     let mut len = [0; 2];
-    stream.read_exact(&mut len).ok()?;
+    reader.read_exact(&mut len).ok()?;
     let len = usize::from(u16::from_le_bytes(len)).min(MAX_REASON);
     let mut reason = vec![0; len];
-    stream.read_exact(&mut reason).ok()?;
+    reader.read_exact(&mut reason).ok()?;
     Some(String::from_utf8_lossy(&reason).into_owned())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::Shutdown;
+
     use librdma_rs::Gid;
+
+    use crate::control::test_stream;
 
     use super::*;
 
@@ -812,6 +906,101 @@ mod tests {
             &results[0],
             Err(Error::Aborted(reason)) if reason == "rank 1 aborted: watchdog"
         );
+    }
+
+    /// An abort channel over test streams, and each stream's remote end.
+    fn over_test_streams(
+        behaviours: &[test_stream::Behaviour],
+    ) -> (AbortChannel, Vec<Spoke>, Arc<Failure>) {
+        let failure = Arc::new(Failure::default());
+        let hooks = Arc::new(ControlHooks::default());
+        let (mut local, mut remote, mut watchers) = (Vec::new(), Vec::new(), Vec::new());
+        for (index, behaviour) in behaviours.iter().enumerate() {
+            let (ours, theirs) =
+                test_stream::pair_with(*behaviour, test_stream::Behaviour::default());
+            local.push(Spoke::new(Box::new(ours).split().unwrap()));
+            remote.push(Spoke::new(Box::new(theirs).split().unwrap()));
+            watchers.push(Watcher::spawn(format!("rank {}", index + 1), &failure, &hooks).unwrap());
+        }
+        (
+            AbortChannel::run(local, watchers, &failure),
+            remote,
+            failure,
+        )
+    }
+
+    #[test]
+    fn an_abort_reaches_a_healthy_peer_past_a_stuck_writer() {
+        let stuck = test_stream::Behaviour {
+            stall_after: Some(0),
+            ..test_stream::Behaviour::default()
+        };
+        let (channel, mut remote, _failure) =
+            over_test_streams(&[stuck, test_stream::Behaviour::default()]);
+        thread::scope(|scope| {
+            // Holds the first connection's writer, blocked.
+            scope.spawn(|| channel.send_credit(1, 1));
+            thread::sleep(Duration::from_millis(50));
+            channel.peers.abort("test");
+        });
+        let mut frame = [0; 3];
+        remote[1].reader.read_exact(&mut frame).unwrap();
+        assert_eq!(frame, [ABORT_FRAME, 4, 0]);
+        let mut reason = [0; 4];
+        remote[1].reader.read_exact(&mut reason).unwrap();
+        assert_eq!(&reason, b"test");
+        // The stuck one sees its connection end.
+        let mut rest = Vec::new();
+        remote[0].reader.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"");
+    }
+
+    #[test]
+    fn a_trickling_credit_frame_is_held_to_the_write_timeout() {
+        // 17 bytes at 150 ms each would take 2.55 s unbounded.
+        let trickle = test_stream::Behaviour {
+            trickle: Some(Duration::from_millis(150)),
+            ..test_stream::Behaviour::default()
+        };
+        let (channel, _remote, _failure) = over_test_streams(&[trickle]);
+        let started = Instant::now();
+        let sent = channel.send_credit(1, 1);
+        assert_eq!(sent.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < CONTROL_WRITE_TIMEOUT + Duration::from_millis(500),
+            "{elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn nothing_follows_a_close_on_a_connection() {
+        let (channel, mut remote, _failure) =
+            over_test_streams(&[test_stream::Behaviour::default()]);
+        thread::scope(|scope| {
+            scope.spawn(|| while channel.send_credit(1, 1).is_ok() {});
+            thread::sleep(Duration::from_millis(5));
+            channel.peers.close();
+        });
+        // Whole credit frames, then the close if the writer was free for it
+        // (else it's skipped and the connection just ends): never anything
+        // after it.
+        let mut bytes = Vec::new();
+        remote[0].reader.read_to_end(&mut bytes).unwrap();
+        let mut at = 0;
+        while at < bytes.len() {
+            match bytes[at] {
+                CREDIT_FRAME => {
+                    at += 17;
+                    assert!(at <= bytes.len(), "a fragment");
+                }
+                CLOSE_FRAME => {
+                    assert_eq!(at + 1, bytes.len(), "bytes after the close");
+                    break;
+                }
+                other => panic!("unexpected {other} at {at}"),
+            }
+        }
     }
 
     #[test]

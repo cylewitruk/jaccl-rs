@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::Config;
 use crate::fake::{Fabric, FakeLink};
 
 const DEVICES: &str = r#"[[null, "rdma_en0"], ["rdma_en0", null]]"#;

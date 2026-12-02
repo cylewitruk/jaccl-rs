@@ -46,6 +46,22 @@ pub enum Error {
     /// The peer closed the channel.
     #[error("closed: {0}")]
     Closed(String),
+    /// Setup was cancelled through its [`SetupContext`](crate::SetupContext).
+    #[error("setup was cancelled")]
+    Cancelled,
+    /// A channel setup step on the RDMA provider failed.
+    #[error("channel setup: {step} on {device} (to {peer}): {source}")]
+    Setup {
+        /// The step: `open`, `alloc`, `init`, `destination`, `connect` or
+        /// `post_recv`.
+        step: &'static str,
+        /// The local RDMA device.
+        device: String,
+        /// The peer, as diagnostics name it.
+        peer: String,
+        /// What failed.
+        source: Box<Error>,
+    },
 }
 
 /// Reports a side channel timeout during setup as [`Error::TimedOut`].

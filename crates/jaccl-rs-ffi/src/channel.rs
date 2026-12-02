@@ -1,13 +1,18 @@
 //! The channel functions of the C ABI; see `jaccl_rs.h`.
 
-use std::ffi::{c_char, c_void};
+use std::ffi::{c_char, c_int, c_void};
+use std::io;
+use std::net::TcpStream;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::panic::{self, AssertUnwindSafe};
 use std::time::Instant;
 use std::{mem, ptr};
 
 use jaccl_rs::channel::PROTOCOL_VERSION;
 use jaccl_rs::{
-    Channel, ChannelOptions, Config, Error, Event, Link, RdmaBackend, RdmaLink, RequestId, Ticket,
+    Backend, Channel, ChannelBuilder, ChannelOptions, Config, Error, Event, Link, RdmaBackend,
+    RdmaLink, Ready, RequestId, SetupContext, Ticket,
 };
 
 use super::{
@@ -208,7 +213,7 @@ unsafe fn options(options: *const jaccl_rs_channel_options) -> Outcome<ChannelOp
     Ok(resolved)
 }
 
-/// The channel protocol version, 2 for this library.
+/// The channel data protocol version, 2 for this library.
 #[unsafe(no_mangle)]
 pub extern "C" fn jaccl_rs_channel_version() -> u32 {
     u32::from(PROTOCOL_VERSION)
@@ -254,6 +259,206 @@ pub unsafe extern "C" fn jaccl_rs_channel_open(
         // SAFETY: as above.
         unsafe { store(out, handle, "out") }
     })
+}
+
+/// An id argument meaning none: anonymous, or no expectation.
+const NO_ID: u64 = u64::MAX;
+
+/// Opens a channel over a connected stream socket; see `jaccl_rs.h`.
+///
+/// # Safety
+///
+/// `fd` is negative, or an open descriptor the caller exclusively owns and
+/// hands over (it's closed on every path); `device` is NULL or a
+/// NUL-terminated string; `options` is NULL or a valid options struct; and
+/// `out` is NULL or valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jaccl_rs_channel_connect_fd(
+    fd: c_int,
+    device: *const c_char,
+    options: *const jaccl_rs_channel_options,
+    local_id: u64,
+    expected_peer_id: u64,
+    timeout_ns: i64,
+    out: *mut *mut jaccl_rs_channel,
+) -> i32 {
+    let backend = || {
+        if !jaccl_rs::is_available() {
+            return Err(Fail::new(
+                status::UNAVAILABLE,
+                "librdma.dylib can't be loaded (macOS 26.2 or later is required)",
+            ));
+        }
+        Ok(RdmaBackend::new()?)
+    };
+    // SAFETY: forwarded from the caller.
+    unsafe {
+        connect_fd(
+            backend,
+            fd,
+            device,
+            options,
+            (local_id, expected_peer_id),
+            timeout_ns,
+            out,
+        )
+    }
+}
+
+/// # Safety
+///
+/// As [`jaccl_rs_channel_connect_fd`].
+unsafe fn connect_fd<B: Backend>(
+    backend: impl FnOnce() -> Outcome<B>,
+    fd: c_int,
+    device: *const c_char,
+    options: *const jaccl_rs_channel_options,
+    (local_id, expected_peer_id): (u64, u64),
+    timeout_ns: i64,
+    out: *mut *mut ChannelHandle<B::Link>,
+) -> i32
+where
+    B::Link: 'static,
+{
+    guard(|| {
+        if !out.is_null() {
+            // SAFETY: non-NULL and writable (caller).
+            unsafe { out.write(ptr::null_mut()) };
+        }
+        // SAFETY: `fd` is negative or owned by the caller (caller).
+        let fd = unsafe { adopt(fd) }?;
+        if out.is_null() {
+            return Err(Fail::invalid("out is NULL"));
+        }
+        let stream = Stream::of(fd)?;
+        // SAFETY: NULL or NUL-terminated (caller).
+        let device = unsafe { string(device, "device") }?;
+        // SAFETY: NULL or valid (caller).
+        let options = unsafe { self::options(options) }?;
+        let mut builder = ChannelBuilder::new(device, options);
+        if local_id != NO_ID {
+            builder = builder.local_id(local_id);
+        }
+        if expected_peer_id != NO_ID {
+            builder = builder.expect_peer(expected_peer_id);
+        }
+        let cx = SetupContext::new(
+            timeout(timeout_ns).and_then(|timeout| Instant::now().checked_add(timeout)),
+            None,
+        );
+        let mut backend = backend()?;
+        let channel = match stream {
+            Stream::Tcp(stream) => builder.connect(&mut backend, Ready(stream), &cx),
+            Stream::Unix(stream) => builder.connect(&mut backend, Ready(stream), &cx),
+        }?;
+        let handle = Box::into_raw(Box::new(ChannelHandle::new(channel)));
+        // SAFETY: checked non-NULL above; writable (caller).
+        unsafe { store(out, handle, "out") }
+    })
+}
+
+/// Takes ownership of `fd`: `INVALID` without consuming it if it's
+/// negative or not open (`EBADF`, a diagnostic for a caller error).
+///
+/// # Safety
+///
+/// `fd` is negative, or an open descriptor the caller exclusively owns.
+unsafe fn adopt(fd: c_int) -> Outcome<OwnedFd> {
+    if fd < 0 {
+        return Err(Fail::invalid(format!("fd {fd} is negative")));
+    }
+    loop {
+        // SAFETY: F_GETFD only reads the descriptor's flags.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::EBADF) => {
+                return Err(Fail::invalid(format!("fd {fd} is not open: {error}")));
+            }
+            // Open but unreadable: owned all the same.
+            _ => break,
+        }
+    }
+    // SAFETY: open, and exclusively owned and handed over (caller).
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// A connected stream socket handed over by the caller.
+enum Stream {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl Stream {
+    /// Checks `fd` is a connected stream socket (TCP or Unix), and readies
+    /// it: close-on-exec, blocking. Anything else is closed and rejected.
+    fn of(fd: OwnedFd) -> Outcome<Self> {
+        let raw = fd.as_raw_fd();
+        let invalid = |what: &str| {
+            Fail::invalid(format!(
+                "fd {raw} is not a connected stream socket: {what}: {}",
+                io::Error::last_os_error()
+            ))
+        };
+        let mut kind: c_int = 0;
+        let mut len = libc::socklen_t::try_from(mem::size_of::<c_int>()).unwrap_or(0);
+        // SAFETY: `kind` and `len` are valid for writes of their sizes.
+        let got = unsafe {
+            libc::getsockopt(
+                raw,
+                libc::SOL_SOCKET,
+                libc::SO_TYPE,
+                (&raw mut kind).cast(),
+                &raw mut len,
+            )
+        };
+        if got != 0 {
+            return Err(invalid("not a socket"));
+        }
+        if kind != libc::SOCK_STREAM {
+            return Err(Fail::invalid(format!(
+                "fd {raw} is not a connected stream socket: socket type {kind}"
+            )));
+        }
+        // SAFETY: zeroed storage is a valid `sockaddr_storage`.
+        let mut addr: libc::sockaddr_storage = unsafe { mem::zeroed() };
+        let mut len =
+            libc::socklen_t::try_from(mem::size_of::<libc::sockaddr_storage>()).unwrap_or(0);
+        // SAFETY: `addr` and `len` are valid for writes of their sizes.
+        if unsafe { libc::getsockname(raw, (&raw mut addr).cast(), &raw mut len) } != 0 {
+            return Err(invalid("getsockname failed"));
+        }
+        let family = c_int::from(addr.ss_family);
+        let mut peer: libc::sockaddr_storage = addr;
+        let mut len =
+            libc::socklen_t::try_from(mem::size_of::<libc::sockaddr_storage>()).unwrap_or(0);
+        // SAFETY: as above.
+        if unsafe { libc::getpeername(raw, (&raw mut peer).cast(), &raw mut len) } != 0 {
+            return Err(invalid("not connected"));
+        }
+        // SAFETY: flag changes on an owned descriptor.
+        let readied = unsafe {
+            let descriptor = libc::fcntl(raw, libc::F_GETFD);
+            let status = libc::fcntl(raw, libc::F_GETFL);
+            descriptor != -1
+                && status != -1
+                && libc::fcntl(raw, libc::F_SETFD, descriptor | libc::FD_CLOEXEC) != -1
+                && libc::fcntl(raw, libc::F_SETFL, status & !libc::O_NONBLOCK) != -1
+        };
+        if !readied {
+            return Err(invalid("can't set its flags"));
+        }
+        match family {
+            libc::AF_INET | libc::AF_INET6 => Ok(Self::Tcp(TcpStream::from(fd))),
+            libc::AF_UNIX => Ok(Self::Unix(UnixStream::from(fd))),
+            _ => Err(Fail::invalid(format!(
+                "fd {raw} is not a TCP or Unix socket (family {family})"
+            ))),
+        }
+    }
 }
 
 /// # Safety

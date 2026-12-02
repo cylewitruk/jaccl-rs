@@ -15,7 +15,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -64,6 +64,8 @@ struct EpState {
     recvs: VecDeque<(FakeBuf, u64)>,
     incoming: VecDeque<Incoming>,
     cq: VecDeque<Done>,
+    /// Its link was dropped: deliveries are discarded.
+    dead: bool,
 }
 
 #[derive(Default)]
@@ -86,15 +88,105 @@ fn deliver(data: &FakeBuf, mut into: FakeBuf, tag: u64) -> Done {
     Done::Recv(tag, into, ok.then_some(data.len()))
 }
 
+/// A step a fake link can be made to fail at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stage {
+    /// [`Backend::open`].
+    Open,
+    /// [`Link::alloc`].
+    Alloc,
+    /// [`Link::init`].
+    Init,
+    /// [`Link::connect`].
+    Connect,
+    /// [`Link::post_recv`].
+    PostRecv,
+}
+
 /// Shared registry of every fake queue pair.
 #[derive(Default)]
 pub struct Fabric {
     endpoints: Mutex<HashMap<u32, Arc<Endpoint>>>,
     next_qpn: AtomicU32,
     held: AtomicBool,
+    fail: Mutex<Option<(Stage, Injected)>>,
+    counts: Mutex<HashMap<Stage, usize>>,
+    live: AtomicUsize,
+}
+
+/// What an injected step does.
+enum Injected {
+    Fail,
+    Call(Box<dyn FnOnce() + Send>),
 }
 
 impl Fabric {
+    /// Makes the next `stage` step on this fabric (on any link) fail, once.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked holding the fabric's lock.
+    pub fn fail_next(&self, stage: Stage) {
+        self.set_injected(stage, Injected::Fail);
+    }
+
+    /// How many `stage` steps ran on this fabric.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked holding the fabric's lock.
+    pub fn steps(&self, stage: Stage) -> usize {
+        self.counts
+            .lock()
+            .unwrap()
+            .get(&stage)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn set_injected(&self, stage: Stage, injected: Injected) {
+        let displaced = self.fail.lock().unwrap().replace((stage, injected));
+        // Dropped outside the lock: its captures may reach back in.
+        drop(displaced);
+    }
+
+    /// Runs `call` at the next `stage` step on this fabric, once, then lets
+    /// the step proceed.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked holding the fabric's lock.
+    pub fn call_next(&self, stage: Stage, call: impl FnOnce() + Send + 'static) {
+        self.set_injected(stage, Injected::Call(Box::new(call)));
+    }
+
+    /// Links open on this fabric.
+    pub fn live_links(&self) -> usize {
+        self.live.load(Ordering::Acquire)
+    }
+
+    fn inject(&self, stage: Stage) -> Result<()> {
+        *self.counts.lock().unwrap().entry(stage).or_default() += 1;
+        let injected = {
+            let mut fail = self.fail.lock().unwrap();
+            match fail.take() {
+                Some((at, injected)) if at == stage => Some(injected),
+                other => {
+                    *fail = other;
+                    None
+                }
+            }
+        };
+        match injected {
+            Some(Injected::Fail) => Err(Error::Transfer(format!("injected failure at {stage:?}"))),
+            Some(Injected::Call(call)) => {
+                call();
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+
     /// While `held`, polls on this fabric's links find nothing: completions
     /// stay queued, so a test can build up a backlog.
     pub fn hold_completions(&self, held: bool) {
@@ -114,6 +206,8 @@ impl Backend for FakeBackend {
     type Link = FakeLink;
 
     fn open(&mut self, _device: &str) -> Result<FakeLink> {
+        self.0.inject(Stage::Open)?;
+        self.0.live.fetch_add(1, Ordering::AcqRel);
         let qpn = self.0.next_qpn.fetch_add(1, Ordering::Relaxed) + 1;
         let ep = Arc::new(Endpoint::default());
         self.0
@@ -159,11 +253,35 @@ impl FakeLink {
     }
 }
 
+impl Drop for FakeLink {
+    fn drop(&mut self) {
+        // A tombstone: the address stays registered (a peer may still
+        // connect to it, as to a destroyed queue pair on hardware), but its
+        // posted buffers and queued work are freed.
+        let freed = core::mem::replace(
+            &mut *self.ep.lock(),
+            EpState {
+                dead: true,
+                ..EpState::default()
+            },
+        );
+        // Sends queued here complete, as later ones to the dead endpoint
+        // do. Outside this lock: a sender's own lock is taken.
+        for Incoming { tag, from, .. } in freed.incoming {
+            from.lock().cq.push_back(Done::Send(tag));
+        }
+        self.fabric.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl Link for FakeLink {
     type Buf = FakeBuf;
     type Frozen = Arc<FakeBuf>;
 
     fn alloc(links: &[&Self], len: usize) -> Result<FakeBuf> {
+        if let Some(link) = links.first() {
+            link.fabric.inject(Stage::Alloc)?;
+        }
         Ok(FakeBuf {
             words: vec![0; len.div_ceil(8)],
             len,
@@ -192,11 +310,13 @@ impl Link for FakeLink {
     }
 
     fn init(&mut self) -> Result<()> {
+        self.fabric.inject(Stage::Init)?;
         self.initialised = true;
         Ok(())
     }
 
     fn connect(&mut self, remote: &Destination) -> Result<()> {
+        self.fabric.inject(Stage::Connect)?;
         if !self.initialised || self.peer.is_some() {
             return Err(Error::Transfer("connect outside INIT".into()));
         }
@@ -216,7 +336,11 @@ impl Link for FakeLink {
         let peer = self.peer()?;
         let matched = {
             let mut state = peer.lock();
-            if let Some((into, recv_tag)) = state.recvs.pop_front() {
+            if state.dead {
+                // As a UC send to a destroyed queue pair: it completes, and
+                // the data is lost.
+                true
+            } else if let Some((into, recv_tag)) = state.recvs.pop_front() {
                 let done = deliver(buf, into, recv_tag);
                 state.cq.push_back(done);
                 true
@@ -236,6 +360,7 @@ impl Link for FakeLink {
     }
 
     fn post_recv(&mut self, buf: FakeBuf, tag: u64) -> Result<()> {
+        self.fabric.inject(Stage::PostRecv)?;
         self.registered(&buf)?;
         self.peer()?;
         let matched = {
@@ -325,4 +450,44 @@ pub fn local_all_gathers(size: usize) -> Vec<impl AllGather + 'static> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A connected pair of fake links on `fabric`.
+    fn connected(fabric: &Arc<Fabric>) -> (FakeLink, FakeLink) {
+        let mut backend = fabric.backend();
+        let (mut a, mut b) = (backend.open("a").unwrap(), backend.open("b").unwrap());
+        a.init().unwrap();
+        b.init().unwrap();
+        let (to_b, to_a) = (b.destination().unwrap(), a.destination().unwrap());
+        a.connect(&to_b).unwrap();
+        b.connect(&to_a).unwrap();
+        (a, b)
+    }
+
+    fn sends_completed(link: &mut FakeLink) -> Vec<u64> {
+        let mut tags = Vec::new();
+        link.poll(16, |tag, buf| {
+            if buf.is_none() {
+                tags.push(tag);
+            }
+        })
+        .unwrap();
+        tags
+    }
+
+    #[test]
+    fn sends_to_a_dropped_link_complete_whether_queued_before_or_after() {
+        let fabric = Arc::new(Fabric::default());
+        let (mut a, b) = connected(&fabric);
+        let buf = FakeLink::freeze(FakeLink::alloc(&[&a], 64).unwrap());
+        // Queued: no receive posted yet.
+        a.post_send(&buf, 1).unwrap();
+        drop(b);
+        a.post_send(&buf, 2).unwrap();
+        assert_eq!(sends_completed(&mut a), [1, 2]);
+    }
 }

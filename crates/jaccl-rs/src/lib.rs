@@ -52,6 +52,7 @@
 mod cancel;
 pub mod channel;
 mod config;
+mod control;
 mod data;
 mod element;
 mod error;
@@ -68,9 +69,15 @@ mod split;
 mod tests;
 pub mod wire;
 
-pub use crate::cancel::AbortHandle;
-pub use crate::channel::{Channel, ChannelOptions, Event, Incoming, Received, RequestId, Ticket};
+pub use crate::cancel::{AbortHandle, CancelRegistration, CancelToken, SetupContext};
+pub use crate::channel::{
+    Channel, ChannelBuilder, ChannelOptions, Event, Incoming, Received, RequestId, Ticket,
+};
 pub use crate::config::{Config, Devices};
+pub use crate::control::{
+    ControlParts, ControlRead, ControlShutdown, ControlStream, ControlWrite, Ready, Rendezvous,
+    TcpAccept, TcpDial,
+};
 pub use crate::element::{Bool, Dtype, Element, ReduceOp};
 pub use crate::error::{Error, Result};
 pub use crate::group::{Group, init, init_with, is_available};

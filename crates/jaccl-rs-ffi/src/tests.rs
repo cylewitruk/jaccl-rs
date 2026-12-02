@@ -316,3 +316,20 @@ fn init_times_out_without_peers() {
     );
     assert!(cleared);
 }
+
+#[test]
+fn a_setup_step_reports_what_failed_in_it() {
+    let error = Error::Setup {
+        step: "open",
+        device: "rdma_en9".into(),
+        peer: "the peer".into(),
+        source: Box::new(Error::Config("no such device".into())),
+    };
+    let fail = Fail::from(error);
+    assert_eq!(fail.status, status::INVALID);
+    assert!(
+        fail.message.contains("open on rdma_en9"),
+        "{}",
+        fail.message
+    );
+}

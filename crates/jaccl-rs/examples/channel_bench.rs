@@ -1,6 +1,6 @@
-//! Times a [`Channel`] between two hosts at dmlx's message sizes: rank 1
-//! serves, replying with as many bytes as each request's tag asks for, and
-//! rank 0 measures.
+//! Times a [`Channel`] between two hosts, from 64-byte pings to 134 MB
+//! replies: rank 1 serves, replying with as many bytes as each request's
+//! tag asks for, and rank 0 measures.
 //!
 //! ```text
 //! MLX_RANK=0 MLX_IBV_DEVICES=devices.json MLX_JACCL_COORDINATOR=10.0.0.1:12345 \
@@ -9,7 +9,7 @@
 //!
 //! `JACCL_CHANNEL_SLOTS=<rank 0>,<rank 1>` sets each rank's receive slot
 //! size in bytes (default `135168,69632`: a 1 MiB reply in 8 segments, a
-//! 132 KiB request in 2). Both ranks must agree on it.
+//! 129 KiB request in 2). Both ranks must agree on it.
 //! `JACCL_CHANNEL_DEPTH` sets the receive slots per rank (default 31, the
 //! most 132 KiB slots Apple's provider accepts posted at once).
 
@@ -21,12 +21,12 @@ use std::time::{Duration, Instant};
 
 use jaccl_rs::{Channel, ChannelOptions, Config, RdmaBackend, Ticket};
 
-/// dmlx's largest reply and request: 2,048 rows, 4,096 dims, top-8.
+/// The largest reply and request.
 const MAX_REPLY: usize = 134_283_392;
 const MAX_REQUEST: usize = 16_908_416;
-/// A 16-row decode request and reply.
-const DECODE_REQUEST: usize = 132_224;
-const DECODE_REPLY: usize = 1_049_216;
+/// A medium request and reply (about 129 KiB and 1 MiB).
+const MEDIUM_REQUEST: usize = 132_224;
+const MEDIUM_REPLY: usize = 1_049_216;
 /// The tag of the one-way message that stops the server.
 const STOP: u64 = u64::MAX;
 
@@ -161,9 +161,10 @@ impl Drop for Detach<'_> {
     }
 }
 
-/// Two decode batches in flight: each round claims a batch's reply,
-/// "computes" for `compute`, and submits it again, as dmlx's pipeline will.
-/// With `direct`, each batch's reply lands in its own destination.
+/// Two medium exchanges in flight: each round claims one's reply,
+/// "computes" for `compute`, and submits it again, as a pipeline overlapping
+/// transfers with work would. With `direct`, each reply lands in its own
+/// destination.
 fn pipelined(
     channel: &Channel,
     compute: Duration,
@@ -171,13 +172,13 @@ fn pipelined(
     payload: &[u8],
     direct: bool,
 ) -> Result {
-    let request = &payload[..DECODE_REQUEST];
-    let reply = u64::try_from(DECODE_REPLY)?;
-    let mut dests = [vec![0_u8; DECODE_REPLY], vec![0_u8; DECODE_REPLY]];
-    let mut out = vec![0_u8; DECODE_REPLY];
+    let request = &payload[..MEDIUM_REQUEST];
+    let reply = u64::try_from(MEDIUM_REPLY)?;
+    let mut dests = [vec![0_u8; MEDIUM_REPLY], vec![0_u8; MEDIUM_REPLY]];
+    let mut out = vec![0_u8; MEDIUM_REPLY];
     // Declared after the buffers: dropped (detaching) before them.
     let mut live = Detach(channel, [None, None]);
-    // Submits batch `batch`; returns when.
+    // Submits exchange `batch`; returns when it was submitted.
     let mut submit = |batch: usize, live: &mut Detach<'_>| -> Result<Instant> {
         let ticket = if direct {
             let dest = &mut dests[batch];
@@ -217,8 +218,8 @@ fn pipelined(
     claim(1, &mut live)?;
     let into = if direct { ", into" } else { "" };
     report(
-        &format!("2 batches, {} us compute{into}", compute.as_micros()),
-        DECODE_REQUEST + DECODE_REPLY,
+        &format!("2 in flight, {} us compute{into}", compute.as_micros()),
+        MEDIUM_REQUEST + MEDIUM_REPLY,
         samples,
     );
     println!(
@@ -244,9 +245,9 @@ fn measure(channel: &Channel) -> Result {
         )?;
         sequential(
             channel,
-            "decode 132 KiB / 1 MiB",
-            DECODE_REQUEST,
-            DECODE_REPLY,
+            "129 KiB / 1 MiB",
+            MEDIUM_REQUEST,
+            MEDIUM_REPLY,
             1000,
             (&payload, &mut out),
             direct,
@@ -263,7 +264,7 @@ fn measure(channel: &Channel) -> Result {
     }
     sequential(
         channel,
-        "prefill request 16.9 MB / 64 B",
+        "request 16.9 MB / 64 B",
         MAX_REQUEST,
         64,
         10,
@@ -273,7 +274,7 @@ fn measure(channel: &Channel) -> Result {
     for direct in [false, true] {
         sequential(
             channel,
-            "prefill reply 64 B / 134 MB",
+            "reply 64 B / 134 MB",
             64,
             MAX_REPLY,
             5,

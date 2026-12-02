@@ -1,10 +1,12 @@
 //! A group's cancellation state: the first fault, which poisons the group,
-//! the running operation's deadline, and aborting from other threads.
+//! the running operation's deadline, and aborting from other threads. Also
+//! setup's deadline and cancellation ([`SetupContext`]).
 
 use core::fmt;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 
@@ -273,5 +275,191 @@ mod tests {
             sink.lock().unwrap().push(reason.to_owned());
         }));
         assert_eq!(*seen.lock().unwrap(), ["early"]);
+    }
+}
+
+type Wake = Box<dyn FnOnce() + Send>;
+
+/// Cancels the setups whose [`SetupContext`] holds it, from any thread.
+/// Clones share one state; cancelling is permanent.
+#[derive(Clone, Default)]
+pub struct CancelToken(Arc<Mutex<Wakes>>);
+
+#[derive(Default)]
+struct Wakes {
+    cancelled: bool,
+    next: u64,
+    pending: Vec<(u64, Wake)>,
+}
+
+impl fmt::Debug for CancelToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelToken")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl CancelToken {
+    /// A token not yet cancelled.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Wakes> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Cancels: runs every registered wake-up once, on this thread, in
+    /// registration order. A wake-up that panics doesn't stop the others;
+    /// the first panic resumes once all ran. Later calls do nothing.
+    pub fn cancel(&self) {
+        let claimed = {
+            let mut wakes = self.lock();
+            if wakes.cancelled {
+                return;
+            }
+            wakes.cancelled = true;
+            core::mem::take(&mut wakes.pending)
+        };
+        let mut panicked = None;
+        for (_, wake) in claimed {
+            if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(wake)) {
+                panicked.get_or_insert(payload);
+            }
+        }
+        if let Some(payload) = panicked {
+            panic::resume_unwind(payload);
+        }
+    }
+
+    /// Whether it was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.lock().cancelled
+    }
+
+    fn register(&self, wake: Wake) -> CancelRegistration {
+        let id = {
+            let mut wakes = self.lock();
+            let id = wakes.next;
+            wakes.next += 1;
+            if !wakes.cancelled {
+                wakes.pending.push((id, wake));
+                return CancelRegistration {
+                    token: Some(self.clone()),
+                    id,
+                };
+            }
+            id
+        };
+        // Already cancelled: wake now, on this thread, outside the lock.
+        wake();
+        CancelRegistration {
+            token: Some(self.clone()),
+            id,
+        }
+    }
+}
+
+/// A wake-up registered with [`SetupContext::on_cancel`]. Dropping it
+/// [disarms](Self::disarm) it.
+#[derive(Debug)]
+#[must_use = "dropping it disarms the wake-up"]
+pub struct CancelRegistration {
+    token: Option<CancelToken>,
+    id: u64,
+}
+
+impl CancelRegistration {
+    /// Removes the wake-up unless cancelling already claimed it: `true` if
+    /// removed (it will never run), `false` if cancelling owns it (it ran,
+    /// is running or is about to). Doesn't wait for a running wake-up.
+    pub fn disarm(mut self) -> bool {
+        self.remove()
+    }
+
+    fn remove(&mut self) -> bool {
+        let Some(token) = self.token.take() else {
+            return true;
+        };
+        let removed = {
+            let mut wakes = token.lock();
+            let id = self.id;
+            wakes
+                .pending
+                .iter()
+                .position(|(pending, _)| *pending == id)
+                .map(|at| wakes.pending.remove(at))
+        };
+        // Dropped outside the lock: the wake-up may own registrations on
+        // this token.
+        removed.is_some()
+    }
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+/// A setup's deadline and cancellation, passed to every step that may wait
+/// on the network ([`Rendezvous`](crate::Rendezvous), the channel
+/// handshake).
+///
+/// Anything taking one returns promptly with [`Error::Cancelled`] once it's
+/// cancelled, or [`Error::TimedOut`] once the deadline passes: by bounded
+/// waits that check [`remaining`](Self::remaining), or by registering
+/// [`on_cancel`](Self::on_cancel) to unblock a wait (shutting a socket
+/// down, say). Calls into the RDMA provider aren't interrupted; both are
+/// checked between them.
+#[derive(Clone, Debug, Default)]
+pub struct SetupContext {
+    deadline: Option<Instant>,
+    cancel: Option<CancelToken>,
+}
+
+impl SetupContext {
+    /// A context ending at `deadline` (`None`: never), cancellable through
+    /// `cancel`.
+    pub fn new(deadline: Option<Instant>, cancel: Option<CancelToken>) -> Self {
+        Self { deadline, cancel }
+    }
+
+    /// The deadline.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Whether it was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+    }
+
+    /// Time left: `None` without a deadline; [`Error::Cancelled`] once
+    /// cancelled, [`Error::TimedOut`] once the deadline passed.
+    pub fn remaining(&self) -> Result<Option<Duration>> {
+        if self.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let Some(deadline) = self.deadline else {
+            return Ok(None);
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::TimedOut("setup: the setup deadline passed".into()));
+        }
+        Ok(Some(left))
+    }
+
+    /// Runs `wake` once if the context is cancelled: on the cancelling
+    /// thread, outside any lock, or at once on this thread if it already
+    /// was. `wake` must be short and mustn't block; it may cancel again or
+    /// drop registrations. Without a token, `wake` never runs.
+    pub fn on_cancel(&self, wake: Box<dyn FnOnce() + Send>) -> CancelRegistration {
+        match &self.cancel {
+            Some(token) => token.register(wake),
+            None => CancelRegistration { token: None, id: 0 },
+        }
     }
 }

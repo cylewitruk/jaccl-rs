@@ -51,11 +51,18 @@ JACCL blocks indefinitely on a missing peer. jaccl-rs adds opt-in cancellation:
 
 A failed, timed-out or aborted call poisons the group; form a new one.
 
-`Channel` is a further jaccl-rs extension: point-to-point messages between two jaccl-rs ranks, with
-requests and correlated replies, one-way messages, non-blocking submission and credit-based flow
-control. Messages of any size (up to 4 GiB) travel as segments of the receiver's slot size, and
+`Channel` is a further jaccl-rs extension: point-to-point messages between two jaccl-rs processes,
+with requests and correlated replies, one-way messages, non-blocking submission and credit-based
+flow control. Messages of any size (up to 4 GiB) travel as segments of the receiver's slot size, and
 closing confirms delivery both ways. A reply can be written straight into memory the caller
 chooses, such as an MLX array's buffer, as it arrives. See its module docs.
+
+`Channel::connect` pairs the two ranks of a two-rank config through its coordinator.
+`ChannelBuilder` connects any two processes, in a job of any size or topology, over a control
+stream you provide (a `TcpStream`, a `UnixStream`, or your own `ControlStream`, such as a
+TLS-wrapped one) or one a `Rendezvous` establishes (`TcpDial`, `TcpAccept`). Identities and a
+cancellable `SetupContext` are optional. Each channel uses one queue pair, and Apple's provider
+allows 3 per process (shared with any group), so one process reaches at most 3 peers.
 
 The `fake` feature provides an in-process transport for testing without RDMA hardware.
 
@@ -94,7 +101,7 @@ split across links. The difference here is per-call overhead: MLX is timed from 
 
 A `Channel` round trip with a 16 KiB request and an 80 KiB reply takes 31.6 µs median and 42.8 µs
 at p99. That is over one link, timed from Python through `jaccl-rs-ffi`. With 132 KiB reply slots
-(`examples/channel_bench.rs`), a 132 KiB request with a 1 MiB reply takes 173 µs, or 157 µs with
+(`examples/channel_bench.rs`), a 129 KiB request with a 1 MiB reply takes 173 µs, or 157 µs with
 the reply written straight into the caller's buffer; two such exchanges in flight sustain about
 8,600 a second; and a 134 MB reply streams at 8.2 GB/s, or 9.4 GB/s into the caller's buffer.
 

@@ -157,14 +157,16 @@ void jaccl_rs_free(jaccl_rs_group *group);
 const char *jaccl_rs_last_error(void);
 
 /*
- * Channels: point-to-point messages between two jaccl-rs ranks.
+ * Channels: point-to-point messages between two jaccl-rs processes.
  *
  * Requests with correlated replies, one-way messages and non-blocking
- * submission, for interleaving several streams. Every rank must run
+ * submission, for interleaving several streams. Both ends must run
  * jaccl-rs, of the same channel version (check jaccl_rs_channel_version();
  * version 2 rejects a version 1 peer at setup). A channel uses one queue
- * pair, protection domain and completion queue, plus the TCP connection to
- * rank 0 for credit, aborts and closing (always on) and a driver thread.
+ * pair, protection domain and completion queue, plus its control
+ * connection for credit, aborts and closing (always on) and a driver
+ * thread. Apple's provider allows 3 queue pairs per process, shared with
+ * any group, so one process reaches at most 3 peers.
  *
  * Unlike groups, channels are thread-safe: one thread may wait for a reply
  * while another submits or serves. timeout_ns 0 never waits for credit or
@@ -186,7 +188,7 @@ const char *jaccl_rs_last_error(void);
  * posted at once); otherwise streaming it as credit allows.
  */
 
-/* The channel protocol version; 0 if the library has no channels. */
+/* The channel data protocol version; 0 if the library has no channels. */
 uint32_t jaccl_rs_channel_version(void);
 
 typedef struct jaccl_rs_channel jaccl_rs_channel;
@@ -224,11 +226,47 @@ typedef struct {
  * Opens rank `rank`'s channel to the other rank of a two-rank
  * `devices_json`, over the first device between them, through the TCP
  * coordinator. `options` may be NULL (defaults). Stores the channel in
- * `*out`, or NULL on failure.
+ * `*out`, or NULL on failure. Compatible with jaccl-rs 0.2.0 peers.
  */
 int32_t jaccl_rs_channel_open(int32_t rank, const char *devices_json, const char *coordinator,
                               const jaccl_rs_channel_options *options,
                               int64_t setup_timeout_ns, jaccl_rs_channel **out);
+
+/* No id: anonymous, or no expectation. */
+#define JACCL_RS_NO_ID UINT64_MAX
+
+/*
+ * Opens a channel to whichever jaccl-rs process holds the other end of
+ * `fd`, a connected stream socket (TCP, Unix or a socketpair), over the
+ * local RDMA device `device`. Both ends call this (or the Rust
+ * ChannelBuilder) on their end of the connection; any two processes, in a
+ * job of any size.
+ *
+ * Ownership of a non-negative `fd` passes to the library when the call
+ * starts: it's closed on every path, success or failure, and the caller
+ * must not use or close it afterwards. It's made close-on-exec and
+ * blocking. A negative fd, or one that isn't open, returns
+ * JACCL_RS_ERR_INVALID without consuming anything; anything but a
+ * connected stream socket is closed and rejected the same way.
+ *
+ * `local_id` is announced to the peer; `expected_peer_id`, if not
+ * JACCL_RS_NO_ID, must be what the peer announced (an anonymous or other
+ * peer fails setup). `timeout_ns` bounds every wait on the network
+ * (negative: none); calls into the RDMA provider aren't interrupted.
+ *
+ * Fails on both ends if either fails before sending its part of the final
+ * barrier; a later failure may leave the peer with a channel that then
+ * faults. `*out` is cleared first whenever `out` is non-NULL, then set to
+ * the channel on success, which owns the socket until it's closed or
+ * freed.
+ *
+ * Added after channel protocol version 2 without changing it: detect this
+ * function by its symbol (dlsym, or ctypes' hasattr).
+ */
+int32_t jaccl_rs_channel_connect_fd(int fd, const char *device,
+                                    const jaccl_rs_channel_options *options, uint64_t local_id,
+                                    uint64_t expected_peer_id, int64_t timeout_ns,
+                                    jaccl_rs_channel **out);
 
 /*
  * Submits a request and stores its ticket in `*ticket`. Once this returns

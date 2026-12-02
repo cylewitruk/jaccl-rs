@@ -456,3 +456,143 @@ fn detach_through_the_abi() {
     // SAFETY: as above.
     assert_eq!(unsafe { detach(max, ticket + 100) }, status::INVALID);
 }
+
+mod connect_fd {
+    use std::ffi::CString;
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::os::fd::IntoRawFd as _;
+    use std::os::unix::net::{UnixDatagram, UnixStream};
+    use std::{fs, ptr};
+
+    use super::*;
+
+    /// Connects over `fd` on `fabric`, as `local_id` expecting `peer`.
+    fn connect(
+        fabric: &Arc<Fabric>,
+        fd: i32,
+        ids: (u64, u64),
+    ) -> (i32, *mut ChannelHandle<FakeLink>) {
+        let device = CString::new("rdma_en0").unwrap();
+        // Anything but NULL: the call must clear it.
+        let mut out = ptr::dangling_mut();
+        let fabric = Arc::clone(fabric);
+        // SAFETY: `fd` is handed over; the string and out-pointer are valid.
+        let status = unsafe {
+            super::connect_fd(
+                || Ok(fabric.backend()),
+                fd,
+                device.as_ptr(),
+                ptr::null(),
+                ids,
+                5 * SECOND,
+                &raw mut out,
+            )
+        };
+        (status, out)
+    }
+
+    fn free(handle: *mut ChannelHandle<FakeLink>) {
+        // SAFETY: made by `Box::into_raw` in `connect_fd`, freed once.
+        drop(unsafe { Box::from_raw(handle) });
+    }
+
+    #[test]
+    fn connects_over_a_socket_pair() {
+        let fabric = Arc::new(Fabric::default());
+        let (a, b) = UnixStream::pair().unwrap();
+        let (a, b) = (a.into_raw_fd(), b.into_raw_fd());
+        let peer = {
+            let fabric = Arc::clone(&fabric);
+            thread::spawn(move || {
+                let (status, out) = connect(&fabric, b, (1, 0));
+                (status, out as usize)
+            })
+        };
+        let (status, out) = connect(&fabric, a, (0, 1));
+        let (peer_status, peer_out) = peer.join().unwrap();
+        assert_eq!(
+            (status, peer_status),
+            (status::OK, status::OK),
+            "{}",
+            last_error()
+        );
+        // SAFETY: live handles.
+        let ids = unsafe {
+            (
+                (*out).channel.peer_id(),
+                (*(peer_out as *mut ChannelHandle<FakeLink>))
+                    .channel
+                    .peer_id(),
+            )
+        };
+        assert_eq!(ids, (Some(1), Some(0)));
+        free(out);
+        free(peer_out as *mut _);
+    }
+
+    #[test]
+    fn a_negative_fd_is_rejected_and_clears_out() {
+        let fabric = Arc::new(Fabric::default());
+        let (status, out) = connect(&fabric, -1, (NO_ID, NO_ID));
+        assert_eq!(status, status::INVALID);
+        assert!(out.is_null());
+        let (status, out) = connect(&fabric, 1 << 20, (NO_ID, NO_ID));
+        assert_eq!(status, status::INVALID, "a closed descriptor");
+        assert!(out.is_null());
+    }
+
+    #[test]
+    fn anything_but_a_connected_stream_socket_is_rejected_and_closed() {
+        let fabric = Arc::new(Fabric::default());
+        // A pipe: its read end sees EOF once the write end is closed.
+        let mut fds = [0; 2];
+        // SAFETY: `fds` holds two descriptors.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (status, out) = connect(&fabric, fds[1], (NO_ID, NO_ID));
+        assert_eq!(status, status::INVALID);
+        assert!(out.is_null());
+        // SAFETY: the read end is ours.
+        let mut read_end = unsafe { fs::File::from_raw_fd(fds[0]) };
+        let mut rest = Vec::new();
+        assert_eq!(read_end.read_to_end(&mut rest).unwrap(), 0);
+
+        let (datagram, _) = UnixDatagram::pair().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // SAFETY: a fresh socket, never connected.
+        let unconnected = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        let file = fs::File::open("/dev/null").unwrap();
+        for fd in [
+            datagram.into_raw_fd(),
+            listener.into_raw_fd(),
+            unconnected,
+            file.into_raw_fd(),
+        ] {
+            let (status, out) = connect(&fabric, fd, (NO_ID, NO_ID));
+            assert_eq!(status, status::INVALID, "fd {fd}: {}", last_error());
+            assert!(out.is_null());
+        }
+    }
+
+    #[test]
+    fn a_null_out_still_consumes_the_fd() {
+        let fabric = Arc::new(Fabric::default());
+        let (a, mut b) = UnixStream::pair().unwrap();
+        let device = CString::new("rdma_en0").unwrap();
+        // SAFETY: `a` is handed over; the string is valid; out is NULL.
+        let status = unsafe {
+            super::connect_fd(
+                || Ok(fabric.backend()),
+                a.into_raw_fd(),
+                device.as_ptr(),
+                ptr::null(),
+                (NO_ID, NO_ID),
+                SECOND,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(status, status::INVALID);
+        let mut rest = Vec::new();
+        assert_eq!(b.read_to_end(&mut rest).unwrap(), 0);
+    }
+}

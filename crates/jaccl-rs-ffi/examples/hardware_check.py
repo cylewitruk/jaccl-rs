@@ -282,7 +282,7 @@ def serve(channel, out, timeout_ns=-1):
 
 
 def channel_basic():
-    """dmlx's phase-1.5 shape: a 16 KiB request, an 80 KiB reply, verified."""
+    """A 16 KiB request and an 80 KiB reply, verified."""
     channel = open_channel()
     say(f"channel protocol {lib.jaccl_rs_channel_version()}")
     requests = [payload(i, REQUEST) for i in range(4)]

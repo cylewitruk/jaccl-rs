@@ -1,7 +1,16 @@
-//! A point-to-point message channel between two ranks: requests with
+//! A point-to-point message channel between two processes: requests with
 //! correlated replies, one-way messages, and non-blocking submission, for
 //! callers interleaving several streams. A jaccl-rs extension: both ends
 //! must run jaccl-rs.
+//!
+//! [`Channel::connect`] pairs the two ranks of a two-rank [`Config`](crate::Config)
+//! through its coordinator. [`ChannelBuilder`] connects any two processes,
+//! in a job of any size or topology, over a [`ControlStream`](crate::ControlStream)
+//! the caller provides or a [`Rendezvous`](crate::Rendezvous) establishes,
+//! with optional identities and a cancellable [`SetupContext`](crate::SetupContext).
+//! Each channel has its own failure domain: a fault on one doesn't touch
+//! another. Each uses one queue pair, and Apple's provider allows 3 per
+//! process (shared with any group).
 //!
 //! Each rank posts a ring of equal receive slots and announces their size
 //! and its largest message at setup. A message travels as one or more
@@ -10,7 +19,7 @@
 //! once every segment arrived. Credits keep sends within the peer's posted
 //! receives (per segment) and its inbox (per message): both are cumulative
 //! totals, carried in every segment's header and, when no traffic flows,
-//! over the TCP control connection (which also carries aborts) by a driver
+//! over the control connection (which also carries aborts) by a driver
 //! thread per channel. The driver also asks an idle peer for credit
 //! (NUDGE), serves such requests, and runs the closing drain, in which both
 //! sides announce what they sent and confirm what they received.
@@ -22,6 +31,7 @@
 
 mod driver;
 mod protocol;
+mod setup;
 mod state;
 
 use core::cell::Cell;
@@ -34,18 +44,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub use self::protocol::{HEADER_BYTES, PROTOCOL_VERSION};
+pub use self::setup::ChannelBuilder;
 
 use self::driver::Driver;
 use self::protocol::{Hello, Kind, MAX_POSTED_FRAMES};
-use self::state::{Dest, Out, Sizes, State};
+use self::state::{Dest, Out, State};
 use crate::cancel::{AbortHandle, Failure};
-use crate::config::Config;
-use crate::error::{Error, Result, during_setup};
-use crate::link::{Backend, Conn, Link};
+use crate::error::{Error, Result};
+use crate::link::Link;
 use crate::rdma::RdmaLink;
-use crate::side_channel::{
-    AbortChannel, AbortStreams, AllGather as _, ControlHooks, SideChannel, TcpAllGather,
-};
+use crate::side_channel::{AbortChannel, ControlHooks};
 use crate::wire::{FRAME_SIZE, MAX_RECV_WR, MAX_SEND_WR};
 
 /// Spins before a waiting thread starts yielding.
@@ -205,40 +213,6 @@ pub enum Event {
         /// Its length.
         len: usize,
     },
-}
-
-/// Registers every slot, brings `link` up to RTS through the address
-/// exchange on `tcp`, then posts the receives. Registration precedes INIT
-/// and nothing is deregistered while the queue pair lives (Apple's EFAULT
-/// bug). Returns the connection and the idle send slots.
-#[allow(clippy::type_complexity, reason = "slot index, buffer, dirty length")]
-fn connect_link<L: Link>(
-    link: L,
-    failure: &Arc<Failure>,
-    tcp: TcpAllGather,
-    peer_rank: usize,
-    options: &ChannelOptions,
-    theirs: &Hello,
-) -> Result<(Conn<L>, Vec<(usize, L::Buf, usize)>)> {
-    let mut conn = Conn::new(link, Arc::clone(failure));
-    let recv_bufs = (0..options.recv_slots)
-        .map(|_| L::alloc(&[conn.link()], options.slot_bytes()))
-        .collect::<Result<Vec<_>>>()?;
-    let idle = (0..send_slots(options, theirs))
-        .map(|index| {
-            let buf = L::alloc(&[conn.link()], theirs.slot_bytes)?;
-            Ok((index, buf, theirs.slot_bytes))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    conn.link_mut().init()?;
-    let addresses = SideChannel::new(2, tcp)
-        .all_gather_destinations(&[conn.link().destination()?])
-        .map_err(during_setup)?;
-    conn.link_mut().connect(&addresses[peer_rank][0])?;
-    for (index, buf) in (0_u64..).zip(recv_bufs) {
-        conn.post_recv(buf, index)?;
-    }
-    Ok((conn, idle))
 }
 
 /// The send slots to allocate: as many as asked, but no more than fit
@@ -453,6 +427,8 @@ pub struct Channel<L: Link = RdmaLink> {
     shared: Arc<Shared<L>>,
     driver: Option<JoinHandle<()>>,
     rank: usize,
+    local_id: Option<u64>,
+    peer_id: Option<u64>,
     max_send_payload: usize,
     /// The closing drain ran (or was given up).
     closed: bool,
@@ -461,7 +437,8 @@ pub struct Channel<L: Link = RdmaLink> {
 impl<L: Link> fmt::Debug for Channel<L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Channel")
-            .field("rank", &self.rank)
+            .field("local_id", &self.local_id)
+            .field("peer_id", &self.peer_id)
             .field("max_send_payload", &self.max_send_payload)
             .field("failure", &self.shared.failure)
             .finish_non_exhaustive()
@@ -477,109 +454,25 @@ enum Wait {
     Until(Option<Instant>),
 }
 
-impl<L: Link + 'static> Channel<L> {
-    /// Connects rank `config.rank()` of a two-rank `config` to its peer
-    /// over the first device between them, through the TCP coordinator
-    /// (honouring the setup timeout). Both ranks must call this; each sizes
-    /// its own receive side with `options`.
-    pub fn connect<B: Backend<Link = L>>(
-        backend: &mut B,
-        config: &Config,
-        options: &ChannelOptions,
-    ) -> Result<Self> {
-        options.validate()?;
-        if config.size() != 2 {
-            return Err(Error::Config("a channel links exactly two ranks".into()));
-        }
-        let rank = config.rank();
-        let peer_rank = 1 - rank;
-        let device = config
-            .mesh_connectivity()?
-            .first()
-            .map(|wire| wire[peer_rank].clone())
-            .ok_or_else(|| Error::Config("no device between the two ranks".into()))?;
-        let coordinator = config.coordinator().ok_or_else(|| {
-            Error::Config("no coordinator (JACCL_COORDINATOR/MLX_JACCL_COORDINATOR)".into())
-        })?;
-        let deadline = config
-            .setup_timeout()
-            .and_then(|timeout| Instant::now().checked_add(timeout));
-
-        let mut tcp =
-            TcpAllGather::connect_until(rank, 2, coordinator, deadline).map_err(during_setup)?;
-        let streams = AbortStreams::clone_from(&tcp, 2)?;
-        let hello = Hello {
-            slot_bytes: options.slot_bytes(),
-            max_message: options.max_recv_payload,
-            recv_slots: u64::try_from(options.recv_slots).unwrap_or(u64::MAX),
-            inbox: u64::try_from(options.inbox).unwrap_or(u64::MAX),
-        };
-        let mut hellos = [0; 2 * protocol::HELLO_BYTES];
-        tcp.all_gather(&hello.encode(), &mut hellos)
-            .map_err(|error| during_setup(error.into()))?;
-        let theirs =
-            Hello::decode(&hellos[peer_rank * protocol::HELLO_BYTES..][..protocol::HELLO_BYTES])?;
-
-        let failure = Arc::new(Failure::default());
-        let link = backend.open(&device)?;
-        let (conn, idle) = connect_link(link, &failure, tcp, peer_rank, options, &theirs)?;
-        let peer = Arc::new(Peer::new(&theirs));
-        let driver = Arc::new(Driver::new((hello.recv_slots, hello.inbox)));
-        // Also the barrier: both ranks are connected, every receive posted.
-        let control = AbortChannel::start(
-            streams,
-            deadline,
-            &failure,
-            Peer::hooks(&peer, &driver, &failure),
-        )
-        .map_err(during_setup)?;
-        let control = Arc::new(control);
-        let sizes = Sizes {
-            segment: hello.slot_bytes - HEADER_BYTES,
-            peer_segment: theirs.slot_bytes - HEADER_BYTES,
-            max_message: options.max_recv_payload,
-            peer_max_message: theirs.max_message,
-            recv_slots: hello.recv_slots,
-            peer_recv_slots: theirs.recv_slots,
-            inbox: options.inbox,
-            send_slots: send_slots(options, &theirs),
-            max_outstanding: options.max_outstanding,
-        };
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State::new(conn, sizes, idle, Arc::clone(&driver))),
-            peer,
-            failure,
-            driver,
-        });
-        let thread = {
-            let (shared, control) = (Arc::clone(&shared), Arc::clone(&control));
-            thread::Builder::new()
-                .name("jaccl-rs-channel".into())
-                .spawn(move || drive(&shared, &control))?
-        };
-        // Built before the last check, so a late setup's drop stops the
-        // driver and closes the connection.
-        let channel = Self {
-            _control: control,
-            shared,
-            driver: Some(thread),
-            rank,
-            max_send_payload: theirs.max_message,
-            closed: false,
-        };
-        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            // The peer may have finished: it must not wait on this rank.
-            channel.shared.failure.abort("setup timed out");
-            return Err(Error::TimedOut("setup: the setup deadline passed".into()));
-        }
-        Ok(channel)
-    }
-}
-
 impl<L: Link> Channel<L> {
-    /// This rank (0 or 1).
+    /// This end's rank: through [`connect`](Self::connect), its config
+    /// rank; through a [`ChannelBuilder`], its [`local_id`](Self::local_id)
+    /// if that fits a `usize`, else 0.
+    #[deprecated(note = "use `local_id`, which is authoritative")]
     pub fn rank(&self) -> usize {
         self.rank
+    }
+
+    /// The id this end announced: its config rank through
+    /// [`connect`](Self::connect); `None` if anonymous.
+    pub fn local_id(&self) -> Option<u64> {
+        self.local_id
+    }
+
+    /// The id the peer announced: its config rank through
+    /// [`connect`](Self::connect); `None` if anonymous.
+    pub fn peer_id(&self) -> Option<u64> {
+        self.peer_id
     }
 
     /// The largest message the peer accepts.

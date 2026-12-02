@@ -32,12 +32,22 @@ cargo build --release -p jaccl-rs-ffi    # target/release/libjaccl_rs_ffi.dylib
 
 ## Channels
 
-`jaccl_rs_channel_*` provides point-to-point messages between two jaccl-rs ranks: requests with
+`jaccl_rs_channel_*` provides point-to-point messages between two jaccl-rs processes: requests with
 correlated replies, one-way messages and non-blocking submission, for interleaving streams.
 
 Check `jaccl_rs_channel_version()`; the ABI version stays 1. Version 2 adds messages larger than one
-receive slot, `flush` and `close`. Both ranks must run the same channel version: version 2 rejects a
+receive slot, `flush` and `close`. Both ends must run the same channel version: version 2 rejects a
 version 1 peer at setup. Unlike groups, channels are thread-safe.
+
+Open a channel in one of two ways:
+
+- **`open`:** the two ranks of a two-rank device matrix, through the TCP coordinator. Compatible
+  with jaccl-rs 0.2.0 peers.
+- **`connect_fd`:** any two processes, over a connected stream socket you hand over (TCP, Unix or
+  a `socketpair`), with optional ids: `local_id` is announced to the peer, and
+  `expected_peer_id` must match the peer's. `UINT64_MAX` means none. The library owns the fd from
+  the call on: a failed call closes it, and a channel keeps it until it's closed or freed. It was
+  added without changing the channel version, so detect it by its symbol.
 
 | Call | Use |
 | ---- | ---- |
@@ -62,8 +72,9 @@ version 1 peer at setup. Unlike groups, channels are thread-safe.
 - **Timeouts:** a `recv` on a posted request that times out poisons the channel, as does a `submit`,
   `send` or `reply` timing out after part of its message was sent. An idle `serve`, or a call still
   waiting before anything was sent, does not.
-- **Resources:** a channel uses one queue pair, plus the always-on TCP control connection for
-  credit, aborts and closing, and a driver thread.
+- **Resources:** a channel uses one queue pair, plus the always-on control connection for credit,
+  aborts and closing, and a driver thread. Apple's provider allows 3 queue pairs per process,
+  shared with any group, so one process reaches at most 3 peers.
 
 ## Hardware check
 
