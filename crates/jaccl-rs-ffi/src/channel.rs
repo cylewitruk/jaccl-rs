@@ -11,8 +11,8 @@ use std::{mem, ptr};
 
 use jaccl_rs::channel::PROTOCOL_VERSION;
 use jaccl_rs::{
-    Backend, Channel, ChannelBuilder, ChannelOptions, ChannelSet, Config, Error, Event, Link,
-    RdmaBackend, RdmaLink, Ready, RequestId, SetupContext, Ticket,
+    Backend, Channel, ChannelBuilder, ChannelOptions, ChannelSet, Config, Error, Event,
+    FailureDomain, Link, RdmaBackend, RdmaLink, Ready, RequestId, SetupContext, Ticket,
 };
 
 use super::{
@@ -445,8 +445,12 @@ where
         if n > 0 && out.is_null() {
             builder = builder.local_error("out is NULL");
         }
-        if flags != 0 {
+        if flags & !super::CHANNEL_SET_SHARED_FAILURE != 0 {
             builder = builder.local_error(format!("unknown flags {flags:#x}"));
+        }
+        // Kept alive by its members: no handle needed.
+        if flags & super::CHANNEL_SET_SHARED_FAILURE != 0 {
+            builder = builder.failure_domain(&FailureDomain::new());
         }
         if !advertise.is_null() {
             // SAFETY: NUL-terminated (caller).

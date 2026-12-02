@@ -4,22 +4,32 @@
 //! Every member of a set (its roster) calls [`ChannelSetBuilder::connect`]
 //! with the same roster and generation. Over the store they agree on the
 //! roster, publish what they intend to connect, validate everyone's intent,
-//! connect their edges (each on its own TCP control stream, concurrently),
+//! connect their edges (each on its own control stream, concurrently),
 //! vote, and follow the decision of the leader (the lowest id). Every member
 //! that learns the decision returns the same outcome; one that voted to
 //! commit but can't learn it returns [`Error::OutcomeUnknown`].
+//!
+//! Each edge's control stream comes from an [`EdgeTransport`] ([`TcpEdges`]
+//! by default). Committed channels can join a
+//! [`FailureDomain`](crate::FailureDomain) to share their fate.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+use std::net::{IpAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod edges;
+
+pub use self::edges::{Edge, EdgeTransport, TcpEdges};
+
+use self::edges::Transport;
 use super::{Channel, ChannelBuilder, ChannelOptions};
 use crate::cancel::{CancelToken, SetupContext};
 use crate::config::Config;
-use crate::control::{TcpAccept, TcpDial, thread_builder};
+use crate::control::{Rendezvous, thread_builder};
+use crate::domain::FailureDomain;
 use crate::error::{Error, Result};
 use crate::link::{Backend, Link};
 use crate::rdma::RdmaLink;
@@ -68,10 +78,12 @@ pub struct ChannelSetBuilder {
     roster: Vec<u64>,
     generation: u64,
     peers: Vec<PeerSpec>,
-    bind: IpAddr,
-    advertise: Option<IpAddr>,
-    advertise_to: HashMap<u64, IpAddr>,
+    edges: TcpEdges,
+    transport: Option<Transport>,
+    domain: Option<FailureDomain>,
     local_error: Option<String>,
+    /// The set protocol version it speaks.
+    version: u8,
 }
 
 /// A member's channels to its peers, by peer id.
@@ -126,10 +138,11 @@ impl ChannelSetBuilder {
             roster: roster.to_vec(),
             generation,
             peers: Vec::new(),
-            bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            advertise: None,
-            advertise_to: HashMap::new(),
+            edges: TcpEdges::new(),
+            transport: None,
+            domain: None,
             local_error: None,
+            version: SET_PROTOCOL,
         }
     }
 
@@ -145,27 +158,46 @@ impl ChannelSetBuilder {
         self
     }
 
-    /// The address edge listeners bind (default: every interface).
+    /// With the default TCP edges: the address listeners bind (default:
+    /// every interface); see [`TcpEdges::bind`].
     #[must_use]
     pub fn bind(mut self, ip: IpAddr) -> Self {
-        self.bind = ip;
+        self.edges = self.edges.bind(ip);
         self
     }
 
-    /// The address peers dial for this member's edges (it accepts the edges
-    /// to higher ids). Required when there's such an edge, unless set per
-    /// peer.
+    /// With the default TCP edges: the address peers dial for this member's
+    /// edges (it listens for the edges to higher ids); see
+    /// [`TcpEdges::advertise`].
     #[must_use]
     pub fn advertise(mut self, ip: IpAddr) -> Self {
-        self.advertise = Some(ip);
+        self.edges = self.edges.advertise(ip);
         self
     }
 
-    /// The address `peer` dials, overriding [`advertise`](Self::advertise)
-    /// (multi-homed hosts).
+    /// With the default TCP edges: the address `peer` dials; see
+    /// [`TcpEdges::advertise_to`].
     #[must_use]
     pub fn advertise_to(mut self, peer: u64, ip: IpAddr) -> Self {
-        self.advertise_to.insert(peer, ip);
+        self.edges = self.edges.advertise_to(peer, ip);
+        self
+    }
+
+    /// Makes each edge's control stream with `transport` instead of the
+    /// default TCP edges (whose `bind` and `advertise` settings it then
+    /// ignores).
+    #[must_use]
+    pub fn transport(mut self, transport: impl EdgeTransport + 'static) -> Self {
+        self.transport = Some(Transport(Arc::new(transport)));
+        self
+    }
+
+    /// Joins the set's channels to `domain` once the set commits, so a
+    /// fault on any of them (or another member of the domain) aborts the
+    /// rest. A failed set's channels never join.
+    #[must_use]
+    pub fn failure_domain(mut self, domain: &FailureDomain) -> Self {
+        self.domain = Some(domain.clone());
         self
     }
 
@@ -243,6 +275,7 @@ pub struct ConfigSetBuilder {
     generation: u64,
     peers: Vec<(u64, ChannelOptions)>,
     advertise: Option<IpAddr>,
+    domain: Option<FailureDomain>,
     local_error: Option<String>,
 }
 
@@ -253,8 +286,16 @@ impl ConfigSetBuilder {
             generation,
             peers: Vec::new(),
             advertise: None,
+            domain: None,
             local_error: None,
         }
+    }
+
+    /// As [`ChannelSetBuilder::failure_domain`].
+    #[must_use]
+    pub fn failure_domain(mut self, domain: &FailureDomain) -> Self {
+        self.domain = Some(domain.clone());
+        self
     }
 
     /// Adds a channel to rank `peer`, over the config's first device to
@@ -330,6 +371,9 @@ impl ConfigSetBuilder {
             .advertise(self.advertise.unwrap_or_else(|| store.local_ip()));
         if let Some(reason) = self.local_error {
             builder = builder.local_error(reason);
+        }
+        if let Some(domain) = &self.domain {
+            builder = builder.failure_domain(domain);
         }
         for (peer, options) in self.peers {
             let device = usize::try_from(peer)
@@ -407,30 +451,41 @@ fn decode_status(input: &mut In<'_>) -> Result<Option<Fault>> {
     })
 }
 
-fn encode_roster(generation: u64, roster: &[u64]) -> Vec<u8> {
+/// The set protocol's version, last in the roster value (absent: version
+/// 1). Version 2 publishes edge addresses as bytes. The rest of the value
+/// keeps version 1's layout, so either version reads the other's roster and
+/// fails with it.
+const SET_PROTOCOL: u8 = 2;
+
+fn encode_roster(version: u8, generation: u64, roster: &[u64]) -> Vec<u8> {
     let mut out = Out::default()
         .u64(generation)
         .u32(u32::try_from(roster.len()).unwrap_or(u32::MAX));
     for id in roster {
         out = out.u64(*id);
     }
+    if version > 1 {
+        out = out.u8(version);
+    }
     out.0
 }
 
-fn decode_roster(bytes: &[u8]) -> Result<(u64, Vec<u64>)> {
+/// A published roster: its version, generation and members.
+fn decode_roster(bytes: &[u8]) -> Result<(u8, u64, Vec<u64>)> {
     let mut input = In(bytes);
     let generation = input.u64()?;
     let count = input.u32()?;
     let roster = (0..count).map(|_| input.u64()).collect::<Result<_>>()?;
-    Ok((generation, roster))
+    let version = if input.0.is_empty() { 1 } else { input.u8()? };
+    Ok((version, generation, roster))
 }
 
 /// What a member intends.
 struct Intent {
     status: Option<Fault>,
     peers: Vec<u64>,
-    /// For each edge it accepts: the peer, and the address it dials.
-    addresses: Vec<(u64, SocketAddr)>,
+    /// For each edge it listens for: the peer, and the address it dials.
+    addresses: Vec<(u64, Vec<u8>)>,
 }
 
 impl Intent {
@@ -441,8 +496,8 @@ impl Intent {
             out = out.u64(*peer);
         }
         out = out.u32(u32::try_from(self.addresses.len()).unwrap_or(u32::MAX));
-        for (peer, addr) in &self.addresses {
-            out = out.u64(*peer).str(&addr.to_string());
+        for (peer, address) in &self.addresses {
+            out = out.u64(*peer).bytes(address);
         }
         out.0
     }
@@ -456,8 +511,7 @@ impl Intent {
         let addresses = (0..input.u32()?)
             .map(|_| {
                 let peer = input.u64()?;
-                let addr = input.str()?.parse().map_err(|_| malformed())?;
-                Ok((peer, addr))
+                Ok((peer, input.bytes()?))
             })
             .collect::<Result<_>>()?;
         Ok(Self {
@@ -644,6 +698,14 @@ impl<'a> Attempt<'a> {
                 store,
                 clean: false,
             },
+        }
+    }
+
+    /// The edge transport: the builder's, or its TCP edges.
+    fn transport(&self) -> &dyn EdgeTransport {
+        match &self.builder.transport {
+            Some(Transport(transport)) => &**transport,
+            None => &self.builder.edges,
         }
     }
 
@@ -853,17 +915,24 @@ impl<'a> Attempt<'a> {
 
     /// Step 0: the roster, agreed through a create-only key.
     fn agree_roster(&mut self, me: u64, roster: Vec<u64>) -> Result<Vec<u64>> {
-        let ours = encode_roster(self.builder.generation, &roster);
+        let ours = encode_roster(self.builder.version, self.builder.generation, &roster);
         match self.publish("roster", &ours) {
             Ok(()) => Ok(roster),
             Err(error) => {
                 let Ok(Some(winning)) = self.store.try_get("roster", &self.report()) else {
                     return Err(error);
                 };
-                let (generation, winning) = decode_roster(&winning)?;
+                let (version, generation, winning) = decode_roster(&winning)?;
                 if winning.contains(&me) && generation == self.builder.generation {
                     // On the winning roster: fail with everyone on it.
-                    self.fail(Fault::local("this member's roster differs from the set's"));
+                    self.fail(Fault::local(if version == self.builder.version {
+                        "this member's roster differs from the set's".to_owned()
+                    } else {
+                        format!(
+                            "the set's members run different protocol versions ({version} and {})",
+                            self.builder.version
+                        )
+                    }));
                     Ok(winning)
                 } else {
                     Err(Error::Protocol(format!(
@@ -909,7 +978,7 @@ impl<'a> Attempt<'a> {
             match self.intents(roster, stops) {
                 Err(fault) => self.fail(fault),
                 Ok(intents) => {
-                    let dial: HashMap<u64, SocketAddr> = intents
+                    let dial: HashMap<u64, Vec<u8>> = intents
                         .iter()
                         .zip(roster)
                         .filter_map(|(intent, &id)| {
@@ -917,7 +986,7 @@ impl<'a> Attempt<'a> {
                                 .addresses
                                 .iter()
                                 .find(|(peer, _)| *peer == me)
-                                .map(|(_, addr)| (id, *addr))
+                                .map(|(_, address)| (id, address.clone()))
                         })
                         .collect();
                     // Step 3: edges.
@@ -965,7 +1034,16 @@ impl<'a> Attempt<'a> {
             (outcome, _) => outcome,
         };
         match outcome {
-            Outcome::Commit => Ok(ChannelSet { channels }),
+            Outcome::Commit => {
+                // Committed: only now do the channels join the domain.
+                let mut channels = channels;
+                if let Some(domain) = &self.builder.domain {
+                    for channel in channels.values_mut() {
+                        channel.join_domain(domain);
+                    }
+                }
+                Ok(ChannelSet { channels })
+            }
             Outcome::Fail(reason) => {
                 discard(channels, &reason);
                 Err(Error::Aborted(format!("channel set failed: {reason}")))
@@ -1046,41 +1124,12 @@ impl<'a> Attempt<'a> {
             })?;
             prepared.links.insert(spec.id, link);
             if me < spec.id {
-                let ip = self
-                    .builder
-                    .advertise_to
-                    .get(&spec.id)
-                    .copied()
-                    .or(self.builder.advertise)
-                    .ok_or_else(|| {
-                        Error::InvalidArgument(format!(
-                            "no address to advertise for the edge to peer {}",
-                            spec.id
-                        ))
-                    })?;
-                if ip.is_unspecified() {
-                    return Err(Error::InvalidArgument(format!(
-                        "the address advertised to peer {} is unspecified",
-                        spec.id
-                    )));
-                }
-                let bind = match (self.builder.bind, ip) {
-                    (bind, IpAddr::V6(_)) if bind == IpAddr::V4(Ipv4Addr::UNSPECIFIED) => {
-                        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
-                    }
-                    (bind, ip) if bind.is_ipv4() != ip.is_ipv4() => {
-                        return Err(Error::InvalidArgument(format!(
-                            "the bind address {bind} and the address {ip} advertised to peer {} differ in family",
-                            spec.id
-                        )));
-                    }
-                    (bind, _) => bind,
-                };
-                let listener = TcpListener::bind((bind, 0))?;
-                prepared
-                    .addresses
-                    .push((spec.id, SocketAddr::new(ip, listener.local_addr()?.port())));
-                prepared.listeners.insert(spec.id, listener);
+                let (address, rendezvous) = self.transport().listen(Edge {
+                    low: me,
+                    high: spec.id,
+                })?;
+                prepared.addresses.push((spec.id, address));
+                prepared.listeners.insert(spec.id, rendezvous);
             }
         }
         Ok(())
@@ -1093,7 +1142,7 @@ impl<'a> Attempt<'a> {
         &self,
         me: u64,
         mut prepared: Prepared<L>,
-        dial: &HashMap<u64, SocketAddr>,
+        dial: &HashMap<u64, Vec<u8>>,
     ) -> std::result::Result<BTreeMap<u64, Channel<L>>, Fault> {
         let (work, work_cx) = (&self.work, &self.work_cx);
         let first = Mutex::new(false);
@@ -1112,7 +1161,8 @@ impl<'a> Attempt<'a> {
                 .map(|spec| {
                     let link = prepared.links.remove(&spec.id);
                     let listener = prepared.listeners.remove(&spec.id);
-                    let address = dial.get(&spec.id).copied();
+                    let address = dial.get(&spec.id);
+                    let transport = self.transport();
                     let builder =
                         ChannelBuilder::new(spec.device.clone().unwrap_or_default(), spec.options)
                             .local_id(me)
@@ -1132,11 +1182,21 @@ impl<'a> Attempt<'a> {
                                 };
                                 let result = match (link, listener, address) {
                                     (Some(link), Some(listener), _) => {
-                                        builder.connect_opened(link, TcpAccept(listener), work_cx)
+                                        builder.connect_opened(link, listener, work_cx)
                                     }
-                                    (Some(link), None, Some(address)) => {
-                                        builder.connect_opened(link, TcpDial(address), work_cx)
-                                    }
+                                    // The higher end dials what the lower
+                                    // end published.
+                                    (Some(link), None, Some(address)) => transport
+                                        .dial(
+                                            Edge {
+                                                low: peer,
+                                                high: me,
+                                            },
+                                            address,
+                                        )
+                                        .and_then(|rendezvous| {
+                                            builder.connect_opened(link, rendezvous, work_cx)
+                                        }),
                                     _ => Err(Error::Protocol(format!(
                                         "no address to dial for the edge to peer {peer}"
                                     ))),
@@ -1430,8 +1490,8 @@ fn monitor(
 struct Prepared<L> {
     specs: BTreeMap<u64, PeerSpec>,
     links: BTreeMap<u64, L>,
-    listeners: BTreeMap<u64, TcpListener>,
-    addresses: Vec<(u64, SocketAddr)>,
+    listeners: BTreeMap<u64, Box<dyn Rendezvous>>,
+    addresses: Vec<(u64, Vec<u8>)>,
 }
 
 impl<L> Default for Prepared<L> {

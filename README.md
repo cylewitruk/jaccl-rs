@@ -70,7 +70,10 @@ outcome reports `Error::OutcomeUnknown`). Members find each other through a boot
 (`set` and `try_get` to implement your own: a launcher, etcd, Redis), with `MemoryStore`,
 `ScopedStore` and `TcpStore` provided. `TcpStore` detects members that disappear, so the others
 fail promptly instead of at a deadline. `ChannelSet::from_config` sets one up from a JACCL config,
-with rank 0 hosting the store at the coordinator.
+with rank 0 hosting the store at the coordinator. Each edge's control stream is made by an
+`EdgeTransport` (`TcpEdges` by default; implement it for Unix sockets, TLS or a launcher's
+sockets). A `FailureDomain` makes channels share their fate: a fault on one aborts the others,
+and each peer hears it.
 
 The `fake` feature provides an in-process transport for testing without RDMA hardware.
 

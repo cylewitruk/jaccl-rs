@@ -14,6 +14,7 @@ use super::{Channel, ChannelOptions, HEADER_BYTES, Peer, Shared, drive, send_slo
 use crate::cancel::{CancelRegistration, Failure, SetupContext};
 use crate::config::Config;
 use crate::control::{ControlStream as _, Origin, Parked, Rendezvous, Spoke, setup_error, turn};
+use crate::domain::FailureDomain;
 use crate::error::{Error, Result, during_setup};
 use crate::link::{Backend, Conn, Link};
 use crate::rdma::RdmaLink;
@@ -257,6 +258,7 @@ pub struct ChannelBuilder {
     options: ChannelOptions,
     local_id: Option<u64>,
     expect_peer: Option<u64>,
+    domain: Option<FailureDomain>,
 }
 
 impl Channel<RdmaLink> {
@@ -275,6 +277,7 @@ impl ChannelBuilder {
             options,
             local_id: None,
             expect_peer: None,
+            domain: None,
         }
     }
 
@@ -290,6 +293,14 @@ impl ChannelBuilder {
     #[must_use]
     pub fn expect_peer(mut self, id: u64) -> Self {
         self.expect_peer = Some(id);
+        self
+    }
+
+    /// Joins the channel to `domain` once it's connected: a fault on it, or
+    /// on another member, aborts the rest.
+    #[must_use]
+    pub fn failure_domain(mut self, domain: &FailureDomain) -> Self {
+        self.domain = Some(domain.clone());
         self
     }
 
@@ -415,7 +426,7 @@ impl ChannelBuilder {
             device: &self.device,
             peer: &label,
         };
-        finish(
+        let mut channel = finish(
             link,
             &self.options,
             (hello, theirs),
@@ -424,7 +435,11 @@ impl ChannelBuilder {
             &steps,
             Some(registration),
             cx,
-        )
+        )?;
+        if let Some(domain) = &self.domain {
+            channel.join_domain(domain);
+        }
+        Ok(channel)
     }
 }
 
@@ -612,6 +627,7 @@ fn finish<L: Link + 'static>(
         peer_id: ends.peer_id,
         max_send_payload: theirs.max_message,
         closed: false,
+        domain: None,
     })
 }
 

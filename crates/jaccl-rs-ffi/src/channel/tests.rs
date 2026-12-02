@@ -724,6 +724,41 @@ mod set_open {
     }
 
     #[test]
+    fn a_shared_failure_set_opens() {
+        let results = open_all(
+            [vec![1, 2], vec![0, 2], vec![0, 1]],
+            None,
+            crate::CHANNEL_SET_SHARED_FAILURE,
+        );
+        for (status, out) in &results {
+            assert_eq!(*status, status::OK, "{}", last_error());
+            free(out);
+        }
+    }
+
+    #[test]
+    fn a_shared_failure_set_aborts_this_rank_s_other_channels() {
+        let results = open_all(
+            [vec![1, 2], vec![0, 2], vec![0, 1]],
+            None,
+            crate::CHANNEL_SET_SHARED_FAILURE,
+        );
+        let out = &results[0].1;
+        // SAFETY: rank 0's two live handles.
+        let (first, second) = unsafe {
+            (
+                &*(out[0] as *const ChannelHandle<FakeLink>),
+                &*(out[1] as *const ChannelHandle<FakeLink>),
+            )
+        };
+        first.channel.abort_handle().abort("test");
+        assert!(second.channel.check().is_err());
+        for (_, out) in &results {
+            free(out);
+        }
+    }
+
+    #[test]
     fn unknown_flags_fail_every_rank() {
         let results = open_all([vec![1], vec![0], vec![]], None, 1 << 7);
         assert!(results.iter().all(|(status, _)| *status == status::ABORTED));

@@ -48,6 +48,9 @@ pub mod status {
 
 /// `jaccl_rs_init` flag: prefer a ring (`JACCL_RS_PREFER_RING`).
 pub const PREFER_RING: u32 = 1 << 0;
+/// `jaccl_rs_channel_set_open` flag: the set's channels share their fate
+/// (`JACCL_RS_CHANNEL_SET_SHARED_FAILURE`).
+pub const CHANNEL_SET_SHARED_FAILURE: u32 = 1 << 0;
 /// `jaccl_rs_init` flag: enable the abort channel (`JACCL_RS_ABORT_CHANNEL`).
 pub const ABORT_CHANNEL: u32 = 1 << 1;
 

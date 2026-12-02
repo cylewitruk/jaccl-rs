@@ -8,8 +8,9 @@
 //! in a job of any size or topology, over a [`ControlStream`](crate::ControlStream)
 //! the caller provides or a [`Rendezvous`](crate::Rendezvous) establishes,
 //! with optional identities and a cancellable [`SetupContext`](crate::SetupContext).
-//! Each channel has its own failure domain: a fault on one doesn't touch
-//! another. Each uses one queue pair, and Apple's provider allows 3 per
+//! By default each channel has its own failure domain: a fault on one
+//! doesn't touch another. Channels that join a [`FailureDomain`] share
+//! their fate. Each uses one queue pair, and Apple's provider allows 3 per
 //! process (shared with any group).
 //!
 //! Each rank posts a ring of equal receive slots and announces their size
@@ -45,13 +46,16 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub use self::protocol::{HEADER_BYTES, PROTOCOL_VERSION};
-pub use self::set::{ChannelSet, ChannelSetBuilder, ConfigSetBuilder};
+pub use self::set::{
+    ChannelSet, ChannelSetBuilder, ConfigSetBuilder, Edge, EdgeTransport, TcpEdges,
+};
 pub use self::setup::ChannelBuilder;
 
 use self::driver::Driver;
 use self::protocol::{Hello, Kind, MAX_POSTED_FRAMES};
 use self::state::{Dest, Out, State};
 use crate::cancel::{AbortHandle, Failure};
+use crate::domain::{self, FailureDomain, Membership};
 use crate::error::{Error, Result};
 use crate::link::Link;
 use crate::rdma::RdmaLink;
@@ -432,6 +436,8 @@ pub struct Channel<L: Link = RdmaLink> {
     local_id: Option<u64>,
     peer_id: Option<u64>,
     max_send_payload: usize,
+    /// Its failure domain membership, if any; left after the drain.
+    domain: Option<Membership>,
     /// The closing drain ran (or was given up).
     closed: bool,
 }
@@ -469,6 +475,17 @@ impl<L: Link> Channel<L> {
     /// [`connect`](Self::connect); `None` if anonymous.
     pub fn local_id(&self) -> Option<u64> {
         self.local_id
+    }
+
+    /// Joins `domain` (once connected): the channel's faults reach it, and
+    /// its faults reach the channel. Leaves any earlier one first (leaving
+    /// clears the hook the new one installs).
+    fn join_domain(&mut self, domain: &FailureDomain) {
+        self.domain = None;
+        let peer = self
+            .peer_id
+            .map_or_else(|| "the peer".into(), |id| format!("peer {id}"));
+        self.domain = Some(domain::join(domain, &self.shared.failure, &peer));
     }
 
     /// The id the peer announced: its config rank through

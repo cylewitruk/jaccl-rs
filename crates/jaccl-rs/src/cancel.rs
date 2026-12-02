@@ -33,6 +33,8 @@ impl Fault {
 }
 
 type Notify = Box<dyn Fn(&str) + Send + Sync>;
+/// Called with the first fault's reason, after the peers' notifier.
+pub type Hook = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Shared by a group's connections and abort handles. The first fault wins
 /// and poisons the group; later calls fail with it.
@@ -44,6 +46,8 @@ pub struct Failure {
     epoch: Instant,
     /// Tells peers about the fault (the abort channel).
     notify: OnceLock<Notify>,
+    /// Tells a failure domain; removable.
+    hook: Mutex<Option<Hook>>,
 }
 
 impl Default for Failure {
@@ -53,6 +57,7 @@ impl Default for Failure {
             deadline: AtomicU64::new(0),
             epoch: Instant::now(),
             notify: OnceLock::new(),
+            hook: Mutex::new(None),
         }
     }
 }
@@ -144,11 +149,28 @@ impl Failure {
         }
     }
 
+    /// Installs (or with `None` removes) the hook called after the peers'
+    /// notifier on the first fault, without holding the hook's lock (the
+    /// caller recording the fault may hold its own); one copied before a
+    /// removal may still run once.
+    pub fn set_hook(&self, hook: Option<Hook>) {
+        *self.hook.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+    }
+
     fn latch(&self, fault: Fault, reason: &str) {
-        if self.fault.set((fault, reason.to_owned())).is_ok()
-            && let Some(notify) = self.notify.get()
-        {
+        if self.fault.set((fault, reason.to_owned())).is_err() {
+            return;
+        }
+        if let Some(notify) = self.notify.get() {
             notify(reason);
+        }
+        let hook = self
+            .hook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(reason);
         }
     }
 

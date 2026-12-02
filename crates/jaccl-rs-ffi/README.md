@@ -52,8 +52,10 @@ Open channels in one of three ways:
   rank of the device matrix calls it with the same `generation` (new for each attempt), and rank 0
   hosts the set's store at the coordinator. Invalid arguments fail every rank together, except a
   bad `rank`, `devices_json` or `coordinator`, which return at once (the others then fail at their
-  deadline). `OUTCOME_UNKNOWN` means this rank voted to commit but couldn't learn the outcome. Also
-  detect it by its symbol.
+  deadline). `OUTCOME_UNKNOWN` means this rank voted to commit but couldn't learn the outcome. With
+  `JACCL_RS_CHANNEL_SET_SHARED_FAILURE`, the set's channels share their fate: a fault on one aborts
+  the others. Give every rank a finite timeout: a rank starting after rank 0 returned retries its
+  join until then. Also detect it by its symbol.
 
 | Call | Use |
 | ---- | ---- |

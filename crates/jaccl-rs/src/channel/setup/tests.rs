@@ -486,3 +486,30 @@ fn a_device_failure_after_the_coordinator_hello_fails_the_peer_promptly() {
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(fabric.live_links(), 0);
 }
+
+#[test]
+fn built_channels_in_one_domain_share_their_fate() {
+    let fabric = Arc::new(Fabric::default());
+    let domain = crate::domain::FailureDomain::new();
+    let pair = |domain: &crate::domain::FailureDomain| {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let peer = {
+            let fabric = Arc::clone(&fabric);
+            thread::spawn(move || builder().connect(&mut fabric.backend(), Ready(theirs), &cx()))
+        };
+        let ours = builder()
+            .failure_domain(domain)
+            .connect(&mut fabric.backend(), Ready(ours), &cx())
+            .unwrap();
+        (ours, peer.join().unwrap().unwrap())
+    };
+    let ((a, a_peer), (b, b_peer)) = (pair(&domain), pair(&domain));
+    a.abort_handle().abort("test");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (b.check().is_ok() || b_peer.check().is_ok() || a_peer.check().is_ok())
+        && Instant::now() < deadline
+    {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(b.check().is_err() && b_peer.check().is_err() && a_peer.check().is_err());
+}

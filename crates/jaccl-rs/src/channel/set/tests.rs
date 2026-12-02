@@ -1,12 +1,14 @@
 //! Channel sets on the fake transport, over in-process and hosted stores.
 
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::*;
 use crate::cancel::CancelToken;
+use crate::control::Rendezvous;
+use crate::domain::FailureDomain;
 use crate::fake::{Fabric, FakeLink, Stage};
 use crate::store::{MemoryStore, ScopedStore};
 
@@ -408,7 +410,7 @@ fn a_disjoint_roster_alone_is_rejected() {
     let fabric = Arc::new(Fabric::default());
     let store = MemoryStore::new();
     store
-        .set("roster", &encode_roster(1, &[0, 1]), &cx())
+        .set("roster", &encode_roster(SET_PROTOCOL, 1, &[0, 1]), &cx())
         .unwrap();
     let outsider = member(5, &[5], 1, &[]).connect(&mut fabric.backend(), &store, &cx());
     std::assert_matches!(outsider, Err(Error::Protocol(_)));
@@ -973,4 +975,311 @@ fn a_rank_starting_after_an_early_failure_fails_at_its_deadline_and_a_retry_work
     // The next generation reuses the same coordinator address.
     let retried = attempt(2, false, false);
     assert!(retried.iter().all(Result::is_ok), "{retried:?}");
+}
+
+/// Waits up to 5 s for `channel` to fault.
+fn faults(channel: &Channel<FakeLink>) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while channel.check().is_ok() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    channel.check().is_err()
+}
+
+#[test]
+fn a_shared_domain_takes_down_a_member_s_other_channels_and_their_peers_hear() {
+    let fabric = Arc::new(Fabric::default());
+    let roster = [0, 1, 2];
+    let edges = [(0, 1), (0, 2), (1, 2)];
+    let domain = FailureDomain::new();
+    let builders = roster
+        .iter()
+        .map(|&me| {
+            let builder = member(me, &roster, 1, &edges);
+            // Only member 0 shares fate across its channels.
+            if me == 0 {
+                builder.failure_domain(&domain)
+            } else {
+                builder
+            }
+        })
+        .collect();
+    let mut sets = sets(run_all(&fabric, &MemoryStore::new(), builders, cx));
+    let (zero_one, zero_two) = (sets[0].take(1).unwrap(), sets[0].take(2).unwrap());
+    let (two_zero, one_two, two_one) = (
+        sets[2].take(0).unwrap(),
+        sets[1].take(2).unwrap(),
+        sets[2].take(1).unwrap(),
+    );
+    zero_one.abort_handle().abort("test");
+    assert!(faults(&zero_two), "member 0's other channel");
+    assert!(faults(&two_zero), "its peer heard");
+    assert!(domain.check().is_err());
+    // Outside the domain, nothing changed.
+    round_trip(&one_two, &two_one);
+}
+
+#[test]
+fn a_failed_set_never_touches_its_domain() {
+    let fabric = Arc::new(Fabric::default());
+    let domain = FailureDomain::new();
+    // A live member of the domain, from an earlier set.
+    let roster = [0, 1];
+    let builders = vec![
+        member(0, &roster, 1, &[(0, 1)]).failure_domain(&domain),
+        member(1, &roster, 1, &[(0, 1)]),
+    ];
+    let mut live = sets(run_all(&fabric, &MemoryStore::new(), builders, cx));
+    let (a, b) = (live[0].take(1).unwrap(), live[1].take(0).unwrap());
+    // A set that fails (an asymmetric edge), joined to the same domain.
+    let builders = vec![
+        member(0, &roster, 2, &[(0, 1)]).failure_domain(&domain),
+        ChannelSetBuilder::new(1, &roster, 2).advertise(LOCAL),
+    ];
+    assert!(
+        run_all(&fabric, &MemoryStore::new(), builders, cx)
+            .iter()
+            .all(Result::is_err)
+    );
+    assert!(domain.check().is_ok());
+    round_trip(&a, &b);
+}
+
+#[test]
+fn a_clean_close_leaves_the_domain_and_a_drain_timeout_poisons_it() {
+    let fabric = Arc::new(Fabric::default());
+    let roster = [0, 1];
+    let clean = FailureDomain::new();
+    let builders = vec![
+        member(0, &roster, 1, &[(0, 1)]).failure_domain(&clean),
+        member(1, &roster, 1, &[(0, 1)]),
+    ];
+    let mut built = sets(run_all(&fabric, &MemoryStore::new(), builders, cx));
+    let (a, b) = (built[0].take(1).unwrap(), built[1].take(0).unwrap());
+    let soon = Some(Instant::now() + Duration::from_secs(5));
+    let stale = a.abort_handle();
+    let closing = thread::spawn(move || b.close(soon));
+    a.close(soon).unwrap();
+    closing.join().unwrap().unwrap();
+    assert!(clean.check().is_ok());
+    // A stale handle on the closed channel can't reach the domain.
+    stale.abort("late");
+    assert!(clean.check().is_ok());
+
+    let poisoned = FailureDomain::new();
+    let builders = vec![
+        member(0, &roster, 2, &[(0, 1)]).failure_domain(&poisoned),
+        member(1, &roster, 2, &[(0, 1)]),
+    ];
+    let mut built = sets(run_all(&fabric, &MemoryStore::new(), builders, cx));
+    let (a, _b) = (built[0].take(1).unwrap(), built[1].take(0).unwrap());
+    fabric.hold_completions(true);
+    a.try_send(0, b"stuck").unwrap();
+    std::assert_matches!(
+        a.close(Some(Instant::now() + Duration::from_millis(50))),
+        Err(Error::TimedOut(_))
+    );
+    fabric.hold_completions(false);
+    assert!(poisoned.check().is_err());
+}
+
+#[test]
+fn a_committed_set_joining_a_faulted_domain_returns_faulted_channels() {
+    let fabric = Arc::new(Fabric::default());
+    let domain = FailureDomain::new();
+    domain.abort("already down");
+    let roster = [0, 1];
+    let builders = vec![
+        member(0, &roster, 1, &[(0, 1)]).failure_domain(&domain),
+        member(1, &roster, 1, &[(0, 1)]),
+    ];
+    let mut built = sets(run_all(&fabric, &MemoryStore::new(), builders, cx));
+    let (a, b) = (built[0].take(1).unwrap(), built[1].take(0).unwrap());
+    std::assert_matches!(a.check(), Err(Error::Aborted(reason)) if reason.contains("already down"));
+    assert!(faults(&b));
+}
+
+/// Edges over in-process Unix socket pairs, keyed by edge.
+#[allow(clippy::unwrap_in_result, reason = "test double")]
+#[derive(Default)]
+struct UnixEdges(std::sync::Mutex<std::collections::HashMap<Edge, std::os::unix::net::UnixStream>>);
+
+#[allow(clippy::unwrap_in_result, reason = "test double")]
+impl EdgeTransport for UnixEdges {
+    fn listen(&self, edge: Edge) -> Result<(Vec<u8>, Box<dyn Rendezvous>)> {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+        self.0.lock().unwrap().insert(edge, theirs);
+        Ok((
+            format!("{}-{}", edge.low, edge.high).into_bytes(),
+            Box::new(crate::control::Ready(ours)),
+        ))
+    }
+
+    fn dial(&self, edge: Edge, address: &[u8]) -> Result<Box<dyn Rendezvous>> {
+        assert_eq!(address, format!("{}-{}", edge.low, edge.high).as_bytes());
+        let theirs = self
+            .0
+            .lock()
+            .unwrap()
+            .remove(&edge)
+            .expect("listened first");
+        Ok(Box::new(crate::control::Ready(theirs)))
+    }
+}
+
+#[test]
+fn a_custom_edge_transport_connects_a_triangle() {
+    let fabric = Arc::new(Fabric::default());
+    let roster = [0, 1, 2];
+    let edges = [(0, 1), (0, 2), (1, 2)];
+    let transport = Arc::new(UnixEdges::default());
+    let builders = roster
+        .iter()
+        .map(|&me| {
+            let shared = SharedEdges(Arc::clone(&transport));
+            ChannelSetBuilder::new(me, &roster, 1)
+                .transport(shared)
+                .peer_list(me, &edges)
+        })
+        .collect();
+    let mut sets = sets(run_all(&fabric, &MemoryStore::new(), builders, cx));
+    round_trip(&sets[0].take(2).unwrap(), &sets[2].take(0).unwrap());
+    round_trip(&sets[1].take(2).unwrap(), &sets[2].take(1).unwrap());
+}
+
+/// One transport shared by the in-process members.
+struct SharedEdges<T>(Arc<T>);
+
+impl<T: EdgeTransport> EdgeTransport for SharedEdges<T> {
+    fn listen(&self, edge: Edge) -> Result<(Vec<u8>, Box<dyn Rendezvous>)> {
+        self.0.listen(edge)
+    }
+    fn dial(&self, edge: Edge, address: &[u8]) -> Result<Box<dyn Rendezvous>> {
+        self.0.dial(edge, address)
+    }
+}
+
+trait PeerList {
+    fn peer_list(self, me: u64, edges: &[(u64, u64)]) -> Self;
+}
+
+impl PeerList for ChannelSetBuilder {
+    fn peer_list(self, me: u64, edges: &[(u64, u64)]) -> Self {
+        edges
+            .iter()
+            .filter_map(|&(a, b)| (a == me).then_some(b).or((b == me).then_some(a)))
+            .fold(self, |builder, peer| {
+                builder.peer(peer, "rdma_en0", ChannelOptions::default())
+            })
+    }
+}
+
+/// The member at the higher end of both its edges: its edge to 0 never
+/// connects, and dialling its edge to 1 panics.
+struct PanickingDial(TcpListener);
+
+impl EdgeTransport for PanickingDial {
+    fn listen(&self, _edge: Edge) -> Result<(Vec<u8>, Box<dyn Rendezvous>)> {
+        Err(Error::InvalidArgument("only dials".into()))
+    }
+    fn dial(&self, edge: Edge, _address: &[u8]) -> Result<Box<dyn Rendezvous>> {
+        assert_ne!(edge.low, 1, "a transport's dial panicked");
+        // Waits for a connection nobody makes, until cancelled.
+        Ok(Box::new(crate::control::TcpAccept(self.0.try_clone()?)))
+    }
+}
+
+#[test]
+fn a_panicking_dial_stops_a_sibling_waiting_for_its_peer() {
+    let fabric = Arc::new(Fabric::default());
+    let roster = [0, 1, 2];
+    let edges = [(0, 2), (1, 2)];
+    let store = MemoryStore::new();
+    let (done, finished) = std::sync::mpsc::channel();
+    for me in roster {
+        let (fabric, store, done) = (Arc::clone(&fabric), store.clone(), done.clone());
+        thread::spawn(move || {
+            let mut builder = member(me, &roster, 1, &edges);
+            if me == 2 {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                builder = builder.transport(PanickingDial(listener));
+            }
+            let built = builder.connect(&mut fabric.backend(), &store, &SetupContext::default());
+            let _ = done.send(built.map(|_| ()));
+        });
+    }
+    for _ in roster {
+        let built = finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a member hung");
+        assert!(built.is_err());
+    }
+}
+
+/// Publishes a fixed address, which the dialling end must get unchanged.
+struct FixedAddress(UnixEdges, Vec<u8>);
+
+impl EdgeTransport for FixedAddress {
+    fn listen(&self, edge: Edge) -> Result<(Vec<u8>, Box<dyn Rendezvous>)> {
+        let (_, rendezvous) = self.0.listen(edge)?;
+        Ok((self.1.clone(), rendezvous))
+    }
+    fn dial(&self, edge: Edge, address: &[u8]) -> Result<Box<dyn Rendezvous>> {
+        assert_eq!(address, self.1);
+        self.0
+            .dial(edge, format!("{}-{}", edge.low, edge.high).as_bytes())
+    }
+}
+
+#[test]
+fn a_transport_s_address_reaches_the_other_end_byte_for_byte() {
+    let fabric = Arc::new(Fabric::default());
+    let roster = [0, 1];
+    let transport = Arc::new(FixedAddress(
+        UnixEdges::default(),
+        vec![0xFF, 0, 0xC3, 0x28, 1],
+    ));
+    let builders = roster
+        .iter()
+        .map(|&me| member(me, &roster, 1, &[(0, 1)]).transport(SharedEdges(Arc::clone(&transport))))
+        .collect();
+    let mut sets = sets(run_all(&fabric, &MemoryStore::new(), builders, cx));
+    round_trip(&sets[0].take(1).unwrap(), &sets[1].take(0).unwrap());
+}
+
+#[test]
+fn members_of_different_set_protocol_versions_all_fail_without_a_deadline() {
+    // Either member publishes the roster first, and either leads. The
+    // generation equals the newer version, which must not be confused with it.
+    let generation = u64::from(SET_PROTOCOL);
+    for first in [0_u64, 1] {
+        for old in [0_u64, 1] {
+            let fabric = Arc::new(Fabric::default());
+            let store = MemoryStore::new();
+            let (done, finished) = std::sync::mpsc::channel();
+            for me in [first, 1 - first] {
+                let (fabric, store, done) = (Arc::clone(&fabric), store.clone(), done.clone());
+                thread::spawn(move || {
+                    if me != first {
+                        store.wait_any(&["roster"], &cx()).unwrap();
+                    }
+                    let mut builder = member(me, &[0, 1], generation, &[(0, 1)]);
+                    if me == old {
+                        builder.version = 1;
+                    }
+                    let built =
+                        builder.connect(&mut fabric.backend(), &store, &SetupContext::default());
+                    let _ = done.send(built.map(|_| ()));
+                });
+            }
+            for _ in 0..2 {
+                let built = finished
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("a member hung");
+                let reason = built.unwrap_err().to_string();
+                assert!(reason.contains("different protocol versions"), "{reason}");
+            }
+            assert_eq!(fabric.live_links(), 0);
+        }
+    }
 }

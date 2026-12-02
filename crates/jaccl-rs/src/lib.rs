@@ -54,6 +54,7 @@ pub mod channel;
 mod config;
 mod control;
 mod data;
+mod domain;
 mod element;
 mod error;
 #[cfg(any(test, feature = "fake"))]
@@ -72,14 +73,15 @@ pub mod wire;
 
 pub use crate::cancel::{AbortHandle, CancelRegistration, CancelToken, SetupContext};
 pub use crate::channel::{
-    Channel, ChannelBuilder, ChannelOptions, ChannelSet, ChannelSetBuilder, ConfigSetBuilder,
-    Event, Incoming, Received, RequestId, Ticket,
+    Channel, ChannelBuilder, ChannelOptions, ChannelSet, ChannelSetBuilder, ConfigSetBuilder, Edge,
+    EdgeTransport, Event, Incoming, Received, RequestId, TcpEdges, Ticket,
 };
 pub use crate::config::{Config, Devices};
 pub use crate::control::{
     ControlParts, ControlRead, ControlShutdown, ControlStream, ControlWrite, Ready, Rendezvous,
     TcpAccept, TcpDial,
 };
+pub use crate::domain::FailureDomain;
 pub use crate::element::{Bool, Dtype, Element, ReduceOp};
 pub use crate::error::{Error, Result};
 pub use crate::group::{Group, init, init_with, is_available};

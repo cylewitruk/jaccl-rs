@@ -233,6 +233,9 @@ int32_t jaccl_rs_channel_open(int32_t rank, const char *devices_json, const char
                               const jaccl_rs_channel_options *options,
                               int64_t setup_timeout_ns, jaccl_rs_channel **out);
 
+/* jaccl_rs_channel_set_open flag: this rank's channels share their fate. */
+#define JACCL_RS_CHANNEL_SET_SHARED_FAILURE (1u << 0)
+
 /* No id: anonymous, or no expectation. */
 #define JACCL_RS_NO_ID UINT64_MAX
 
@@ -281,8 +284,12 @@ int32_t jaccl_rs_channel_connect_fd(int fd, const char *device,
  * `options` is NULL (all defaults) or `n_peers` pointers, each NULL
  * (defaults) or a sized options struct. `advertise` is NULL (this rank's
  * address towards the coordinator) or the IP peers dial for its edges.
- * `flags` must be 0. `timeout_ns` bounds every wait (negative: none);
- * without one, a lost rank is still detected through the store.
+ * `flags` is 0 or JACCL_RS_CHANNEL_SET_SHARED_FAILURE: this rank's channels
+ * in the set then share their fate (a fault on one, a lost peer, or a close
+ * whose drain timed out aborts this rank's others; a clean close doesn't).
+ * Each rank chooses for its own channels. `timeout_ns` bounds every wait
+ * (negative: none); without one, a lost rank is still detected through the
+ * store.
  *
  * Returns at once, without joining, if `rank`, `devices_json` or
  * `coordinator` is invalid, or if the store can't be reached before the
