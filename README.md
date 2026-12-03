@@ -84,9 +84,11 @@ The `fake` feature provides an in-process transport for testing without RDMA har
 
 ## Performance
 
-A 2-rank mesh between an M4 Max and an M4 Pro MacBook Pro (macOS 27.2.1), each Thunderbolt 5
-link at 80 Gb/s, against MLX 0.32.4's JACCL. The figures are medians of 5–200 iterations after
-3 warm-ups, from single runs; below 4 MiB, runs vary by about ±10%.
+The tables report median timings, and throughput derived from them, from single runs between an
+M4 Max and an M4 Pro MacBook Pro (macOS 27.2.1), each Thunderbolt 5 link at 80 Gb/s.
+
+**Collectives** are measured on a 2-rank mesh against MLX 0.32.4's JACCL, over 5–200 iterations
+after 3 warm-ups. Below 4 MiB, runs vary by about ±10%.
 
 **Small messages** always use one link: as in JACCL, only collectives of 512 KiB or more are
 split across links. The difference here is per-call overhead: MLX is timed from Python around
@@ -110,14 +112,29 @@ split across links. The difference here is per-call overhead: MLX is timed from 
 | `all_reduce` (sum, f32) | 4 MiB | 8.73 GB/s | 8.43 GB/s | 15.74 GB/s | 14.96 GB/s |
 | `all_reduce` (sum, f32) | 64 MiB | 9.28 GB/s | 9.26 GB/s | 18.39 GB/s | 18.27 GB/s |
 
-A `Channel` round trip with a 16 KiB request and an 80 KiB reply takes 31.6 µs median and 42.8 µs
-at p99. That is over one link, timed from Python through `jaccl-rs-ffi`. With 132 KiB reply slots
-(`examples/channel_bench.rs`), a 129 KiB request with a 1 MiB reply takes 173 µs, or 157 µs with
-the reply written straight into the caller's buffer; two such exchanges in flight sustain about
-8,600 a second; and a 134 MB reply streams at 8.2 GB/s, or 9.4 GB/s into the caller's buffer.
+**Channels** are timed from Rust over one link, the M4 Max requesting and the M4 Pro replying:
+sequential exchanges (2,000, 1,000 and 5, top to bottom) after 5 warm-ups. The reply is either
+copied out when claimed, or written straight into the caller's buffer as it arrives
+(`submit_into`).
 
-To reproduce, run `examples/bench.rs` (or `crates/jaccl-rs/examples/mlx_bench.py` for MLX) on
-every rank, with the environment shown under [On hardware](#on-hardware). For two links:
+| Request | Reply | Copied out | Straight into the buffer |
+| ---- | ---- | ---- | ---- |
+| 64 B | 64 B | 33.6 µs | 31.7 µs |
+| 129 KiB | 1 MiB | 173 µs | 157 µs |
+| 64 B | 134 MB | 16.4 ms (8.2 GB/s) | 14.3 ms (9.4 GB/s) |
+
+With two of the 129 KiB / 1 MiB exchanges in flight and no work between them, a channel sustains
+about 8,600 a second either way.
+
+To reproduce, use the environment shown under [On hardware](#on-hardware), with each rank's own
+`MLX_RANK`:
+
+- **Collectives:** run `examples/bench.rs` (or `crates/jaccl-rs/examples/mlx_bench.py` for MLX)
+  on every rank.
+- **Channels:** run `cargo run --release --example channel_bench` on both hosts, with its default
+  slot settings. Rank 0 measures and rank 1 serves.
+
+For collectives over two links:
 
 - list both devices for each peer in the devices file, so that the nth device on each side is
   the same cable. For example:
@@ -161,7 +178,7 @@ the results; `examples/mlx_peer.py` runs the same sequence through MLX, so eithe
 JACCL:
 
 ```bash
-# Every rank: the same environment as for MLX's jaccl backend.
+# Every rank: the same environment as for MLX's jaccl backend, with its own MLX_RANK.
 export MLX_RANK=0 MLX_IBV_DEVICES=devices.json MLX_JACCL_COORDINATOR=172.31.251.1:12345
 cargo run --release --example smoke             # jaccl-rs rank
 python crates/jaccl-rs/examples/mlx_peer.py     # or an MLX rank
