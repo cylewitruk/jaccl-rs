@@ -1,7 +1,7 @@
 //! Channel sets on the fake transport, over in-process and hosted stores.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -930,11 +930,13 @@ fn a_rank_starting_after_an_early_failure_fails_at_its_deadline_and_a_retry_work
         r#"[[null, "rdma_en0", "rdma_en1"], ["rdma_en0", null, null], ["rdma_en1", null, null]]"#;
     let attempt = |generation: u64, late: bool, fail: bool| {
         let (done, finished) = std::sync::mpsc::channel();
+        let rank_0_returned = Arc::new(Barrier::new(2));
         for rank in 0..3_usize {
             let (fabric, addr, done) = (Arc::clone(&fabric), addr.clone(), done.clone());
+            let rank_0_returned = Arc::clone(&rank_0_returned);
             thread::spawn(move || {
                 if late && rank == 2 {
-                    thread::sleep(Duration::from_millis(500));
+                    rank_0_returned.wait();
                 }
                 let config = Config::new(rank, Config::parse_devices(devices).unwrap())
                     .unwrap()
@@ -951,6 +953,9 @@ fn a_rank_starting_after_an_early_failure_fails_at_its_deadline_and_a_retry_work
                 let deadline =
                     SetupContext::new(Some(Instant::now() + Duration::from_secs(2)), None);
                 let built = builder.connect(&mut fabric.backend(), &deadline);
+                if late && rank == 0 {
+                    rank_0_returned.wait();
+                }
                 let _ = done.send((rank, built.map(|_| ())));
             });
         }

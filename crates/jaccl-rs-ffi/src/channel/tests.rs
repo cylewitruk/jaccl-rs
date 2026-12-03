@@ -605,12 +605,18 @@ mod set_open {
 
     const TRIANGLE: &str = r#"[[null, "rdma_en0", "rdma_en1"], ["rdma_en0", null, "rdma_en2"], ["rdma_en1", "rdma_en2", null]]"#;
 
+    const TIMEOUT: i64 = 10 * SECOND;
+    /// For sets that fail: a rank that starts after rank 0 gave up retries
+    /// its join this long.
+    const FAILING_TIMEOUT: i64 = 3 * SECOND;
+
     /// Runs `set_open` for every rank of `TRIANGLE` on `fabric`, rank `r`
     /// asking for `peers[r]`; returns each rank's status and outputs.
     fn open_all(
         peers: [Vec<i32>; 3],
         bad_options_on: Option<usize>,
         flags: u32,
+        timeout_ns: i64,
     ) -> Vec<(i32, Vec<usize>)> {
         let fabric = Arc::new(Fabric::default());
         let addr = TcpListener::bind("127.0.0.1:0")
@@ -673,7 +679,7 @@ mod set_open {
                             (u32::try_from(peers.len()).unwrap(), peers_ptr, options_ptr),
                             ptr::null(),
                             flags,
-                            10 * SECOND,
+                            timeout_ns,
                             out_ptr,
                         )
                     };
@@ -695,9 +701,21 @@ mod set_open {
         }
     }
 
+    /// Rank 0 aborts, every rank fails and every output is cleared. The
+    /// other ranks' statuses vary: rank 0 doesn't wait for ranks that
+    /// haven't joined, so a late one finds its store closing or gone.
+    fn assert_all_failed(results: &[(i32, Vec<usize>)]) {
+        assert_eq!(results[0].0, status::ABORTED);
+        for (status, out) in results {
+            assert_ne!(*status, status::OK);
+            assert_ne!(*status, status::INTERNAL);
+            assert!(out.iter().all(|&handle| handle == 0));
+        }
+    }
+
     #[test]
     fn a_triangle_opens_through_the_abi() {
-        let results = open_all([vec![1, 2], vec![0, 2], vec![0, 1]], None, 0);
+        let results = open_all([vec![1, 2], vec![0, 2], vec![0, 1]], None, 0, TIMEOUT);
         for (status, out) in &results {
             assert_eq!(*status, status::OK, "{}", last_error());
             assert!(out.iter().all(|&handle| handle != 0));
@@ -707,7 +725,7 @@ mod set_open {
 
     #[test]
     fn ranks_without_peers_pass_null_arrays() {
-        let results = open_all([vec![1], vec![0], vec![]], None, 0);
+        let results = open_all([vec![1], vec![0], vec![]], None, 0, TIMEOUT);
         assert!(results.iter().all(|(status, _)| *status == status::OK));
         for (_, out) in &results {
             free(out);
@@ -716,11 +734,15 @@ mod set_open {
 
     #[test]
     fn a_bad_later_options_element_fails_every_rank_and_clears_outputs() {
-        let results = open_all([vec![1, 2], vec![0, 2], vec![0, 1]], Some(1), 0);
-        for (status, out) in &results {
-            assert_eq!(*status, status::ABORTED);
-            assert!(out.iter().all(|&handle| handle == 0));
-        }
+        let results = open_all(
+            [vec![1, 2], vec![0, 2], vec![0, 1]],
+            Some(1),
+            0,
+            FAILING_TIMEOUT,
+        );
+        assert_all_failed(&results);
+        // Rank 0 hosts until the bad rank reported.
+        assert_eq!(results[1].0, status::ABORTED);
     }
 
     #[test]
@@ -729,6 +751,7 @@ mod set_open {
             [vec![1, 2], vec![0, 2], vec![0, 1]],
             None,
             crate::CHANNEL_SET_SHARED_FAILURE,
+            TIMEOUT,
         );
         for (status, out) in &results {
             assert_eq!(*status, status::OK, "{}", last_error());
@@ -742,6 +765,7 @@ mod set_open {
             [vec![1, 2], vec![0, 2], vec![0, 1]],
             None,
             crate::CHANNEL_SET_SHARED_FAILURE,
+            TIMEOUT,
         );
         let out = &results[0].1;
         // SAFETY: rank 0's two live handles.
@@ -760,7 +784,7 @@ mod set_open {
 
     #[test]
     fn unknown_flags_fail_every_rank() {
-        let results = open_all([vec![1], vec![0], vec![]], None, 1 << 7);
-        assert!(results.iter().all(|(status, _)| *status == status::ABORTED));
+        let results = open_all([vec![1], vec![0], vec![]], None, 1 << 7, FAILING_TIMEOUT);
+        assert_all_failed(&results);
     }
 }
