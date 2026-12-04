@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::driver::Driver;
-use super::protocol::{HELLO_BYTES, Hello};
+use super::protocol::{HELLO_BYTES, Hello, SHORT_SEGMENTS};
 use super::state::{Sizes, State};
+use super::zero_copy::{self, ZeroCopy};
 use super::{Channel, ChannelOptions, HEADER_BYTES, Peer, Shared, drive, send_slots};
 use crate::cancel::{CancelRegistration, Failure, SetupContext};
 use crate::config::Config;
@@ -21,7 +22,7 @@ use crate::rdma::RdmaLink;
 use crate::side_channel::{
     ABORT_HELLO, AbortChannel, CONTROL_WRITE_TIMEOUT, TcpAllGather, Watcher, star_gather,
 };
-use crate::wire::Destination;
+use crate::wire::{Destination, FRAME_SIZE};
 
 /// The direct path's setup header magic.
 const SETUP_MAGIC: [u8; 4] = *b"JRCS";
@@ -153,6 +154,7 @@ fn hello_of(options: &ChannelOptions) -> Hello {
         max_message: options.max_recv_payload,
         recv_slots: u64::try_from(options.recv_slots).unwrap_or(u64::MAX),
         inbox: u64::try_from(options.inbox).unwrap_or(u64::MAX),
+        flags: SHORT_SEGMENTS,
     }
 }
 
@@ -168,7 +170,30 @@ impl<L: Link + 'static> Channel<L> {
         config: &Config,
         options: &ChannelOptions,
     ) -> Result<Self> {
+        Self::connect_in(backend, config, options, None)
+    }
+
+    /// As [`connect`](Self::connect), in [zero-copy mode](ZeroCopy). The
+    /// peer must run jaccl-rs 0.3 or later.
+    pub fn connect_zero_copy<B: Backend<Link = L>>(
+        backend: &mut B,
+        config: &Config,
+        options: &ChannelOptions,
+        zero_copy: &ZeroCopy,
+    ) -> Result<Self> {
+        Self::connect_in(backend, config, options, Some(zero_copy))
+    }
+
+    fn connect_in<B: Backend<Link = L>>(
+        backend: &mut B,
+        config: &Config,
+        options: &ChannelOptions,
+        zero_copy: Option<&ZeroCopy>,
+    ) -> Result<Self> {
         options.validate()?;
+        if let Some(zero_copy) = zero_copy {
+            zero_copy::validate(zero_copy, options)?;
+        }
         if config.size() != 2 {
             return Err(Error::Config(
                 "Channel::connect links the two ranks of a two-rank config; use ChannelBuilder otherwise"
@@ -223,7 +248,7 @@ impl<L: Link + 'static> Channel<L> {
         let link = steps.at("open", backend.open(&device))?;
         finish(
             link,
-            options,
+            (options, zero_copy),
             (hello, theirs),
             wire,
             ends,
@@ -259,6 +284,7 @@ pub struct ChannelBuilder {
     local_id: Option<u64>,
     expect_peer: Option<u64>,
     domain: Option<FailureDomain>,
+    zero_copy: Option<ZeroCopy>,
 }
 
 impl Channel<RdmaLink> {
@@ -278,7 +304,16 @@ impl ChannelBuilder {
             local_id: None,
             expect_peer: None,
             domain: None,
+            zero_copy: None,
         }
+    }
+
+    /// Connects in [zero-copy mode](ZeroCopy). The peer must run jaccl-rs
+    /// 0.3 or later.
+    #[must_use]
+    pub fn zero_copy(mut self, zero_copy: ZeroCopy) -> Self {
+        self.zero_copy = Some(zero_copy);
+        self
     }
 
     /// Announces `id` to the peer (otherwise this end is anonymous).
@@ -363,12 +398,20 @@ impl ChannelBuilder {
         let expected = self
             .expect_peer
             .map_or_else(|| "the peer".into(), |id| format!("peer {id}"));
-        let prepared = self.options.validate().and_then(|()| {
-            open(&Steps {
-                device: &self.device,
-                peer: &expected,
+        let prepared = self
+            .options
+            .validate()
+            .and_then(|()| {
+                self.zero_copy.as_ref().map_or(Ok(()), |zero_copy| {
+                    zero_copy::validate(zero_copy, &self.options)
+                })
             })
-        });
+            .and_then(|()| {
+                open(&Steps {
+                    device: &self.device,
+                    peer: &expected,
+                })
+            });
         let reason = prepared.as_ref().err().map(ToString::to_string);
         let (prefix, reason) = encode_header(reason.as_deref(), self.local_id);
         let exchanged = (|| {
@@ -428,7 +471,7 @@ impl ChannelBuilder {
         };
         let mut channel = finish(
             link,
-            &self.options,
+            (&self.options, self.zero_copy.as_ref()),
             (hello, theirs),
             wire,
             ends,
@@ -504,15 +547,111 @@ fn decode_header(prefix: &[u8; SETUP_PREFIX]) -> Result<Header> {
     })
 }
 
+/// The receive slots: cut from the caller's arena, registered with `link`,
+/// or allocated.
+fn recv_slots<L: Link>(
+    link: &L,
+    options: &ChannelOptions,
+    zero_copy: Option<&ZeroCopy>,
+    steps: &Steps<'_>,
+    cx: &SetupContext,
+) -> Result<Vec<L::Buf>> {
+    let slot = options.slot_bytes();
+    let Some(arena) = zero_copy.map(zero_copy::take_arena).transpose()?.flatten() else {
+        // The context is checked between provider calls, which can't be
+        // interrupted.
+        return (0..options.recv_slots)
+            .map(|_| {
+                cx.remaining()?;
+                steps.at("alloc", L::alloc(&[link], slot))
+            })
+            .collect();
+    };
+    cx.remaining()?;
+    // SAFETY: the contract of `ZeroCopy::recv_arena`.
+    let mut rest = steps.at("register", unsafe {
+        L::register(&[link], arena.base, arena.len, arena.owner)
+    })?;
+    let mut slots = Vec::with_capacity(options.recv_slots);
+    for _ in 0..options.recv_slots {
+        let (head, tail) = L::split(rest, slot);
+        slots.push(head);
+        rest = tail;
+    }
+    Ok(slots)
+}
+
+/// `count` send slots of the peer's `slot` size, with their dirty length.
+fn send_slots_of<L: Link>(
+    link: &L,
+    count: usize,
+    slot: usize,
+    steps: &Steps<'_>,
+    cx: &SetupContext,
+) -> Result<Vec<(usize, L::Buf, usize)>> {
+    (0..count)
+        .map(|index| {
+            cx.remaining()?;
+            Ok((index, steps.at("alloc", L::alloc(&[link], slot))?, slot))
+        })
+        .collect()
+}
+
+/// What this end runs with, beyond the hellos.
+struct Agreed {
+    /// The peer accepts segments shorter than its slots.
+    peer_short: bool,
+    /// Zero-copy mode: the receive slots that may hold a message.
+    max_held: Option<usize>,
+    send_slots: usize,
+}
+
+/// Checks this end's settings against the peer's hello and what the
+/// provider granted.
+fn agree<L: Link>(
+    link: &L,
+    (options, zero_copy): (&ChannelOptions, Option<&ZeroCopy>),
+    theirs: &Hello,
+    label: &str,
+) -> Result<Agreed> {
+    let peer_short = theirs.flags & SHORT_SEGMENTS != 0;
+    if zero_copy.is_some() && !peer_short {
+        return Err(Error::Protocol(format!(
+            "zero-copy mode needs a peer running jaccl-rs 0.3 or later, and {label} runs an older version"
+        )));
+    }
+    let (send_frames, recv_frames) = link.posted_frames();
+    let frames = |slot: usize| slot / FRAME_SIZE;
+    if options.recv_slots * frames(options.slot_bytes()) > recv_frames {
+        return Err(Error::InvalidArgument(format!(
+            "recv_slots × slot frames must be at most {recv_frames}, what the queue pair takes posted"
+        )));
+    }
+    let send_slots = send_slots(options, theirs).min(send_frames / frames(theirs.slot_bytes));
+    if send_slots == 0 {
+        return Err(Error::InvalidArgument(format!(
+            "the queue pair takes {send_frames} frames of sends posted, fewer than one of {label}'s {}-byte slots",
+            theirs.slot_bytes
+        )));
+    }
+    Ok(Agreed {
+        peer_short,
+        max_held: zero_copy
+            .map(|zero_copy| zero_copy::held_slots(zero_copy, options))
+            .transpose()?,
+        send_slots,
+    })
+}
+
 /// Brings `link` up through `wire` and starts the channel: registers every
 /// slot, exchanges queue pair addresses, posts the receives, parks the
 /// driver and watcher threads, runs the barrier, then (once nothing can
 /// fail) releases them. Registration precedes INIT and nothing is
-/// deregistered while the queue pair lives (Apple's EFAULT bug).
+/// deregistered before it (Apple's EFAULT bug).
 #[allow(clippy::too_many_arguments, reason = "setup state handed over")]
 fn finish<L: Link + 'static>(
     link: L,
-    options: &ChannelOptions,
+    (options, zero_copy): (&ChannelOptions, Option<&ZeroCopy>),
     (hello, theirs): (Hello, Hello),
     mut wire: Wire,
     ends: Ends,
@@ -521,24 +660,15 @@ fn finish<L: Link + 'static>(
     cx: &SetupContext,
 ) -> Result<Channel<L>> {
     let label = steps.peer;
+    let Agreed {
+        peer_short,
+        max_held,
+        send_slots,
+    } = agree(&link, (options, zero_copy), &theirs, label)?;
     let failure = Arc::new(Failure::default());
     let mut conn = Conn::new(link, Arc::clone(&failure));
-    // The context is checked between provider calls, which can't be
-    // interrupted.
-    let recv_bufs = (0..options.recv_slots)
-        .map(|_| {
-            cx.remaining()?;
-            steps.at("alloc", L::alloc(&[conn.link()], options.slot_bytes()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let send_slots = send_slots(options, &theirs);
-    let idle = (0..send_slots)
-        .map(|index| {
-            cx.remaining()?;
-            let buf = steps.at("alloc", L::alloc(&[conn.link()], theirs.slot_bytes))?;
-            Ok((index, buf, theirs.slot_bytes))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let recv_bufs = recv_slots(conn.link(), options, zero_copy, steps, cx)?;
+    let idle = send_slots_of(conn.link(), send_slots, theirs.slot_bytes, steps, cx)?;
     cx.remaining()?;
     steps.at("init", conn.link_mut().init())?;
     // A count, then the address: JACCL's destination exchange.
@@ -577,6 +707,8 @@ fn finish<L: Link + 'static>(
         inbox: options.inbox,
         send_slots,
         max_outstanding: options.max_outstanding,
+        max_held,
+        peer_short,
     };
     let shared = Arc::new(Shared {
         state: Mutex::new(State::new(conn, sizes, idle, Arc::clone(&driver))),
@@ -626,6 +758,9 @@ fn finish<L: Link + 'static>(
         local_id: ends.local_id,
         peer_id: ends.peer_id,
         max_send_payload: theirs.max_message,
+        peer_segment: theirs.slot_bytes - HEADER_BYTES,
+        peer_short,
+        zero_copy: zero_copy.is_some(),
         closed: false,
         domain: None,
     })

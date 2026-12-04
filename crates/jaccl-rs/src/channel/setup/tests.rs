@@ -374,6 +374,14 @@ const V2_DEFAULT_HELLO: [u8; HELLO_BYTES] = [
     0x01, 0x00,
 ];
 
+/// `hello` is a 0.2.0 hello but for the flags byte, which 0.2.0 ignores.
+fn assert_v2_compatible(hello: &[u8]) {
+    assert_eq!(hello[6], SHORT_SEGMENTS);
+    let mut v2 = hello.to_vec();
+    v2[6] = 0;
+    assert_eq!(v2, V2_DEFAULT_HELLO);
+}
+
 fn read_n(stream: &mut TcpStream, n: usize) -> Vec<u8> {
     let mut buf = vec![0; n];
     stream.read_exact(&mut buf).unwrap();
@@ -415,7 +423,7 @@ fn the_coordinator_path_keeps_the_v2_bytes_as_rank_0() {
     stream.write_all(&hello).unwrap();
     let hellos = read_n(&mut stream, 2 * HELLO_BYTES);
     assert_eq!(&hellos[HELLO_BYTES..], hello);
-    assert_eq!(&hellos[..HELLO_BYTES], V2_DEFAULT_HELLO);
+    assert_v2_compatible(&hellos[..HELLO_BYTES]);
     stream.write_all(&1_i32.to_le_bytes()).unwrap();
     assert_eq!(read_n(&mut stream, 8), [1, 0, 0, 0, 1, 0, 0, 0]);
     stream.write_all(&destination).unwrap();
@@ -443,10 +451,12 @@ fn the_coordinator_path_keeps_the_v2_bytes_as_rank_1() {
         })
     };
     let (mut stream, _) = listener.accept().unwrap();
-    let (hello, destination, _link) = hand_played(&fabric);
+    // A 0.2.0 peer: no flags.
+    let (_, destination, _link) = hand_played(&fabric);
+    let hello = V2_DEFAULT_HELLO;
     assert_eq!(read_n(&mut stream, 4), [1, 0, 0, 0]);
     let theirs = read_n(&mut stream, HELLO_BYTES);
-    assert_eq!(theirs, V2_DEFAULT_HELLO);
+    assert_v2_compatible(&theirs);
     stream.write_all(&hello).unwrap();
     stream.write_all(&theirs).unwrap();
     assert_eq!(read_n(&mut stream, 4), 1_i32.to_le_bytes());
@@ -460,6 +470,37 @@ fn the_coordinator_path_keeps_the_v2_bytes_as_rank_1() {
         .unwrap();
     let channel = ours.join().unwrap().unwrap();
     assert_eq!((channel.local_id(), channel.peer_id()), (Some(1), Some(0)));
+}
+
+#[test]
+fn zero_copy_mode_refuses_a_0_2_peer() {
+    let fabric = Arc::new(Fabric::default());
+    let addr = free_address();
+    let ours = {
+        let (fabric, addr) = (Arc::clone(&fabric), addr.clone());
+        thread::spawn(move || {
+            Channel::connect_zero_copy(
+                &mut fabric.backend(),
+                &config(0, &addr),
+                &ChannelOptions::default(),
+                &ZeroCopy::new(),
+            )
+        })
+    };
+    let mut stream = loop {
+        if let Ok(stream) = TcpStream::connect(&addr) {
+            break stream;
+        }
+        thread::sleep(Duration::from_millis(5));
+    };
+    stream.write_all(&1_i32.to_le_bytes()).unwrap();
+    stream.write_all(&V2_DEFAULT_HELLO).unwrap();
+    read_n(&mut stream, 2 * HELLO_BYTES);
+    std::assert_matches!(
+        ours.join().unwrap(),
+        Err(Error::Protocol(reason)) if reason.contains("0.3")
+    );
+    assert_eq!(fabric.live_links(), 0);
 }
 
 #[test]

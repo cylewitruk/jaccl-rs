@@ -15,8 +15,10 @@
 //!
 //! Each rank posts a ring of equal receive slots and announces their size
 //! and its largest message at setup. A message travels as one or more
-//! segments, each one whole slot of the receiver's size (Thunderbolt
-//! requires a receive to span the send's frame count), and is delivered
+//! segments, each spanning one slot of the receiver's size (Thunderbolt
+//! requires a receive to span the send's frame count): a whole slot, or
+//! from registered memory its header and payload, padded to the slot's
+//! frames ([below](#without-copies)). It is delivered
 //! once every segment arrived. Credits keep sends within the peer's posted
 //! receives (per segment) and its inbox (per message): both are cumulative
 //! totals, carried in every segment's header and, when no traffic flows,
@@ -29,12 +31,41 @@
 //! segments arrive ([`Channel::submit_into`]; [`Channel::exchange`] does so
 //! with its buffer), such as an MLX array's shared Metal buffer, with no
 //! copy at the claim.
+//!
+//! # Without copies
+//!
+//! Memory the caller owns, registered once with [`Channel::register`]
+//! (such as a Metal buffer in shared storage), is sent from in place:
+//! [`Channel::send_region`], [`submit_region`](Channel::submit_region) and
+//! [`reply_region`](Channel::reply_region) take a part of it holding
+//! [`HEADER_BYTES`] for the header, then the payload, and hand it back as a
+//! [`Sent`] once the NIC is done ([`Channel::reclaim`]). A message larger
+//! than one of the peer's slots is copied through staging buffers instead.
+//!
+//! In [zero-copy mode](ZeroCopy), a message that fits one receive slot
+//! stays in it, to be claimed as a [`Lease`] ([`Channel::serve_lease`],
+//! [`Channel::wait_lease`]): the slot is posted again when the lease is
+//! dropped. The slots can be the caller's memory
+//! ([`ZeroCopy::recv_arena`]), so a GPU reads a message where it landed.
+//! A slot fits a message only if a send and its receive span the same
+//! number of 4 KiB frames, as Thunderbolt requires: size each direction's
+//! slots for its messages ([`ChannelOptions::recv_slot_bytes`]). A send
+//! from registered memory is its header and payload, padded with zeros to
+//! the peer's slot frames, rather than a whole slot.
+//!
+//! Sends land in the receives a rank posted, in posting order: the receiver,
+//! not the sender, decides where a message lands. A held slot isn't posted,
+//! so the peer has one receive fewer until it is released; at most
+//! [`ZeroCopy::max_held`] slots are held at once (by default all but one),
+//! and messages beyond that are copied out, so the peer can always make
+//! progress.
 
 mod driver;
 mod protocol;
 mod set;
 mod setup;
 mod state;
+mod zero_copy;
 
 use core::cell::Cell;
 use core::fmt;
@@ -50,6 +81,7 @@ pub use self::set::{
     ChannelSet, ChannelSetBuilder, ConfigSetBuilder, Edge, EdgeTransport, TcpEdges,
 };
 pub use self::setup::ChannelBuilder;
+pub use self::zero_copy::{Lease, RegionError, Sent, ZeroCopy};
 
 use self::driver::Driver;
 use self::protocol::{Hello, Kind, MAX_POSTED_FRAMES};
@@ -64,6 +96,9 @@ use crate::wire::{FRAME_SIZE, MAX_RECV_WR, MAX_SEND_WR};
 
 /// Spins before a waiting thread starts yielding.
 const SPINS: u32 = 64;
+/// How long the driver waits, serving a NUDGE only a held slot's release
+/// can answer, before it polls again (for a segment still in flight).
+const STALL_POLL: Duration = Duration::from_micros(100);
 /// How long dropping a channel waits for the closing drain.
 const DROP_CLOSE: Duration = Duration::from_secs(1);
 /// [`Peer::drain`] before the peer announced its drain.
@@ -78,7 +113,8 @@ pub struct ChannelOptions {
     pub max_recv_payload: usize,
     /// The size of this rank's receive slots, in whole 4 KiB frames (4 KiB
     /// to 4,190,208 bytes, 1,023 frames). Each carries a 64-byte header and
-    /// one segment of a message; the peer pads every segment to this size.
+    /// one segment of a message; every segment the peer sends spans this
+    /// many frames.
     /// `None` sizes one slot to fit the largest message, up to 1,023
     /// frames; set it explicitly for large messages, as `recv_slots` slots
     /// must fit 1,023 frames in all.
@@ -331,12 +367,19 @@ fn drive<L: Link>(shared: &Shared<L>, control: &AbortChannel) {
     // This rank's DONE reached the socket.
     let mut done_written = false;
     let mut spins = 0_u32;
+    // Consecutive steps serving a NUDGE that found nothing to do.
+    let mut stalls = 0_u32;
     while let Some(work) = driver.next() {
         // Once the peer announced its drain it sends nothing more, so it
         // needs no credit. Skipping these also keeps them off a socket the
         // peer may close: it closes only after this thread's DONE, which
         // follows them.
         let peer_draining = peer.drain().is_some();
+        if let Some(at) = work.serve
+            && peer_draining
+        {
+            driver.served(at);
+        }
         if let Some((posted, inbox)) = work.grant
             && !peer_draining
         {
@@ -347,7 +390,9 @@ fn drive<L: Link>(shared: &Shared<L>, control: &AbortChannel) {
         {
             report(control.send_nudge(at));
         }
-        if work.serve.is_none() && !work.drain {
+        // A closing peer sends nothing more: its NUDGE needs no answer.
+        let serve = work.serve.filter(|_| !peer_draining);
+        if serve.is_none() && !work.drain {
             spins = 0;
             continue;
         }
@@ -355,6 +400,7 @@ fn drive<L: Link>(shared: &Shared<L>, control: &AbortChannel) {
             driver.fault();
             continue;
         }
+        let mut stalled = false;
         let step = {
             // A poisoned lock means a call panicked mid-step: fault rather
             // than touch state (or a destination) it may have left behind.
@@ -363,11 +409,16 @@ fn drive<L: Link>(shared: &Shared<L>, control: &AbortChannel) {
                 driver.fault();
                 continue;
             };
-            let step = state.progress(peer).and_then(|()| {
-                if let Some(at) = work.serve
-                    && state.posted_total() > at
-                {
-                    driver.served(at);
+            let step = state.progress(peer).and_then(|handled| {
+                if let Some(at) = serve {
+                    if state.posted_total() > at {
+                        driver.served(at);
+                    } else {
+                        // Nothing arrived, and slots are held: only a
+                        // release (which wakes this thread) or a segment
+                        // still in flight can serve it. Wait, not spin.
+                        stalled = handled == 0 && state.held() > 0;
+                    }
                 }
                 if work.drain {
                     state.drain_step(peer, announced)
@@ -406,6 +457,14 @@ fn drive<L: Link>(shared: &Shared<L>, control: &AbortChannel) {
             }
         }
         spins = spins.saturating_add(1);
+        // After a spin of empty polls, in case a segment was just in
+        // flight. A release since `next` handed out this work ends the
+        // pause at once.
+        stalls = if stalled { stalls + 1 } else { 0 };
+        if stalls >= SPINS {
+            driver.pause(work.signals, STALL_POLL);
+            continue;
+        }
         if spins < SPINS {
             hint::spin_loop();
         } else {
@@ -436,6 +495,12 @@ pub struct Channel<L: Link = RdmaLink> {
     local_id: Option<u64>,
     peer_id: Option<u64>,
     max_send_payload: usize,
+    /// The payload one segment to the peer carries.
+    peer_segment: usize,
+    /// The peer accepts segments shorter than its slots.
+    peer_short: bool,
+    /// Zero-copy mode.
+    zero_copy: bool,
     /// Its failure domain membership, if any; left after the drain.
     domain: Option<Membership>,
     /// The closing drain ran (or was given up).
@@ -982,19 +1047,31 @@ impl<L: Link> Channel<L> {
         deadline: Option<Instant>,
         owner: bool,
     ) -> Result<Received> {
+        self.claim_with(ticket, wait, deadline, |state, peer| {
+            state.claim_reply(peer, ticket, out, owner)
+        })
+    }
+
+    /// Runs `op`, a claim of `ticket`'s reply, waiting until `deadline`
+    /// (poisoning if the reply is still due) or not at all.
+    fn claim_with<R>(
+        &self,
+        ticket: Ticket,
+        wait: bool,
+        deadline: Option<Instant>,
+        mut op: impl FnMut(&mut State<L>, &Peer) -> Result<R>,
+    ) -> Result<R> {
         let claimed = if wait {
-            self.block(deadline, Expiry::Fatal(ticket), |state, peer| {
-                state.claim_reply(peer, ticket, out, owner)
-            })
+            self.block(deadline, Expiry::Fatal(ticket), &mut op)
         } else {
-            self.with_state(|state, peer| state.claim_reply(peer, ticket, out, owner))
+            self.with_state(&mut op)
         };
-        // `claim_reply` releases the destination itself, under the lock it
-        // claims under, for its own outcomes (`Truncated`, `Closed`). A
-        // failure before it ran is the channel's fault: the destination is
-        // then forgotten, unread (a no-op for a ticket that isn't there).
+        // A claim releases the destination itself, under the lock it claims
+        // under, for its own outcomes (`Truncated`, `Closed`). A failure
+        // before it ran is the channel's fault: the destination is then
+        // forgotten, unread (a no-op for a ticket that isn't there).
         if claimed.is_err() && self.shared.failure.check().is_err() {
-            self.with_lock(|state| state.revoke(ticket.0));
+            self.revoke(ticket.0);
         }
         claimed
     }
@@ -1008,9 +1085,20 @@ impl<L: Link> Channel<L> {
         wait: Wait,
         dest: Dest,
     ) -> Result<u64, (Option<u64>, Error)> {
-        let posted = self.post(Kind::Request, tag, 0, payload, wait, Some(dest), None);
-        if let Err((Some(id), _)) = &posted {
-            self.revoke(*id);
+        // Armed from the commit until the caller has the ticket: a failure, or
+        // unwinding, releases `dest` on the way out.
+        let release = Release(self, Cell::new(None));
+        let posted = self.post(
+            Kind::Request,
+            tag,
+            0,
+            payload,
+            wait,
+            Some(dest),
+            Some(&release.1),
+        );
+        if posted.is_ok() {
+            release.1.set(None);
         }
         posted
     }

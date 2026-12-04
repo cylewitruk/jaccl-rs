@@ -3,6 +3,8 @@
 //! of credit, serves the peer's NUDGEs by draining the completion queue, and
 //! runs the closing drain.
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -19,6 +21,11 @@ const RECHECK: Duration = Duration::from_millis(10);
 pub struct Driver {
     inner: Mutex<Inner>,
     wake: Condvar,
+    /// Work handed to the driver thread, and pauses it took.
+    #[cfg(test)]
+    pub steps: AtomicU64,
+    #[cfg(test)]
+    pub pauses: AtomicU64,
 }
 
 struct Inner {
@@ -30,11 +37,15 @@ struct Inner {
     /// last one nudged.
     short_at: u64,
     nudged: u64,
-    /// The highest posted total the peer said it is short of credit at.
+    /// The highest posted total the peer said it is short of credit at,
+    /// until served, and ever.
     peer_short_at: Option<u64>,
+    peer_short_ever: u64,
     draining: bool,
     drained: bool,
     stop: bool,
+    /// Wake-ups so far.
+    signals: u64,
 }
 
 /// What the driver thread does next.
@@ -48,6 +59,8 @@ pub struct Work {
     pub serve: Option<u64>,
     /// Advance the closing drain.
     pub drain: bool,
+    /// Wake-ups so far, to [`pause`](Driver::pause) from.
+    pub signals: u64,
 }
 
 impl Driver {
@@ -59,11 +72,17 @@ impl Driver {
                 short_at: 0,
                 nudged: 0,
                 peer_short_at: None,
+                peer_short_ever: 0,
                 draining: false,
                 drained: false,
                 stop: false,
+                signals: 0,
             }),
             wake: Condvar::new(),
+            #[cfg(test)]
+            steps: AtomicU64::new(0),
+            #[cfg(test)]
+            pauses: AtomicU64::new(0),
         }
     }
 
@@ -72,8 +91,9 @@ impl Driver {
     }
 
     /// Records that `totals` are owed. They are due now when `waiting` (the
-    /// caller is about to wait) or once `halves` (half of each capacity)
-    /// are owed, else [`GRANT_DELAY`] after the debt began, unless a
+    /// caller is about to wait), once `halves` (half of each capacity) are
+    /// owed, or when the peer said it is short of credit at the posted
+    /// total last sent; else [`GRANT_DELAY`] after the debt began, unless a
     /// segment carries them first.
     pub fn owe(&self, totals: (u64, u64), waiting: bool, halves: (u64, u64)) {
         let mut inner = self.lock();
@@ -83,6 +103,7 @@ impl Driver {
             return;
         }
         let now = waiting
+            || (totals.0 > posted && inner.peer_short_ever >= posted)
             || totals.0.saturating_sub(posted) >= halves.0
             || totals.1.saturating_sub(inbox) >= halves.1;
         let at = Instant::now();
@@ -94,7 +115,7 @@ impl Driver {
         let sooner = inner.owed.is_none_or(|(_, before)| due < before);
         inner.owed = Some((totals, due));
         if sooner {
-            self.wake.notify_all();
+            self.signal(&mut inner);
         }
     }
 
@@ -119,7 +140,7 @@ impl Driver {
         let mut inner = self.lock();
         if at > inner.short_at.max(inner.nudged) {
             inner.short_at = at;
-            self.wake.notify_all();
+            self.signal(&mut inner);
         }
     }
 
@@ -127,7 +148,8 @@ impl Driver {
     pub fn peer_short_of_credit(&self, at: u64) {
         let mut inner = self.lock();
         inner.peer_short_at = Some(inner.peer_short_at.map_or(at, |before| before.max(at)));
-        self.wake.notify_all();
+        inner.peer_short_ever = inner.peer_short_ever.max(at);
+        self.signal(&mut inner);
     }
 
     /// This rank has posted more than `at`: a NUDGE at `at` is served.
@@ -138,14 +160,16 @@ impl Driver {
 
     /// Starts the closing drain (idempotent).
     pub fn start_drain(&self) {
-        self.lock().draining = true;
-        self.wake.notify_all();
+        let mut inner = self.lock();
+        inner.draining = true;
+        self.signal(&mut inner);
     }
 
     /// The drain finished: both sides sent and received DONE.
     pub fn set_drained(&self) {
-        self.lock().drained = true;
-        self.wake.notify_all();
+        let mut inner = self.lock();
+        inner.drained = true;
+        self.signal(&mut inner);
     }
 
     /// The channel faulted: active work ends.
@@ -153,17 +177,49 @@ impl Driver {
         let mut inner = self.lock();
         inner.peer_short_at = None;
         inner.draining = false;
-        self.wake.notify_all();
+        self.signal(&mut inner);
     }
 
-    /// Wakes the driver thread to look at the drain again.
+    /// Wakes the driver thread to look again: at the drain, or at a NUDGE
+    /// it is serving.
     pub fn wake(&self) {
-        self.wake.notify_all();
+        let mut inner = self.lock();
+        self.signal(&mut inner);
     }
 
     pub fn stop(&self) {
-        self.lock().stop = true;
+        let mut inner = self.lock();
+        inner.stop = true;
+        self.signal(&mut inner);
+    }
+
+    /// Counts the wake-up and wakes the driver thread, also from a
+    /// [`pause`](Self::pause).
+    fn signal(&self, inner: &mut Inner) {
+        inner.signals = inner.signals.wrapping_add(1);
         self.wake.notify_all();
+    }
+
+    /// This rank posted a held slot again: wakes the driver thread if it
+    /// serves a NUDGE, which may now be answered.
+    pub fn released(&self) {
+        let mut inner = self.lock();
+        if inner.peer_short_at.is_some() {
+            self.signal(&mut inner);
+        }
+    }
+
+    /// Waits until a wake-up after [`Work::signals`] `seen`, a stop, or
+    /// `timeout`.
+    pub fn pause(&self, seen: u64, timeout: Duration) {
+        #[cfg(test)]
+        self.pauses.fetch_add(1, Ordering::Relaxed);
+        let inner = self.lock();
+        drop(
+            self.wake
+                .wait_timeout_while(inner, timeout, |inner| inner.signals == seen && !inner.stop)
+                .unwrap_or_else(PoisonError::into_inner),
+        );
     }
 
     /// Waits for the next work, or `None` once stopped. Active work (a
@@ -193,8 +249,11 @@ impl Driver {
                 nudge,
                 serve: inner.peer_short_at,
                 drain: inner.draining && !inner.drained,
+                signals: inner.signals,
             };
             if work.grant.is_some() || work.nudge.is_some() || work.serve.is_some() || work.drain {
+                #[cfg(test)]
+                self.steps.fetch_add(1, Ordering::Relaxed);
                 return Some(work);
             }
             inner = match inner.owed {

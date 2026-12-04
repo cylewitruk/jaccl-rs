@@ -57,6 +57,16 @@ flow control. Messages of any size (up to 4 GiB) travel as segments of the recei
 closing confirms delivery both ways. A reply can be written straight into memory the caller
 chooses, such as an MLX array's buffer, as it arrives. See its module docs.
 
+Channels also move messages without copies. Memory the caller registers once
+(`Channel::register`), such as a Metal buffer in shared storage, is sent from in place
+(`send_region`, `submit_region`, `reply_region`). In zero-copy mode (`ZeroCopy`, both ends
+jaccl-rs 0.3 or later), a message that fits one receive slot is claimed where it landed, as a
+`Lease` (`serve_lease`, `wait_lease`), and the receive slots can be the caller's memory too.
+Thunderbolt needs a send and its receive to span the same number of 4 KiB frames, so size each
+direction's slots for its messages: a short message costs its receiver's whole slot in frames.
+Larger messages are copied through staging buffers, as before. `ChannelSet` doesn't set up
+zero-copy mode yet. See [`docs/registered-regions.md`](docs/registered-regions.md).
+
 `Channel::connect` pairs the two ranks of a two-rank config through its coordinator.
 `ChannelBuilder` connects any two processes, in a job of any size or topology, over a control
 stream you provide (a `TcpStream`, a `UnixStream`, or your own `ControlStream`, such as a
@@ -126,13 +136,29 @@ copied out when claimed, or written straight into the caller's buffer as it arri
 With two of the 129 KiB / 1 MiB exchanges in flight and no work between them, a channel sustains
 about 8,600 a second either way.
 
+**Zero-copy** exchanges, from registered memory into a leased receive slot, against the same
+channel's copying ways, with the M4 Pro requesting and slots sized for an 8 KiB request and a
+36 KiB reply (3 and 10 frames; 2,000 exchanges, median and 99th percentile):
+
+| Request | Reply | Copied out | Straight into the buffer | Zero-copy |
+| ---- | ---- | ---- | ---- | ---- |
+| 64 B | 64 B | 21.1 (29.6) µs | 15.1 (21.0) µs | 15.1 (19.1) µs |
+| 8 KiB | 36 KiB | 20.8 (23.0) µs | 19.7 (24.5) µs | 14.5 (19.0) µs |
+
+The zero-copy round trip is as fast as raw verbs between the two hosts, which move one frame less
+each way without the channel's header (14.3 µs, `examples/region_bench.rs`).
+Messages larger than a slot are copied either way, so they gain little: 129 KiB / 1 MiB took
+156 µs, as into the buffer. With slots too large for the messages (33 and 17 frames), every
+message pays for its receiver's whole slot, zero-copy or not: 8 KiB / 36 KiB then took 33.9 µs.
+
 To reproduce, use the environment shown under [On hardware](#on-hardware), with each rank's own
 `MLX_RANK`:
 
 - **Collectives:** run `examples/bench.rs` (or `crates/jaccl-rs/examples/mlx_bench.py` for MLX)
   on every rank.
 - **Channels:** run `cargo run --release --example channel_bench` on both hosts, with its default
-  slot settings. Rank 0 measures and rank 1 serves.
+  slot settings. Rank 0 measures and rank 1 serves. For zero-copy, set
+  `JACCL_CHANNEL_ZERO_COPY=1 JACCL_CHANNEL_SLOTS=40960,12288` on both.
 
 For collectives over two links:
 

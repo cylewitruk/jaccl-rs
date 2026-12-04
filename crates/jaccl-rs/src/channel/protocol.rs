@@ -2,18 +2,18 @@
 
 use crate::error::{Error, Result};
 use crate::wire::FRAME_SIZE;
+pub use crate::wire::MAX_POSTED_FRAMES;
 
 /// The channel protocol version, exchanged at setup.
 pub const PROTOCOL_VERSION: u16 = 2;
 /// Bytes of the header at the start of every slot.
 pub const HEADER_BYTES: usize = 64;
-/// The most 4 KiB frames Apple's provider accepts posted at once on each
-/// queue (send, receive) of a queue pair as deep as JACCL's (32): 1,023
-/// work, 1,024 fail with `ENOMEM` (measured, macOS 27.2). A slot must fit
-/// within it.
-pub const MAX_POSTED_FRAMES: usize = 1023;
 /// Bytes of the hello each rank announces at setup.
 pub const HELLO_BYTES: usize = 24;
+/// Hello flag: this rank accepts a segment shorter than its slot, as long
+/// as it spans the slot's frames ([`sent_len`]). Zero-copy senders need
+/// it. jaccl-rs 0.2 leaves the flags byte zero and ignores it.
+pub const SHORT_SEGMENTS: u8 = 1;
 const MAGIC: [u8; 4] = *b"JRCH";
 
 /// The largest message: its length travels as a `u32`.
@@ -25,6 +25,23 @@ pub fn max_message() -> usize {
 /// `payload` bytes each: at least one, so an empty message is sent too.
 pub fn segments(len: usize, payload: usize) -> usize {
     len.div_ceil(payload).max(1)
+}
+
+/// The bytes a segment carrying `payload` bytes is sent as into a
+/// `slot`-byte receive (whole frames), shorter than the slot: its header
+/// and payload, padded to span the slot's frames, since Thunderbolt fails a
+/// receive spanning more frames than its send.
+pub fn sent_len(payload: usize, slot: usize) -> usize {
+    debug_assert!(slot.is_multiple_of(FRAME_SIZE));
+    (HEADER_BYTES + payload).max(slot.saturating_sub(FRAME_SIZE) + 1)
+}
+
+/// The bytes a `len`-byte message is sent as in place, from registered
+/// memory, into the peer's `slot`-byte receive: [`sent_len`] to a peer
+/// that takes short segments, else the whole slot. `None` if the message
+/// takes more than one slot.
+pub fn in_place_len(len: usize, slot: usize, short: bool) -> Option<usize> {
+    (HEADER_BYTES.checked_add(len)? <= slot).then(|| if short { sent_len(len, slot) } else { slot })
 }
 
 /// The payload bytes segment `index` of a `len`-byte message carries.
@@ -123,6 +140,8 @@ pub struct Hello {
     pub max_message: usize,
     pub recv_slots: u64,
     pub inbox: u64,
+    /// [`SHORT_SEGMENTS`]; unknown bits are ignored.
+    pub flags: u8,
 }
 
 impl Hello {
@@ -132,6 +151,7 @@ impl Hello {
         let mut out = [0; HELLO_BYTES];
         out[0..4].copy_from_slice(&MAGIC);
         out[4..6].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        out[6] = self.flags;
         out[8..12].copy_from_slice(&word32(size(self.slot_bytes)));
         out[12..16].copy_from_slice(&word32(self.recv_slots));
         out[16..20].copy_from_slice(&word32(self.inbox));
@@ -164,6 +184,7 @@ impl Hello {
             max_message,
             recv_slots,
             inbox,
+            flags: bytes[6],
         })
     }
 }
@@ -184,12 +205,27 @@ mod tests {
     }
 
     #[test]
+    fn sent_lengths_span_the_slot_s_frames() {
+        let frames = |len: usize| len.div_ceil(FRAME_SIZE);
+        for slot in [FRAME_SIZE, 3 * FRAME_SIZE, 33 * FRAME_SIZE] {
+            for payload in [0, 1, 100, slot - HEADER_BYTES - 1, slot - HEADER_BYTES] {
+                let len = sent_len(payload, slot);
+                assert_eq!(frames(len), frames(slot), "{payload} into {slot}");
+                assert!(len >= HEADER_BYTES + payload);
+            }
+        }
+        assert_eq!(sent_len(8192, 3 * FRAME_SIZE), HEADER_BYTES + 8192);
+        assert_eq!(sent_len(64, 3 * FRAME_SIZE), 2 * FRAME_SIZE + 1);
+    }
+
+    #[test]
     fn a_hello_slot_must_fit_the_posted_frame_limit() {
         let hello = |frames: usize| Hello {
             slot_bytes: frames * FRAME_SIZE,
             max_message: 1,
             recv_slots: 1,
             inbox: 1,
+            flags: SHORT_SEGMENTS,
         };
         assert_eq!(Hello::decode(&hello(1023).encode()).unwrap(), hello(1023));
         std::assert_matches!(
