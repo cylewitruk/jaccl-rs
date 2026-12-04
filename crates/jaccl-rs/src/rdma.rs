@@ -1,13 +1,18 @@
 //! The real transport: JACCL connections on `librdma-rs`.
 
+use core::ptr::NonNull;
+
 use librdma_rs::{
-    CompletionQueue, Context, DeviceList, FrozenBuf, GlobalRoute, InitAttr, ProtectionDomain,
-    QpState, QueuePair, RegisteredBuf, RtrAttr,
+    AccessFlags, CompletionQueue, Context, DeviceList, FrozenBuf, GlobalRoute, InitAttr,
+    ProtectionDomain, QpState, QueuePair, RegisteredBuf, RtrAttr,
 };
 
 use crate::error::{Error, Result};
 use crate::link::{Backend, Link};
-use crate::wire::{self, CQ_ENTRIES, Destination, PORT, PSN, SGID_INDEX};
+use crate::wire::{
+    self, CQ_ENTRIES, Destination, MAX_POSTED_FRAMES, MAX_RECV_WR, MAX_SEND_WR, PORT, PSN,
+    SGID_INDEX,
+};
 
 /// Opens [`RdmaLink`]s on this host's RDMA devices.
 pub struct RdmaBackend {
@@ -51,12 +56,29 @@ impl Backend for RdmaBackend {
         let pd = ctx.alloc_pd()?;
         let cq = ctx.create_cq(CQ_ENTRIES)?;
         let qp = pd.create_qp(&cq, &cq, &wire::qp_config())?;
+        // The frames the provider granted (1,023 for JACCL's 32 requests).
+        // Without a usable answer (a failed query, a zero), only the 32
+        // asked for are assumed: channels then refuse larger rings, and
+        // groups, which never use it, are unaffected.
+        let frames = |granted: u32, asked: u32| match usize::try_from(granted) {
+            Ok(granted) if granted > 0 => granted.min(MAX_POSTED_FRAMES),
+            _ => asked as usize,
+        };
+        let frames =
+            qp.capabilities()
+                .map_or((MAX_SEND_WR as usize, MAX_RECV_WR as usize), |cap| {
+                    (
+                        frames(cap.max_send_wr, MAX_SEND_WR),
+                        frames(cap.max_recv_wr, MAX_RECV_WR),
+                    )
+                });
         Ok(RdmaLink {
             ctx,
             pd,
             cq,
             qp,
             sgid_index: self.sgid_index,
+            frames,
         })
     }
 }
@@ -69,6 +91,8 @@ pub struct RdmaLink {
     cq: CompletionQueue,
     qp: QueuePair,
     sgid_index: u8,
+    /// The frames each queue takes posted at once.
+    frames: (usize, usize),
 }
 
 impl Link for RdmaLink {
@@ -80,6 +104,45 @@ impl Link for RdmaLink {
             links.iter().map(|link| &link.pd),
             len,
         )?)
+    }
+
+    /// Registers with local write access only, as Apple advises (TN3205).
+    unsafe fn register<O: Send + 'static>(
+        links: &[&Self],
+        base: NonNull<u8>,
+        len: usize,
+        owner: O,
+    ) -> Result<RegisteredBuf> {
+        // SAFETY: forwarded caller contract; local access only, so no peer
+        // reaches the memory.
+        Ok(unsafe {
+            RegisteredBuf::register_external(
+                links.iter().map(|link| &link.pd),
+                base,
+                len,
+                AccessFlags::LOCAL_WRITE,
+                owner,
+            )
+        }?)
+    }
+
+    fn split(buf: RegisteredBuf, mid: usize) -> (RegisteredBuf, RegisteredBuf) {
+        buf.split_at(mid)
+    }
+
+    fn unsplit(
+        head: RegisteredBuf,
+        tail: RegisteredBuf,
+    ) -> Result<RegisteredBuf, (RegisteredBuf, RegisteredBuf)> {
+        head.unsplit(tail)
+    }
+
+    fn can_post(&self, buf: &RegisteredBuf) -> bool {
+        buf.region_for(&self.pd).is_some()
+    }
+
+    fn posted_frames(&self) -> (usize, usize) {
+        self.frames
     }
 
     fn freeze(buf: RegisteredBuf) -> FrozenBuf {

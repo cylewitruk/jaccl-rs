@@ -4,6 +4,7 @@
 
 use core::mem;
 use core::ops::DerefMut;
+use core::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,15 +13,23 @@ use bytemuck::Pod;
 use crate::cancel::Failure;
 use crate::element::Element;
 use crate::error::{Error, Result};
-use crate::wire::{Destination, WorkId};
+use crate::wire::{Destination, MAX_POSTED_FRAMES, WorkId};
 
 /// One JACCL connection: a UC queue pair whose sends and receives complete
 /// on one completion queue.
 ///
 /// [`RdmaLink`](crate::RdmaLink) is the real implementation; tests use an
 /// in-process one.
+///
+/// Buffers are owned: posting one hands it to the link until its
+/// completion is polled (a frozen send, until every clone is dropped), so
+/// the NIC never touches memory the caller can reach, and a queue pair that
+/// fails to be destroyed leaks its posted buffers rather than freeing them.
+/// Caller-owned memory joins in through [`register`](Self::register): its
+/// parts are buffers like any other.
 pub trait Link: Send + Sized {
-    /// An exclusively owned, registered buffer; at least 8-byte aligned.
+    /// An exclusively owned, registered buffer; at least 8-byte aligned when
+    /// allocated by [`alloc`](Self::alloc).
     type Buf: DerefMut<Target = [u8]> + Send;
     /// A read-only buffer that may be in several sends at once.
     type Frozen: Clone + Send;
@@ -28,10 +37,50 @@ pub trait Link: Send + Sized {
     /// Allocates a zeroed buffer of `len` bytes usable on every link in
     /// `links`.
     fn alloc(links: &[&Self], len: usize) -> Result<Self::Buf>;
+    /// Registers `len` bytes of caller-owned memory at `base` with every
+    /// link in `links` (once per protection domain), as one buffer to
+    /// [`split`](Self::split) into parts. Registering is slow: do it once,
+    /// not per message.
+    ///
+    /// `owner` stands for the memory: it is dropped once every part is
+    /// dropped and the memory deregistered, and leaked if deregistration
+    /// fails (the NIC may still use the memory), so freeing the memory in
+    /// its `Drop` is sound. On failure it is dropped before this returns.
+    ///
+    /// # Safety
+    ///
+    /// `base..base + len` is initialised and valid for reads and writes
+    /// until `owner` is dropped, and nothing accesses it meanwhile except
+    /// through the returned buffer and its parts.
+    unsafe fn register<O: Send + 'static>(
+        links: &[&Self],
+        base: NonNull<u8>,
+        len: usize,
+        owner: O,
+    ) -> Result<Self::Buf>;
+    /// Splits `buf` into `[0, mid)` and `[mid, len)`.
+    ///
+    /// # Panics
+    ///
+    /// If `mid` exceeds the buffer's length.
+    fn split(buf: Self::Buf, mid: usize) -> (Self::Buf, Self::Buf);
+    /// Rejoins `head` with `tail` if `tail` immediately follows it in the
+    /// same allocation; returns both unchanged otherwise.
+    #[allow(clippy::result_large_err, reason = "returns the buffers")]
+    fn unsplit(head: Self::Buf, tail: Self::Buf) -> Result<Self::Buf, (Self::Buf, Self::Buf)>;
+    /// Whether `buf` can be posted on this link: it is registered with the
+    /// link's protection domain.
+    fn can_post(&self, buf: &Self::Buf) -> bool;
     /// Makes `buf` shareable for sending.
     fn freeze(buf: Self::Buf) -> Self::Frozen;
     /// Recovers the buffer once no send holds it.
     fn try_thaw(frozen: Self::Frozen) -> Result<Self::Buf, Self::Frozen>;
+    /// The 4 KiB frames each queue (send, receive) takes posted at once, as
+    /// the provider granted them, at most [`MAX_POSTED_FRAMES`]: Apple's
+    /// provider sizes its queues in frames, not requests (TN3205).
+    fn posted_frames(&self) -> (usize, usize) {
+        (MAX_POSTED_FRAMES, MAX_POSTED_FRAMES)
+    }
 
     /// This end's address, to send to the peer.
     fn destination(&self) -> Result<Destination>;

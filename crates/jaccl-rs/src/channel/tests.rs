@@ -2,13 +2,14 @@
 //! TCP coordinator.
 
 use std::net::TcpListener;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::*;
 use crate::Config;
-use crate::fake::{Fabric, FakeLink};
+use crate::fake::{Fabric, FakeLink, Stage};
 
 const DEVICES: &str = r#"[[null, "rdma_en0"], ["rdma_en0", null]]"#;
 
@@ -40,6 +41,79 @@ fn pair_on(
     });
     let (zero, one) = (ranks.next().unwrap(), ranks.next().unwrap());
     (zero.join().unwrap(), one.join().unwrap())
+}
+
+/// Makes the second send posted on `fabric` from now on panic, once.
+fn panic_at_the_second_send(fabric: &Arc<Fabric>) {
+    let again = Arc::clone(fabric);
+    fabric.call_next(Stage::PostSend, move || {
+        again.call_next(Stage::PostSend, || panic!("injected"));
+    });
+}
+
+/// Whether `channel` still holds `ticket`'s destination (or reply).
+fn holds(channel: &Channel<FakeLink>, ticket: u64) -> bool {
+    let mut held = false;
+    channel.with_lock(|state| held = state.awaiting(Ticket(ticket)));
+    held
+}
+
+#[test]
+fn an_unwind_after_commit_under_the_lock_releases_the_destination() {
+    let fabric = Arc::new(Fabric::default());
+    let small = ChannelOptions {
+        recv_slot_bytes: Some(8192),
+        ..ChannelOptions::default()
+    };
+    let (max, pro) = pair_on(&fabric, [ChannelOptions::default(), small]);
+    // Two segments: the first commits, the second's post panics.
+    let request = bytes(1, 10_000);
+    panic_at_the_second_send(&fabric);
+    let mut out = vec![0_u8; 64];
+    let unwound = panic::catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `out` outlives the channel's use of it, which this test
+        // checks ends with the unwind.
+        unsafe { max.try_submit_into(0, &request, out.as_mut_ptr(), out.len()) }
+    }));
+    assert!(unwound.is_err());
+    assert!(!holds(&max, 1), "the destination is released");
+    assert!(max.check().is_err());
+    // The buffer is the caller's again; later traffic can't reach it.
+    out.fill(7);
+    let _ = pro.try_send(0, b"late");
+    std::assert_matches!(max.try_serve(&mut [0; 8]), Err(_));
+    assert!(out.iter().all(|&byte| byte == 7));
+}
+
+#[test]
+fn an_unwind_after_commit_outside_the_lock_releases_the_destination() {
+    let options = ChannelOptions {
+        recv_slots: 1,
+        recv_slot_bytes: Some(8192),
+        ..ChannelOptions::default()
+    };
+    let fabric = Arc::new(Fabric::default());
+    let (max, pro) = pair_on(&fabric, [ChannelOptions::default(), options]);
+    // Two segments, one slot at the peer, which never posts it again: the
+    // first commits, then the deadline passes while streaming, and the
+    // fault hook panics as the fault is latched, outside the state lock.
+    fabric.hold_completions(true);
+    max.shared
+        .failure
+        .set_hook(Some(Arc::new(|_| panic!("injected"))));
+    let request = bytes(2, 10_000);
+    let mut out = vec![0_u8; 64];
+    let deadline = Some(Instant::now() + Duration::from_millis(50));
+    let unwound = panic::catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: as above.
+        unsafe { max.submit_into(0, &request, out.as_mut_ptr(), out.len(), deadline) }
+    }));
+    assert!(unwound.is_err());
+    assert!(!holds(&max, 1), "the destination is released");
+    assert!(max.check().is_err());
+    out.fill(7);
+    drop(pro);
+    assert!(out.iter().all(|&byte| byte == 7));
 }
 
 #[allow(clippy::unnecessary_wraps, reason = "the deadline parameters' type")]
@@ -300,6 +374,7 @@ fn rejects_invalid_options() {
 #[test]
 fn send_slots_stay_within_the_posted_frame_limit() {
     let peer = |slot_bytes| Hello {
+        flags: 0,
         slot_bytes,
         max_message: 1,
         recv_slots: 1,

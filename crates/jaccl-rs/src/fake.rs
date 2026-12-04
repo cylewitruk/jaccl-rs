@@ -12,6 +12,8 @@
     reason = "test double; poisoned locks are test failures"
 )]
 
+use core::ptr::NonNull;
+use core::{fmt, slice};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::ops::{Deref, DerefMut};
@@ -24,26 +26,73 @@ use librdma_rs::Gid;
 use crate::error::{Error, Result};
 use crate::link::{Backend, Link};
 use crate::side_channel::AllGather;
-use crate::wire::{Destination, FRAME_SIZE, PSN};
+use crate::wire::{Destination, FRAME_SIZE, MAX_POSTED_FRAMES, PSN};
 
-/// An 8-byte aligned buffer, registered with some fake links.
-#[derive(Debug)]
-pub struct FakeBuf {
-    words: Vec<u64>,
-    len: usize,
+/// Memory registered with some fake links: allocated (8-byte aligned) or
+/// the caller's.
+struct FakeMem {
+    base: NonNull<u8>,
     links: Vec<u32>,
+    backing: Backing,
+}
+
+enum Backing {
+    /// Leaked from a `Box<[u64]>`.
+    Words(NonNull<[u64]>),
+    /// The caller's, released by dropping its owner.
+    External(#[allow(dead_code, reason = "dropped for its effect")] Box<dyn Send>),
+}
+
+// SAFETY: the memory is only reached through `FakeBuf`s, which own
+// disjoint ranges; the rest is immutable metadata.
+unsafe impl Send for FakeMem {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for FakeMem {}
+
+impl Drop for FakeMem {
+    fn drop(&mut self) {
+        if let Backing::Words(words) = self.backing {
+            // SAFETY: leaked from a box, freed once.
+            drop(unsafe { Box::from_raw(words.as_ptr()) });
+        }
+    }
+}
+
+/// An exclusively owned range of fake registered memory.
+pub struct FakeBuf {
+    mem: Arc<FakeMem>,
+    offset: usize,
+    len: usize,
+}
+
+impl FakeBuf {
+    fn as_ptr(&self) -> *mut u8 {
+        // SAFETY: `offset` is within the memory (`split` checks).
+        unsafe { self.mem.base.as_ptr().add(self.offset) }
+    }
+}
+
+impl fmt::Debug for FakeBuf {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FakeBuf")
+            .field("offset", &self.offset)
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Deref for FakeBuf {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &bytemuck::cast_slice(&self.words)[..self.len]
+        // SAFETY: in bounds, initialised, and owned exclusively by `self`.
+        unsafe { slice::from_raw_parts(self.as_ptr(), self.len) }
     }
 }
 
 impl DerefMut for FakeBuf {
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut bytemuck::cast_slice_mut(&mut self.words)[..self.len]
+        // SAFETY: as for `deref`, with `&mut self` making it unique.
+        unsafe { slice::from_raw_parts_mut(self.as_ptr(), self.len) }
     }
 }
 
@@ -101,17 +150,22 @@ pub enum Stage {
     Connect,
     /// [`Link::post_recv`].
     PostRecv,
+    /// [`Link::post_send`].
+    PostSend,
+    /// [`Link::register`].
+    Register,
 }
 
 /// Shared registry of every fake queue pair.
 #[derive(Default)]
 pub struct Fabric {
     endpoints: Mutex<HashMap<u32, Arc<Endpoint>>>,
-    next_qpn: AtomicU32,
     held: AtomicBool,
     fail: Mutex<Option<(Stage, Injected)>>,
     counts: Mutex<HashMap<Stage, usize>>,
     live: AtomicUsize,
+    /// The frames each queue takes posted, if not the default.
+    frames: Mutex<Option<(usize, usize)>>,
 }
 
 /// What an injected step does.
@@ -160,6 +214,16 @@ impl Fabric {
         self.set_injected(stage, Injected::Call(Box::new(call)));
     }
 
+    /// Makes this fabric's links grant `send` and `receive` frames per
+    /// queue ([`Link::posted_frames`]).
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked holding the fabric's lock.
+    pub fn grant_frames(&self, send: usize, receive: usize) {
+        *self.frames.lock().unwrap() = Some((send, receive));
+    }
+
     /// Links open on this fabric.
     pub fn live_links(&self) -> usize {
         self.live.load(Ordering::Acquire)
@@ -199,6 +263,10 @@ impl Fabric {
     }
 }
 
+/// Queue pair numbers, unique across fabrics like protection domains: a
+/// registration with one link never passes for another's.
+static NEXT_QPN: AtomicU32 = AtomicU32::new(1);
+
 /// Opens [`FakeLink`]s; any device name works.
 pub struct FakeBackend(Arc<Fabric>);
 
@@ -208,7 +276,7 @@ impl Backend for FakeBackend {
     fn open(&mut self, _device: &str) -> Result<FakeLink> {
         self.0.inject(Stage::Open)?;
         self.0.live.fetch_add(1, Ordering::AcqRel);
-        let qpn = self.0.next_qpn.fetch_add(1, Ordering::Relaxed) + 1;
+        let qpn = NEXT_QPN.fetch_add(1, Ordering::Relaxed);
         let ep = Arc::new(Endpoint::default());
         self.0
             .endpoints
@@ -236,7 +304,7 @@ pub struct FakeLink {
 
 impl FakeLink {
     fn registered(&self, buf: &FakeBuf) -> Result<()> {
-        if buf.links.contains(&self.qpn) {
+        if self.can_post(buf) {
             Ok(())
         } else {
             Err(Error::Transfer(format!(
@@ -282,11 +350,73 @@ impl Link for FakeLink {
         if let Some(link) = links.first() {
             link.fabric.inject(Stage::Alloc)?;
         }
+        let words = NonNull::from(Box::leak(vec![0_u64; len.div_ceil(8)].into_boxed_slice()));
         Ok(FakeBuf {
-            words: vec![0; len.div_ceil(8)],
+            mem: Arc::new(FakeMem {
+                base: words.cast(),
+                links: links.iter().map(|link| link.qpn).collect(),
+                backing: Backing::Words(words),
+            }),
+            offset: 0,
             len,
-            links: links.iter().map(|link| link.qpn).collect(),
         })
+    }
+
+    unsafe fn register<O: Send + 'static>(
+        links: &[&Self],
+        base: NonNull<u8>,
+        len: usize,
+        owner: O,
+    ) -> Result<FakeBuf> {
+        let Some(first) = links.first() else {
+            return Err(Error::InvalidArgument("no link to register with".into()));
+        };
+        first.fabric.inject(Stage::Register)?;
+        if len == 0 {
+            return Err(Error::InvalidArgument("an empty registration".into()));
+        }
+        Ok(FakeBuf {
+            mem: Arc::new(FakeMem {
+                base,
+                links: links.iter().map(|link| link.qpn).collect(),
+                backing: Backing::External(Box::new(owner)),
+            }),
+            offset: 0,
+            len,
+        })
+    }
+
+    fn split(buf: FakeBuf, mid: usize) -> (FakeBuf, FakeBuf) {
+        assert!(mid <= buf.len, "split at {mid} beyond {}", buf.len);
+        let tail = FakeBuf {
+            mem: Arc::clone(&buf.mem),
+            offset: buf.offset + mid,
+            len: buf.len - mid,
+        };
+        (FakeBuf { len: mid, ..buf }, tail)
+    }
+
+    fn unsplit(head: FakeBuf, tail: FakeBuf) -> Result<FakeBuf, (FakeBuf, FakeBuf)> {
+        if Arc::ptr_eq(&head.mem, &tail.mem) && head.offset + head.len == tail.offset {
+            Ok(FakeBuf {
+                len: head.len + tail.len,
+                ..head
+            })
+        } else {
+            Err((head, tail))
+        }
+    }
+
+    fn posted_frames(&self) -> (usize, usize) {
+        self.fabric
+            .frames
+            .lock()
+            .unwrap()
+            .unwrap_or((MAX_POSTED_FRAMES, MAX_POSTED_FRAMES))
+    }
+
+    fn can_post(&self, buf: &FakeBuf) -> bool {
+        buf.mem.links.contains(&self.qpn)
     }
 
     fn freeze(buf: FakeBuf) -> Arc<FakeBuf> {
@@ -332,6 +462,7 @@ impl Link for FakeLink {
     }
 
     fn post_send(&mut self, buf: &Arc<FakeBuf>, tag: u64) -> Result<()> {
+        self.fabric.inject(Stage::PostSend)?;
         self.registered(buf)?;
         let peer = self.peer()?;
         let matched = {
@@ -413,6 +544,42 @@ impl Link for FakeLink {
     }
 }
 
+/// Zeroed heap memory to register in tests; counts its drops.
+#[cfg(test)]
+pub struct TestMemory {
+    words: NonNull<[u64]>,
+    drops: Arc<AtomicUsize>,
+}
+
+// SAFETY: plain heap memory.
+#[cfg(test)]
+unsafe impl Send for TestMemory {}
+
+#[cfg(test)]
+impl TestMemory {
+    /// `len` zeroed bytes, counting their drop in `drops`.
+    pub fn new(len: usize, drops: &Arc<AtomicUsize>) -> Self {
+        Self {
+            words: NonNull::from(Box::leak(vec![0_u64; len.div_ceil(8)].into_boxed_slice())),
+            drops: Arc::clone(drops),
+        }
+    }
+
+    /// The memory's start.
+    pub fn base(&self) -> NonNull<u8> {
+        self.words.cast()
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestMemory {
+    fn drop(&mut self) {
+        // SAFETY: leaked from a box, freed once.
+        drop(unsafe { Box::from_raw(self.words.as_ptr()) });
+        self.drops.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 /// An in-process all-gather for `size` ranks.
 pub fn local_all_gathers(size: usize) -> Vec<impl AllGather + 'static> {
     type Contribution = (Vec<u8>, mpsc::Sender<Vec<u8>>);
@@ -477,6 +644,56 @@ mod tests {
         })
         .unwrap();
         tags
+    }
+
+    /// `len` bytes of memory registered with `links`.
+    fn registered(links: &[&FakeLink], len: usize, drops: &Arc<AtomicUsize>) -> FakeBuf {
+        let memory = TestMemory::new(len, drops);
+        // SAFETY: the memory lives until its owner is dropped, and is only
+        // reached through the buffer.
+        unsafe { FakeLink::register(links, memory.base(), len, memory) }.unwrap()
+    }
+
+    #[test]
+    fn registered_memory_splits_rejoins_and_is_freed_once_unused() {
+        let fabric = Arc::new(Fabric::default());
+        let (a, b) = connected(&fabric);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let buf = registered(&[&a], 3 * FRAME_SIZE, &drops);
+        assert!(a.can_post(&buf) && !b.can_post(&buf));
+        let (head, tail) = FakeLink::split(buf, FRAME_SIZE);
+        let (middle, last) = FakeLink::split(tail, FRAME_SIZE);
+        // Only neighbours rejoin.
+        let (head, last) = FakeLink::unsplit(head, last).unwrap_err();
+        let head = FakeLink::unsplit(head, middle).unwrap();
+        assert_eq!(head.len(), 2 * FRAME_SIZE);
+        drop(head);
+        assert_eq!(drops.load(Ordering::Acquire), 0, "a part is still alive");
+        drop(last);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn receives_take_a_shorter_send_of_the_same_frames_and_report_its_length() {
+        let fabric = Arc::new(Fabric::default());
+        let (mut a, mut b) = connected(&fabric);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let slot = registered(&[&b], 3 * FRAME_SIZE, &drops);
+        b.post_recv(slot, 7).unwrap();
+        let mut send = FakeLink::alloc(&[&a], 2 * FRAME_SIZE + 1).unwrap();
+        send.fill(9);
+        a.post_send(&FakeLink::freeze(send), 1).unwrap();
+        let mut got = None;
+        b.poll(4, |tag, buf| got = buf.map(|(buf, len)| (tag, buf, len)))
+            .unwrap();
+        let (tag, buf, len) = got.unwrap();
+        assert_eq!((tag, len), (7, 2 * FRAME_SIZE + 1));
+        assert!(buf[..len].iter().all(|&byte| byte == 9));
+        // Fewer frames than the receive fails it, as on Thunderbolt.
+        b.post_recv(buf, 8).unwrap();
+        let short = FakeLink::alloc(&[&a], 2 * FRAME_SIZE).unwrap();
+        a.post_send(&FakeLink::freeze(short), 2).unwrap();
+        std::assert_matches!(b.poll(4, |_, _| {}), Err(Error::Transfer(_)));
     }
 
     #[test]
