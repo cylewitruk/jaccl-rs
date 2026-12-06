@@ -4,6 +4,16 @@ Changes to `jaccl-rs` and `jaccl-rs-ffi`, which are released together.
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/cylewitruk/jaccl-rs/compare/v0.3.0...v0.3.1) - 2026-12-06
+
+### Changed
+
+- query the queue pair after a stall on the next empty poll, not in the poll that delivers ([#11](https://github.com/cylewitruk/jaccl-rs/pull/11))
+
+### Fixed
+
+- keep the fake queue-pair check stage test-only ([#14](https://github.com/cylewitruk/jaccl-rs/pull/14))
+
 ## [0.3.0](https://github.com/cylewitruk/jaccl-rs/compare/v0.2.1...v0.3.0) - 2026-12-04
 
 ### Added
