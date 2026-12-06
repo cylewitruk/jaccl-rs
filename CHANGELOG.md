@@ -4,6 +4,22 @@ Changes to `jaccl-rs` and `jaccl-rs-ffi`, which are released together.
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/cylewitruk/jaccl-rs/compare/v0.3.0...v0.4.0) - 2026-12-06
+
+### Added
+
+- add pluggable edge transports and shared failure domains for channels
+- open channels to several peers as one agreed set through a pluggable bootstrap store
+- connect channels between any two processes over a pluggable control stream
+- write channel replies straight into the caller's buffer
+- [**breaking**] send channel messages of any size as segments, with a confirmed close
+- add a point-to-point message channel with credit-based flow control
+- add cancellation, the abort channel and a C ABI crate
+
+### Changed
+
+- query the queue pair after a stall on the next empty poll, not in the poll that delivers ([#11](https://github.com/cylewitruk/jaccl-rs/pull/11))
+
 ## [0.3.0](https://github.com/cylewitruk/jaccl-rs/compare/v0.2.1...v0.3.0) - 2026-12-04
 
 ### Added
