@@ -118,6 +118,18 @@ fn a_failed_write_wakes_a_blocked_reader() {
     std::assert_matches!(result, Err(Error::Aborted(reason)) if reason.contains("stopped"));
 }
 
+/// A write returning `NotConnected` aborts the exchange while its read is pending.
+#[test]
+fn a_disconnected_writer_aborts_setup() {
+    let (mut a, _peer) = spokes(Behaviour::default());
+    a.writer.broken = true;
+    let result = within(WATCHDOG, move || {
+        let mut theirs = [0; 1];
+        turn(&mut a, b"a", &mut theirs, None, &Origin::default())
+    });
+    std::assert_matches!(result, Err(Error::Aborted(_)));
+}
+
 #[test]
 fn a_writer_panic_propagates_and_shuts_the_stream_down() {
     let (mut a, mut b) = spokes(Behaviour {

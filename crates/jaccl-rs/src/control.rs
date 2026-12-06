@@ -514,13 +514,13 @@ impl Origin {
     }
 }
 
-/// An I/O error during setup: EOF, or a broken or reset connection, means
-/// the peer stopped.
+/// Reports loss of an established setup stream as a peer abort.
 pub fn setup_error(error: io::Error) -> Error {
     match error.kind() {
         io::ErrorKind::UnexpectedEof
         | io::ErrorKind::BrokenPipe
-        | io::ErrorKind::ConnectionReset => Error::Aborted("the peer stopped during setup".into()),
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::NotConnected => Error::Aborted("the peer stopped during setup".into()),
         _ => crate::error::during_setup(Error::SideChannel(error)),
     }
 }
