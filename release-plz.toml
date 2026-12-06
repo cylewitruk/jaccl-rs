@@ -7,22 +7,22 @@ release_always = false
 # Opened as a draft: mark it ready when it is time to release.
 pr_draft = true
 pr_labels = ["release"]
+git_tag_name = "v{{ version }}"
 
-# Both crates share one version, changelog, tag and GitHub Release.
+# The FFI crate publishes last and creates the shared tag and GitHub Release.
 [[package]]
 name = "jaccl-rs"
-version_group = "jaccl"
-changelog_path = "CHANGELOG.md"
-changelog_include = ["jaccl-rs-ffi"]
-git_tag_name = "v{{ version }}"
-git_release_name = "v{{ version }}"
-
-[[package]]
-name = "jaccl-rs-ffi"
 version_group = "jaccl"
 changelog_update = false
 git_tag_enable = false
 git_release_enable = false
+
+[[package]]
+name = "jaccl-rs-ffi"
+version_group = "jaccl"
+changelog_path = "CHANGELOG.md"
+changelog_include = ["jaccl-rs"]
+git_release_name = "v{{ version }}"
 
 [changelog]
 header = """
