@@ -154,6 +154,8 @@ pub enum Stage {
     PostSend,
     /// [`Link::register`].
     Register,
+    /// [`Link::check`].
+    Check,
 }
 
 /// Shared registry of every fake queue pair.
@@ -458,7 +460,7 @@ impl Link for FakeLink {
     }
 
     fn check(&self) -> Result<()> {
-        Ok(())
+        self.fabric.inject(Stage::Check)
     }
 
     fn post_send(&mut self, buf: &Arc<FakeBuf>, tag: u64) -> Result<()> {
