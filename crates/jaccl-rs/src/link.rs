@@ -119,7 +119,9 @@ pub trait Backend {
 const STALL_CHECK_POLLS: u64 = 1024;
 /// Interval between queue pair queries while stalled.
 const STALL_QUERY_INTERVAL: Duration = Duration::from_millis(100);
-/// A stall at least this long is followed by a queue pair query.
+/// A stall at least this long is followed by a queue pair query, on the next
+/// poll that finds nothing: never in the way of the completions that ended
+/// the stall.
 const STALL_WAKE_QUERY: Duration = Duration::from_millis(2);
 
 /// A link with JACCL's per-connection bookkeeping: errors latch the group's
@@ -131,6 +133,8 @@ pub struct Conn<L> {
     empty_polls: u64,
     stall_start: Instant,
     last_query: Instant,
+    /// A stall ended: its queue pair query runs on the next empty poll.
+    wake_query_due: bool,
 }
 
 impl<L: Link> Conn<L> {
@@ -143,6 +147,7 @@ impl<L: Link> Conn<L> {
             empty_polls: 0,
             stall_start: now,
             last_query: now,
+            wake_query_due: false,
         }
     }
 
@@ -180,7 +185,8 @@ impl<L: Link> Conn<L> {
     }
 
     /// Polls up to `max` completions, latching any failure; long runs of
-    /// empty polls query the queue pair state.
+    /// empty polls query the queue pair state, and so does the first empty
+    /// poll after a long stall ends.
     pub fn poll(
         &mut self,
         max: usize,
@@ -190,13 +196,15 @@ impl<L: Link> Conn<L> {
         let result = self.link.poll(max, on_completion);
         let n = self.guard(result)?;
         if n > 0 {
-            if self.empty_polls >= STALL_CHECK_POLLS
-                && self.stall_start.elapsed() >= STALL_WAKE_QUERY
-            {
-                self.check_link()?;
-            }
+            // The completions go to the caller first; the query waits for a
+            // poll that has nothing to hand over.
+            self.wake_query_due |= self.empty_polls >= STALL_CHECK_POLLS
+                && self.stall_start.elapsed() >= STALL_WAKE_QUERY;
             self.empty_polls = 0;
         } else {
+            if mem::take(&mut self.wake_query_due) {
+                self.check_link()?;
+            }
             self.empty_polls += 1;
             if self.empty_polls.is_multiple_of(STALL_CHECK_POLLS) {
                 self.check_stalled()?;
@@ -407,4 +415,93 @@ pub fn poll<'c, L: Link + 'c>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+    use crate::fake::{Fabric, FakeLink, Stage};
+
+    /// Two connected fake links on `fabric`, the first wrapped as a connection.
+    fn connected(fabric: &Arc<Fabric>) -> (Conn<FakeLink>, FakeLink) {
+        let mut backend = fabric.backend();
+        let (mut a, mut b) = (backend.open("a").unwrap(), backend.open("b").unwrap());
+        a.init().unwrap();
+        b.init().unwrap();
+        let (to_b, to_a) = (b.destination().unwrap(), a.destination().unwrap());
+        a.connect(&to_b).unwrap();
+        b.connect(&to_a).unwrap();
+        (Conn::new(a, Arc::default()), b)
+    }
+
+    /// Polls `conn` until it has nothing, `polls` times, for at least `stall`.
+    fn stall(conn: &mut Conn<FakeLink>, polls: u64, stall: Duration) {
+        let begun = Instant::now();
+        let mut done = 0;
+        while done < polls || begun.elapsed() < stall {
+            assert_eq!(conn.poll(4, |_, _| {}).unwrap(), 0);
+            done += 1;
+            if done >= polls {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+
+    /// Sends a frame from `from` that `conn` has a receive posted for, and polls `conn` until it arrives.
+    fn arrive(conn: &mut Conn<FakeLink>, from: &mut FakeLink) -> Result<usize> {
+        let buf = FakeLink::alloc(&[from], FRAME)?;
+        from.post_send(&FakeLink::freeze(buf), 7)?;
+        conn.poll(4, |_, _| {})
+    }
+
+    const FRAME: usize = 4096;
+
+    #[test]
+    fn a_long_stall_is_followed_by_a_query_on_the_next_empty_poll_not_the_one_that_ends_it() {
+        let fabric = Arc::new(Fabric::default());
+        let (mut conn, mut peer) = connected(&fabric);
+        let recv = FakeLink::alloc(&[conn.link()], FRAME).unwrap();
+        conn.post_recv(recv, 1).unwrap();
+        stall(&mut conn, STALL_CHECK_POLLS, STALL_WAKE_QUERY * 2);
+        let checks = fabric.steps(Stage::Check);
+        // The completion that ends the stall goes to the caller with no query in its way.
+        assert_eq!(arrive(&mut conn, &mut peer).unwrap(), 1);
+        assert_eq!(fabric.steps(Stage::Check), checks);
+        // The next poll that finds nothing queries the queue pair, once.
+        assert_eq!(conn.poll(4, |_, _| {}).unwrap(), 0);
+        assert_eq!(fabric.steps(Stage::Check), checks + 1);
+        assert_eq!(conn.poll(4, |_, _| {}).unwrap(), 0);
+        assert_eq!(fabric.steps(Stage::Check), checks + 1);
+    }
+
+    #[test]
+    fn a_queue_pair_in_error_after_a_stall_fails_the_next_empty_poll() {
+        let fabric = Arc::new(Fabric::default());
+        let (mut conn, mut peer) = connected(&fabric);
+        let recv = FakeLink::alloc(&[conn.link()], FRAME).unwrap();
+        conn.post_recv(recv, 1).unwrap();
+        stall(&mut conn, STALL_CHECK_POLLS, STALL_WAKE_QUERY * 2);
+        fabric.fail_next(Stage::Check);
+        assert_eq!(arrive(&mut conn, &mut peer).unwrap(), 1);
+        assert!(conn.poll(4, |_, _| {}).is_err());
+        // Latched: the connection stays failed.
+        assert!(conn.poll(4, |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn a_short_stall_queries_nothing() {
+        let fabric = Arc::new(Fabric::default());
+        let (mut conn, mut peer) = connected(&fabric);
+        let recv = FakeLink::alloc(&[conn.link()], FRAME).unwrap();
+        conn.post_recv(recv, 1).unwrap();
+        // Fewer empty polls than a stall needs.
+        for _ in 0..STALL_CHECK_POLLS - 1 {
+            conn.poll(4, |_, _| {}).unwrap();
+        }
+        assert_eq!(arrive(&mut conn, &mut peer).unwrap(), 1);
+        conn.poll(4, |_, _| {}).unwrap();
+        assert_eq!(fabric.steps(Stage::Check), 0);
+    }
 }
