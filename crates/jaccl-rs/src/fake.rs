@@ -155,6 +155,7 @@ pub enum Stage {
     /// [`Link::register`].
     Register,
     /// [`Link::check`].
+    #[cfg(test)]
     Check,
 }
 
@@ -460,7 +461,9 @@ impl Link for FakeLink {
     }
 
     fn check(&self) -> Result<()> {
-        self.fabric.inject(Stage::Check)
+        #[cfg(test)]
+        self.fabric.inject(Stage::Check)?;
+        Ok(())
     }
 
     fn post_send(&mut self, buf: &Arc<FakeBuf>, tag: u64) -> Result<()> {
