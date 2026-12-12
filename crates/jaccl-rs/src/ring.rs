@@ -177,12 +177,25 @@ impl<T: Element> ScatterStep<'_, T> {
 /// What a received slice does to the output.
 #[derive(Clone, Copy)]
 enum RecvOp<'a, T> {
-    /// Copy it.
+    /// Copy a forwarded slice.
     Copy,
+    /// Gather a separate input, filling our own output during the first step.
+    Gather(&'a [T]),
     /// `out = out OP recv`.
     ReduceInPlace(ReduceOp),
     /// `out = input OP recv`.
     Reduce(ReduceOp, &'a [T]),
+}
+
+impl<T: Element> RecvOp<'_, T> {
+    /// Apply a received slice at its absolute offset in the output.
+    fn apply(self, dst: &mut [T], recv: &[T], at: usize) {
+        match self {
+            Self::Copy | Self::Gather(_) => dst.copy_from_slice(recv),
+            Self::ReduceInPlace(op) => op.reduce_into(dst, recv),
+            Self::Reduce(op, input) => op.reduce_to(dst, &input[at..][..dst.len()], recv),
+        }
+    }
 }
 
 impl<L: Link> RingWire<L> {
@@ -258,12 +271,12 @@ impl<L: Link> RingWire<L> {
     }
 
     /// Stages the `count`th slice of direction `lr` and sends it. Step 0
-    /// reads `first` if given; otherwise (and later) the output.
+    /// reads the separate input if present. Subsequent steps forward the output.
     #[allow(clippy::too_many_arguments, reason = "the pass state, unpacked")]
     fn send_slice<T: Element>(
         &mut self,
         out: &mut Pieces<'_, T>,
-        first: Option<&[T]>,
+        source: RecvOp<'_, T>,
         pass: &Pass,
         framing: Framing,
         buff: usize,
@@ -275,9 +288,10 @@ impl<L: Link> RingWire<L> {
         let len = n.min(pass.send_limit(lr).saturating_sub(offset));
         let at = pass.send_offset[lr] + offset;
         if len > 0 {
-            let src = match first {
-                Some(input) => &input[at..at + len],
-                None => &*out.get(at, len),
+            let src = match source {
+                RecvOp::Gather(input) => &input[offset..offset + len],
+                RecvOp::Reduce(_, input) => &input[at..at + len],
+                RecvOp::Copy | RecvOp::ReduceInPlace(_) => &*out.get(at, len),
             };
             self.pool.stage(send_id(sz, buff, lr), src)?;
         }
@@ -285,12 +299,10 @@ impl<L: Link> RingWire<L> {
     }
 
     /// `size - 1` pipelined steps in every direction: send the current
-    /// window, apply `recv_op` to the neighbour's, rotate. Step 0 sends from
-    /// `first` if given, later steps from the output.
+    /// window, apply `recv_op` to the neighbour's, rotate.
     fn ring_pass<T: Element>(
         &mut self,
         out: &mut Pieces<'_, T>,
-        first: Option<&[T]>,
         recv_op: RecvOp<'_, T>,
         pass: &mut Pass,
     ) -> Result<()> {
@@ -301,7 +313,7 @@ impl<L: Link> RingWire<L> {
         let mut in_flight = 0;
 
         for k in 0..self.size - 1 {
-            let source = if k == 0 { first } else { None };
+            let source = if k == 0 { recv_op } else { RecvOp::Copy };
             let mut send_count = [0; 2];
             let mut recv_count = [0; 2];
 
@@ -316,6 +328,18 @@ impl<L: Link> RingWire<L> {
                 }
                 buff += 1;
                 in_flight += 2 * dirs;
+            }
+
+            // Fill just this wire's own slices while its first transfers run.
+            if let RecvOp::Gather(input) = source {
+                for lr in 0..dirs {
+                    let start = pass.slice.offset[lr];
+                    let end = pass.slice.end[lr];
+                    if start < end {
+                        out.get(pass.send_offset[lr] + start, end - start)
+                            .copy_from_slice(&input[start..end]);
+                    }
+                }
             }
 
             while in_flight > 0 {
@@ -334,13 +358,7 @@ impl<L: Link> RingWire<L> {
                             let at = pass.recv_offset[lr] + offset;
                             let recv = self.pool.view::<T>(recv_id(sz, work.buff, lr), len)?;
                             let dst = out.get(at, len);
-                            match recv_op {
-                                RecvOp::Copy => dst.copy_from_slice(recv),
-                                RecvOp::ReduceInPlace(op) => op.reduce_into(dst, recv),
-                                RecvOp::Reduce(op, input) => {
-                                    op.reduce_to(dst, &input[at..at + len], recv);
-                                }
-                            }
+                            recv_op.apply(dst, recv, at);
                         }
                         recv_count[lr] += 1;
                         if recv_count[lr] + (PIPELINE - 1) < n_steps {
@@ -352,6 +370,61 @@ impl<L: Link> RingWire<L> {
                 self.wcs = wcs;
             }
             pass.rotate();
+        }
+        Ok(())
+    }
+
+    /// With two ranks and one frame group per direction, the second pass
+    /// returns exactly the first pass's reduced slice. Use a separate buffer
+    /// for each pass so neither direction waits for the other to drain.
+    fn reduce_pair<T: Element>(
+        &mut self,
+        out: &mut Pieces<'_, T>,
+        reduce: RecvOp<'_, T>,
+        pass: &Pass,
+        framing: Framing,
+    ) -> Result<()> {
+        let sz = framing.sz;
+        for lr in 0..pass.dirs {
+            self.recv_from(sz, 0, lr)?;
+        }
+        for lr in 0..pass.dirs {
+            self.send_slice(out, reduce, pass, framing, 0, lr, 0)?;
+        }
+        for lr in 0..pass.dirs {
+            self.recv_from(sz, 1, lr)?;
+        }
+        let mut pending = 4 * pass.dirs;
+        while pending != 0 {
+            let wcs = self.poll_wire(pending)?;
+            pending -= wcs.len();
+            for work in wcs.iter().filter(|w| w.kind == WorkKind::Recv) {
+                let lr = work.peer;
+                let start = pass.slice.offset[lr];
+                let first = work.buff == 0;
+                let (base, end) = if first {
+                    (pass.recv_offset[lr], pass.recv_limit(lr))
+                } else {
+                    (pass.send_offset[lr], pass.send_limit(lr))
+                };
+                if start < end {
+                    let len = end - start;
+                    let at = base + start;
+                    let recv = self.pool.view::<T>(recv_id(sz, work.buff, lr), len)?;
+                    let dst = out.get(at, len);
+                    if first {
+                        reduce.apply(dst, recv, at);
+                        self.pool.stage(send_id(sz, 1, lr), dst)?;
+                    } else {
+                        dst.copy_from_slice(recv);
+                    }
+                }
+                // Empty slices still post a matching transfer, as in ring_pass.
+                if first {
+                    self.send_to(sz, 1, lr)?;
+                }
+            }
+            self.wcs = wcs;
         }
         Ok(())
     }
@@ -380,13 +453,22 @@ impl<L: Link> RingWire<L> {
             Some(input) => RecvOp::Reduce(op, input),
             None => RecvOp::ReduceInPlace(op),
         };
-        self.ring_pass(out, input, reduce, &mut pass)?;
-        self.ring_pass(out, None, RecvOp::Copy, &mut pass)
+        let framing = Framing::new::<T>(self.classes, geometry.per_wire);
+        if self.size == 2 && framing.n_steps == 1 {
+            return self.reduce_pair(out, reduce, &pass, framing);
+        }
+        self.ring_pass(out, reduce, &mut pass)?;
+        self.ring_pass(out, RecvOp::Copy, &mut pass)
     }
 
     /// Ring all-gather of this wire's slices of every rank's `stride`
     /// bytes, in both directions.
-    fn all_gather(&mut self, out: &mut Pieces<'_, u8>, geometry: Geometry) -> Result<()> {
+    fn all_gather(
+        &mut self,
+        input: &[u8],
+        out: &mut Pieces<'_, u8>,
+        geometry: Geometry,
+    ) -> Result<()> {
         let (left, right) = neighbours(self.rank, self.size);
         let stride = geometry.chunk;
         let mut pass = Pass {
@@ -399,7 +481,7 @@ impl<L: Link> RingWire<L> {
             send_offset: [self.rank * stride; 2],
             recv_offset: [left * stride, right * stride],
         };
-        self.ring_pass(out, None, RecvOp::Copy, &mut pass)
+        self.ring_pass(out, RecvOp::Gather(input), &mut pass)
     }
 
     /// Dual-direction ring reduce-scatter converging on chunk `rank`: the
@@ -688,31 +770,40 @@ impl<L: Link> RingGroup<L> {
             .dispatch(jobs, &self.failure, |(wire, job)| f(wire, job))
     }
 
-    /// Splits `data` (`chunks` chunks of `chunk` elements) over `wires`
-    /// wires in `dirs` directions; returns each wire's geometry and pieces.
-    fn layout<T>(
+    /// Run each wire on its own pieces, borrowing the output directly for one wire.
+    fn run_pieces<T: Send>(
+        &mut self,
         data: &mut [T],
         chunk: usize,
         chunks: usize,
         dirs: usize,
         wires: usize,
-        limit: usize,
-    ) -> Vec<(Geometry, Pieces<'_, T>)> {
+        run: impl Fn(&mut RingWire<L>, Geometry, &mut Pieces<'_, T>) -> Result<()> + Sync,
+    ) -> Result<()> {
+        let limit = data.len();
         let per_wire = chunk.div_ceil(dirs * wires);
-        let slices: Vec<_> = (0..wires)
-            .map(|wire| WireSlice::new(chunk, dirs, wires, per_wire, wire))
-            .collect();
+        let slice = |wire| WireSlice::new(chunk, dirs, wires, per_wire, wire);
+        let geometry = |slice| Geometry {
+            chunk,
+            per_wire,
+            limit,
+            slice,
+        };
+        if wires == 1 {
+            return split::single(&self.failure, || {
+                run(
+                    &mut self.wires[0],
+                    geometry(slice(0)),
+                    &mut Pieces::Whole(data),
+                )
+            });
+        }
+        let slices: Vec<_> = (0..wires).map(slice).collect();
         let pieces = Pieces::split(data, chunk, chunks, &slices);
-        slices
-            .into_iter()
-            .map(|slice| Geometry {
-                chunk,
-                per_wire,
-                limit,
-                slice,
-            })
-            .zip(pieces)
-            .collect()
+        let jobs = slices.into_iter().map(geometry).zip(pieces).collect();
+        self.run(jobs, |wire, (geometry, mut out)| {
+            run(wire, geometry, &mut out)
+        })
     }
 
     /// Reduces `input` across ranks into `output` (same length).
@@ -749,10 +840,14 @@ impl<L: Link> RingGroup<L> {
         if chunk == 0 {
             return self.failure.check();
         }
-        let jobs = Self::layout(output, chunk, self.size, dirs, wires, count);
-        self.run(jobs, |wire, (geometry, mut out)| {
-            wire.all_reduce(op, input, &mut out, geometry)
-        })
+        self.run_pieces(
+            output,
+            chunk,
+            self.size,
+            dirs,
+            wires,
+            |wire, geometry, out| wire.all_reduce(op, input, out, geometry),
+        )
     }
 
     /// Gathers every rank's `input` into `output`, rank `r`'s at
@@ -763,11 +858,14 @@ impl<L: Link> RingGroup<L> {
         if n == 0 {
             return self.failure.check();
         }
-        output[self.rank * n..][..n].copy_from_slice(input);
-        let jobs = Self::layout(output, n, self.size, 2, self.wires.len(), n * self.size);
-        self.run(jobs, |wire, (geometry, mut out)| {
-            wire.all_gather(&mut out, geometry)
-        })
+        self.run_pieces(
+            output,
+            n,
+            self.size,
+            2,
+            self.wires.len(),
+            |wire, geometry, out| wire.all_gather(input, out, geometry),
+        )
     }
 
     /// Reduce-scatter with a sum: `input` holds `size` chunks of
@@ -786,9 +884,8 @@ impl<L: Link> RingGroup<L> {
         if count == 0 {
             return self.failure.check();
         }
-        let jobs = Self::layout(output, count, 1, 2, wires, count);
-        self.run(jobs, |wire, (geometry, mut out)| {
-            wire.reduce_scatter(ReduceOp::Sum, input, &mut out, geometry)
+        self.run_pieces(output, count, 1, 2, wires, |wire, geometry, out| {
+            wire.reduce_scatter(ReduceOp::Sum, input, out, geometry)
         })
     }
 
@@ -819,6 +916,9 @@ impl<L: Link> RingGroup<L> {
     /// [`recv`](Self::recv) the same length.
     pub fn send(&mut self, data: &[u8], dst: usize) -> Result<()> {
         let dir = usize::from(self.neighbour_dir(dst, "send")?);
+        if self.wires.len() == 1 {
+            return split::single(&self.failure, || self.wires[0].send(data, dir, data.len()));
+        }
         let per = data.len().div_ceil(self.wires.len());
         let jobs: Vec<_> = split::even(data.len(), self.wires.len())
             .into_iter()
@@ -830,6 +930,9 @@ impl<L: Link> RingGroup<L> {
     /// Receives `out.len()` bytes from neighbour `src`.
     pub fn recv(&mut self, out: &mut [u8], src: usize) -> Result<()> {
         let dir = usize::from(self.neighbour_dir(src, "recv")?);
+        if self.wires.len() == 1 {
+            return split::single(&self.failure, || self.wires[0].recv(out, dir, out.len()));
+        }
         let per = out.len().div_ceil(self.wires.len());
         let lens: Vec<_> = split::even(out.len(), self.wires.len())
             .into_iter()

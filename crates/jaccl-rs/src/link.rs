@@ -13,7 +13,7 @@ use bytemuck::Pod;
 use crate::cancel::Failure;
 use crate::element::Element;
 use crate::error::{Error, Result};
-use crate::wire::{Destination, MAX_POSTED_FRAMES, WorkId};
+use crate::wire::{Destination, MAX_POSTED_FRAMES, WorkId, WorkKind};
 
 /// One JACCL connection: a UC queue pair whose sends and receives complete
 /// on one completion queue.
@@ -93,12 +93,20 @@ pub trait Link: Send + Sized {
 
     /// Posts a send of all of `buf`, completing with `tag`.
     fn post_send(&mut self, buf: &Self::Frozen, tag: u64) -> Result<()>;
+    /// Sends to one peer. The default returns a frozen handle for the caller
+    /// to thaw after completion. A link that takes ownership returns `None`
+    /// here and the buffer through [`poll`](Self::poll).
+    fn post_send_single(&mut self, buf: Self::Buf, tag: u64) -> Result<Option<Self::Frozen>> {
+        let frozen = Self::freeze(buf);
+        self.post_send(&frozen, tag)?;
+        Ok(Some(frozen))
+    }
     /// Posts a receive into all of `buf`, completing with `tag` and the
     /// buffer.
     fn post_recv(&mut self, buf: Self::Buf, tag: u64) -> Result<()>;
-    /// Polls up to `max` completions, passing each one's tag, returned
-    /// buffer and bytes received (receives only) to `on_completion`. Fails
-    /// if any completion failed.
+    /// Polls up to `max` completions. Receives return their buffer and byte
+    /// count, owned sends return their buffer and zero, and shared sends
+    /// return no buffer. Fails if any completion failed.
     fn poll(
         &mut self,
         max: usize,
@@ -240,8 +248,8 @@ enum Slot<L: Link> {
     Idle(L::Buf),
     /// Frozen; `pending` sends have not completed.
     Sent { buf: L::Frozen, pending: usize },
-    /// Posted as a receive.
-    Receiving,
+    /// A single send or receive owns the buffer until its completion.
+    Posted(WorkKind),
 }
 
 /// A set of staging buffers, tracking which are owned by the hardware.
@@ -361,12 +369,33 @@ impl<L: Link> Pool<L> {
         Ok(())
     }
 
+    /// Transfer an idle buffer to one request.
+    fn take(&mut self, id: usize, kind: WorkKind) -> Result<L::Buf> {
+        self.thaw(id)?;
+        let slot = &mut self.slots[id];
+        match mem::replace(slot, Slot::Posted(kind)) {
+            Slot::Idle(buf) => Ok(buf),
+            other => {
+                *slot = other;
+                Err(Self::busy(id))
+            }
+        }
+    }
+
+    /// A single destination can take ownership without a shared allocation.
+    pub fn send_one(&mut self, id: usize, conn: &mut Conn<L>, work: WorkId) -> Result<()> {
+        conn.failure.check_deadline()?;
+        let buf = self.take(id, WorkKind::Send)?;
+        let result = conn.link.post_send_single(buf, Self::tag(id, work));
+        if let Some(buf) = conn.guard(result)? {
+            self.slots[id] = Slot::Sent { buf, pending: 1 };
+        }
+        Ok(())
+    }
+
     /// Posts buffer `id` as a receive on `conn`.
     pub fn recv(&mut self, id: usize, conn: &mut Conn<L>, work: WorkId) -> Result<()> {
-        self.thaw(id)?;
-        let Slot::Idle(buf) = mem::replace(&mut self.slots[id], Slot::Receiving) else {
-            return Err(Self::busy(id));
-        };
+        let buf = self.take(id, WorkKind::Recv)?;
         conn.post_recv(buf, Self::tag(id, work))
     }
 
@@ -377,12 +406,16 @@ impl<L: Link> Pool<L> {
         #[allow(clippy::cast_possible_truncation, reason = "lower 32 bits")]
         let work = WorkId::decode(tag as u32).ok_or_else(protocol)?;
         let slot = self.slots.get_mut(id).ok_or_else(protocol)?;
-        match (slot, buf) {
-            (slot @ Slot::Receiving, Some(buf)) => {
-                self.dirty[id] = buf.len();
+        match (&mut *slot, buf) {
+            (Slot::Posted(kind), Some(buf)) if *kind == work.kind => {
+                if work.kind == WorkKind::Recv {
+                    self.dirty[id] = buf.len();
+                }
                 *slot = Slot::Idle(buf);
             }
-            (Slot::Sent { pending, .. }, None) if *pending > 0 => *pending -= 1,
+            (Slot::Sent { pending, .. }, None) if work.kind == WorkKind::Send && *pending > 0 => {
+                *pending -= 1;
+            }
             _ => return Err(protocol()),
         }
         Ok(work)
@@ -457,6 +490,43 @@ mod tests {
     }
 
     const FRAME: usize = 4096;
+
+    /// An owned send returns unchanged storage, including the dirty prefix
+    /// that must be cleared before sending a shorter message.
+    #[test]
+    fn owned_send_reuses_storage_after_completion() {
+        let (conn, _peer) = connected(&Arc::default());
+        let mut pool = Pool::<FakeLink>::default();
+        let id = pool.push(Some(FakeLink::alloc(&[conn.link()], FRAME).unwrap()));
+        pool.stage(id, &[7_u8; 42]).unwrap();
+        let work = WorkId::send(0, 1);
+        let tag = Pool::<FakeLink>::tag(id, work);
+        let buf = pool.take(id, work.kind).unwrap();
+        assert!(pool.stage(id, &[0_u8]).is_err());
+        assert!(pool.take(id, WorkKind::Recv).is_err());
+        assert!(pool.complete(tag, None).is_err());
+        assert_eq!(pool.complete(tag, Some(buf)).unwrap(), work);
+        assert_eq!(pool.dirty[id], 42);
+        pool.stage(id, &[9_u8]).unwrap();
+        let bytes = pool.bytes(id).unwrap();
+        assert_eq!(bytes[0], 9);
+        assert!(bytes[1..].iter().all(|&b| b == 0));
+    }
+
+    /// The shared fallback still reports single-send errors to the group.
+    #[test]
+    fn single_send_failure_latches() {
+        let fabric = Arc::default();
+        let (mut conn, _peer) = connected(&fabric);
+        let mut pool = Pool::<FakeLink>::default();
+        let id = pool.push(Some(FakeLink::alloc(&[conn.link()], FRAME).unwrap()));
+        fabric.fail_next(Stage::PostSend);
+        std::assert_matches!(
+            pool.send_one(id, &mut conn, WorkId::send(0, 1)),
+            Err(Error::Transfer(_))
+        );
+        std::assert_matches!(conn.failure().check(), Err(Error::Failed(_)));
+    }
 
     #[test]
     fn a_long_stall_is_followed_by_a_query_on_the_next_empty_poll_not_the_one_that_ends_it() {

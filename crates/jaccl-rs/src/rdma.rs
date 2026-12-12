@@ -237,6 +237,14 @@ impl Link for RdmaLink {
         Ok(self.qp.post_send_shared(buf, tag)?)
     }
 
+    /// The tracked queue returns the original buffer with the completion.
+    fn post_send_single(&mut self, buf: RegisteredBuf, tag: u64) -> Result<Option<FrozenBuf>> {
+        self.qp
+            .post_send(buf, tag)
+            .map(|()| None)
+            .map_err(|error| error.into_parts().0.into())
+    }
+
     fn post_recv(&mut self, buf: RegisteredBuf, tag: u64) -> Result<()> {
         self.qp
             .post_recv(buf, tag)

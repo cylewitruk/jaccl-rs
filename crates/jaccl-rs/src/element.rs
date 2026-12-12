@@ -56,9 +56,10 @@ impl From<Bool> for bool {
     }
 }
 
-/// An element type collectives can reduce, with JACCL's semantics:
-/// integer sums wrap, `max`/`min` keep the accumulator unless the other
-/// value compares greater/less, floats reduce with one IEEE rounding.
+/// An element type collectives can reduce with JACCL's semantics.
+/// Integer sums wrap. Floating-point sums round once per addition.
+/// For numeric types, `max` and `min` select the right operand on ties
+/// (including signed zeros) and unordered comparisons (including NaNs).
 pub trait Element: Pod + Send + Sync {
     /// The matching JACCL type id.
     const DTYPE: Dtype;
@@ -174,14 +175,29 @@ impl ReduceOp {
 
     /// `out[i] = a[i] OP b[i]` over the common length.
     pub fn reduce_to<T: Element>(self, out: &mut [T], a: &[T], b: &[T]) {
-        let f = match self {
-            Self::Sum => T::sum,
-            Self::Max => T::max,
-            Self::Min => T::min,
-        };
-        for ((out, &a), &b) in out.iter_mut().zip(a).zip(b) {
-            *out = f(a, b);
+        match self {
+            Self::Sum => zip_to(out, a, b, T::sum),
+            Self::Max => zip_to(out, a, b, T::max),
+            Self::Min => zip_to(out, a, b, T::min),
         }
+    }
+}
+
+/// Reduce into the right operand on rank one, preserving rank order even
+/// for ties and unordered floating-point comparisons.
+pub fn reduce_rhs<T: Element>(op: ReduceOp, left: &[T], right: &mut [T]) {
+    match op {
+        ReduceOp::Sum => zip_with(right, left, |r, l| T::sum(l, r)),
+        ReduceOp::Max => zip_with(right, left, |r, l| T::max(l, r)),
+        ReduceOp::Min => zip_with(right, left, |r, l| T::min(l, r)),
+    }
+}
+
+/// Keep the operation statically dispatched inside the out-of-place loop.
+#[inline]
+fn zip_to<T: Copy>(out: &mut [T], a: &[T], b: &[T], f: impl Fn(T, T) -> T) {
+    for ((out, &a), &b) in out.iter_mut().zip(a).zip(b) {
+        *out = f(a, b);
     }
 }
 
@@ -231,6 +247,39 @@ mod tests {
         let mut out = [0_i32; 3];
         ReduceOp::Sum.reduce_to(&mut out, &[1, 2, 3], &[10, 20, 30]);
         assert_eq!(out, [11, 22, 33]);
+    }
+
+    /// Only the common prefix is written, whichever slice ends first.
+    #[test]
+    fn reduce_to_stops_at_shortest_slice() {
+        let a = [1.5_f32; 36];
+        let b = [2.0_f32; 36];
+        for (out_len, a_len, b_len) in [(36, 33, 36), (36, 36, 33), (33, 36, 36), (36, 0, 36)] {
+            let mut out = [42.0; 36];
+            ReduceOp::Sum.reduce_to(&mut out[..out_len], &a[..a_len], &b[..b_len]);
+            let mut expected = [42.0_f32; 36];
+            expected[..out_len.min(a_len).min(b_len)].fill(3.5);
+            assert_eq!(out.map(f32::to_bits), expected.map(f32::to_bits));
+        }
+    }
+
+    /// Min and max select the right operand on ties and unordered comparisons.
+    #[test]
+    fn reduce_to_preserves_operand_order() {
+        let nan = f32::from_bits(0x7fc0_0001);
+        let a = [0.0, -0.0, nan, 1.0, 3.0, -1.0].repeat(5);
+        let b = [-0.0, 0.0, 1.0, nan, 2.0, 2.0].repeat(5);
+        for (op, expected) in [
+            (ReduceOp::Min, [-0.0, 0.0, 1.0, nan, 2.0, -1.0]),
+            (ReduceOp::Max, [-0.0, 0.0, 1.0, nan, 3.0, 2.0]),
+        ] {
+            let mut out = vec![42.0; a.len() + 1];
+            op.reduce_to(&mut out, &a, &b);
+            for (i, &value) in out[..a.len()].iter().enumerate() {
+                assert_eq!(value.to_bits(), expected[i % expected.len()].to_bits());
+            }
+            assert_eq!(out[a.len()].to_bits(), 42.0_f32.to_bits());
+        }
     }
 
     proptest! {

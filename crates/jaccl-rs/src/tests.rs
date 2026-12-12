@@ -216,7 +216,17 @@ const MAX_MESSAGE: usize = 16_773_120;
 
 #[test]
 fn mesh_all_gather() {
-    for len in [0, 1, 4095, 4096, 8193, 100_000, 600 * KIB, 3 * 512 * KIB] {
+    for len in [
+        0,
+        1,
+        4095,
+        4096,
+        8193,
+        64 * KIB,
+        100_000,
+        600 * KIB,
+        3 * 512 * KIB,
+    ] {
         check_all_gather(mesh(2, 1), len);
     }
     check_all_gather(mesh(3, 1), 70_000);
@@ -234,6 +244,25 @@ fn mesh_all_reduce() {
     }
     check_all_reduce(mesh(2, 2), 200_000, ReduceOp::Max, true);
     check_all_reduce(mesh(3, 1), 1000, ReduceOp::Min, false);
+}
+
+/// Rank one is the right operand even when its destination is also its input.
+#[test]
+fn mesh_pair_preserves_operand_order() {
+    mesh(2, 1).run(|rank, group| {
+        let nan = f32::from_bits(0x7fc0_0001);
+        let rows = [[0.0, -0.0, nan, 2.0], [-0.0, 0.0, 1.0, nan]];
+        for op in [ReduceOp::Min, ReduceOp::Max] {
+            let mut expected = rows[0];
+            op.reduce_into(&mut expected, &rows[1]);
+            let mut out = [0.0; 4];
+            group.all_reduce(op, &rows[rank], &mut out).unwrap();
+            assert_eq!(out.map(f32::to_bits), expected.map(f32::to_bits));
+            let mut data = rows[rank];
+            group.all_reduce_in_place(op, &mut data).unwrap();
+            assert_eq!(data.map(f32::to_bits), expected.map(f32::to_bits));
+        }
+    });
 }
 
 #[test]
@@ -261,11 +290,12 @@ fn mesh_send_recv() {
 
 #[test]
 fn ring_all_gather() {
-    for len in [1, 4097, 300_000, 6 * 512 * KIB] {
+    for len in [1, 4097, 64 * KIB, 300_000, 6 * 512 * KIB] {
         check_all_gather(ring(2, 1), len);
     }
     check_all_gather(ring(3, 1), 50_001);
     check_all_gather(ring(4, 2), 123_457);
+    check_all_gather(ring(3, 2), 5 * MIB + 3);
     // Fewer elements than wires leaves empty slices past each rank's chunk.
     for len in [1, 2, 3] {
         check_all_gather(ring(2, 2), len);
@@ -279,9 +309,35 @@ fn ring_all_reduce() {
     for len in [1, 3, 4096, 10_000] {
         check_all_reduce(ring(2, 1), len, ReduceOp::Sum, false);
     }
+    for len in [1, 511, 4097, 8192] {
+        check_all_reduce(ring(2, 1), len, ReduceOp::Min, true);
+    }
+    check_all_reduce(ring(2, 2), 8192, ReduceOp::Max, false);
+    // More than 512 KiB per direction exercises the multi-step ring on two ranks.
+    for in_place in [false, true] {
+        check_all_reduce(ring(2, 1), 300_000, ReduceOp::Sum, in_place);
+    }
     check_all_reduce(ring(3, 1), 100_001, ReduceOp::Sum, true);
     check_all_reduce(ring(4, 2), 77_777, ReduceOp::Max, false);
     check_all_reduce(ring(3, 2), 5, ReduceOp::Min, true);
+}
+
+/// Both passes reuse the same buffers even when one rank has an empty slice.
+#[test]
+fn ring_pair_reuses_both_passes() {
+    ring(2, 1).run(|rank, group| {
+        for len in [7, 1, 3] {
+            let input = values(rank, len);
+            let expected = reference(ReduceOp::Sum, &[values(0, len), values(1, len)]);
+            let mut out = vec![0; len];
+            group.all_reduce(ReduceOp::Sum, &input, &mut out).unwrap();
+            assert_eq!(out, expected);
+            let mut data = input;
+            group.all_reduce_in_place(ReduceOp::Sum, &mut data).unwrap();
+            assert_eq!(data, expected);
+            group.barrier().unwrap();
+        }
+    });
 }
 
 #[test]

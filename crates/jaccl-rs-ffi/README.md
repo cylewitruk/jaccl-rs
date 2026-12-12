@@ -1,8 +1,8 @@
 # jaccl-rs-ffi
 
-C ABI for [jaccl-rs](../../README.md): blocking JACCL collectives on host buffers, with per-call
-timeouts and abort, for C callers and Python's `ctypes`. The contract is
-[`include/jaccl_rs.h`](include/jaccl_rs.h).
+The C ABI for [jaccl-rs](../../README.md) provides blocking JACCL collectives on
+host buffers, per-call timeouts and cancellation for C and Python's `ctypes`.
+See [`include/jaccl_rs.h`](include/jaccl_rs.h) for the full contract.
 
 ```bash
 cargo build --release -p jaccl-rs-ffi    # target/release/libjaccl_rs_ffi.dylib
@@ -13,20 +13,23 @@ cargo build --release -p jaccl-rs-ffi    # target/release/libjaccl_rs_ffi.dylib
 - **One call at a time per group.** A second data call on a group while one runs returns
   `JACCL_RS_ERR_BUSY`. `jaccl_rs_rank`, `jaccl_rs_size`, `jaccl_rs_check` and the abort-handle
   functions work from any thread at any time.
-- **Faults poison the group.** A call that fails, times out or is aborted leaves the group
-  unusable: later calls return the same status. Free it, then form a new one.
+- **Group recovery.** `JACCL_RS_ERR_INVALID` and `JACCL_RS_ERR_BUSY` leave the group
+  unchanged. A transfer failure, timeout or abort stops the group. A caught panic
+  returns `JACCL_RS_ERR_INTERNAL` and aborts the group. Use `jaccl_rs_check` to
+  check its state. Free a stopped group before forming a new one.
 - **Timeouts.** Each call takes `timeout_ns`; a negative value waits indefinitely. When a call
   runs under an overall deadline, pass the time remaining.
 - **Abort.** `jaccl_rs_abort` (through a handle from `jaccl_rs_abort_handle_new`) wakes calls
   blocked in the group. With `JACCL_RS_ABORT_CHANNEL` on every rank, it also aborts the peers.
-  So does a timeout or failure on any rank, or its process exiting.
+  A transfer failure, timeout or process exit on any rank also aborts its peers.
 - **What abort doesn't cover.** A silent network partition needs a timeout, and a stuck call
   inside the provider still needs a process-level watchdog.
 - **Setup.** `jaccl_rs_init` blocks until every rank connects, bounded by `setup_timeout_ns`.
   A watchdog can't abort it, because no handle exists yet.
-- **Beside MLX's own JACCL group.** Apple allows 3 queue pairs per process. A 2-rank mesh with
-  one device per pair (one wire) uses 1 queue pair, protection domain and completion queue. Give
-  each group its own coordinator port, and form the groups in the same order on every rank.
+- **Running alongside MLX.** A two-rank mesh with one device per peer uses one
+  queue pair per rank. Count both groups against the
+  [provider limit](../../README.md#topology-and-queue-pairs). Give each group its
+  own coordinator port and form the groups in the same order on every rank.
 - **Exact lengths.** `jaccl_rs_recv` must be given the exact length the peer sends, because
   message framing depends on it. For variable-size messages, send a fixed-size header first.
 
@@ -35,27 +38,26 @@ cargo build --release -p jaccl-rs-ffi    # target/release/libjaccl_rs_ffi.dylib
 `jaccl_rs_channel_*` provides point-to-point messages between two jaccl-rs processes: requests with
 correlated replies, one-way messages and non-blocking submission, for interleaving streams.
 
-Check `jaccl_rs_channel_version()`; the ABI version stays 1. Version 2 adds messages larger than one
-receive slot, `flush` and `close`. Both ends must run the same channel version: version 2 rejects a
-version 1 peer at setup. Unlike groups, channels are thread-safe.
+The C ABI version is 1. Both ends must use the same channel protocol version
+(`jaccl_rs_channel_version()`, currently 2). Channels accept concurrent calls.
 
-Open channels in one of three ways:
+Use the `jaccl_rs_channel_` prefix for the functions below. When loading the
+library dynamically, check for `connect_fd` and `set_open` by symbol.
 
-- **`open`:** the two ranks of a two-rank device matrix, through the TCP coordinator. Compatible
-  with jaccl-rs 0.2.0 peers.
-- **`connect_fd`:** any two processes, over a connected stream socket you hand over (TCP, Unix or
-  a `socketpair`), with optional ids: `local_id` is announced to the peer, and
-  `expected_peer_id` must match the peer's. `UINT64_MAX` means none. The library owns the fd from
-  the call on: a failed call closes it, and a channel keeps it until it's closed or freed. It was
-  added without changing the channel version, so detect it by its symbol.
-- **`set_open`:** this rank's channels to several peers, as one set with one agreed outcome. Every
+- Use **`open`** with a two-rank device matrix and the TCP coordinator.
+  This supports jaccl-rs 0.2.0 peers.
+- Use **`connect_fd`** with a connected stream socket (TCP, Unix or a
+  `socketpair`). The peer receives `local_id`. If set, `expected_peer_id` must
+  match the peer's ID. Use `UINT64_MAX` to omit either ID. The library takes
+  ownership of the descriptor and closes it on failure or channel teardown.
+- Use **`set_open`** to connect to several peers with one agreed outcome. Every
   rank of the device matrix calls it with the same `generation` (new for each attempt), and rank 0
   hosts the set's store at the coordinator. Invalid arguments fail every rank together, except a
   bad `rank`, `devices_json` or `coordinator`, which return at once (the others then fail at their
   deadline). `OUTCOME_UNKNOWN` means this rank voted to commit but couldn't learn the outcome. With
-  `JACCL_RS_CHANNEL_SET_SHARED_FAILURE`, the set's channels share their fate: a fault on one aborts
-  the others. Give every rank a finite timeout: a rank starting after rank 0 returned retries its
-  join until then. Also detect it by its symbol.
+  `JACCL_RS_CHANNEL_SET_SHARED_FAILURE`, a fault on one channel aborts the others.
+  Give every rank a finite timeout. If rank 0 has already returned, a late
+  rank retries its join until the deadline.
 
 | Call | Use |
 | ---- | ---- |
@@ -65,64 +67,76 @@ Open channels in one of three ways:
 | `send` | One-way message. |
 | `exchange` | `submit` then `recv` under one deadline, for callers with nothing to overlap. `*ticket` stays 0 unless any of the request was sent. |
 | `poll` | Up to `max` unclaimed arrivals, each reported once. `CLOSED` once the peer is gone and nothing is left. |
-| `submit_into` | `submit`, with the reply written into a buffer you choose as it arrives (an MLX array's memory, say). Claim it with `recv(ticket, NULL, 0)`; see the header for when the buffer is free again. |
-| `detach` | Releases a `submit_into` buffer without claiming; the reply stays claimable. |
+| `submit_into` | Writes the reply into a chosen buffer as it arrives. Claim it with `recv(ticket, NULL, 0)`. See the header for the buffer lifetime. |
+| `detach` | Releases a `submit_into` buffer and leaves the reply claimable. |
 | `flush` | Waits until everything posted so far has been sent. |
-| `close` | Closes and frees the channel once both sides confirm delivery; `free` does this with a 1 s bound. |
+| `close` | Closes and frees the channel once both sides confirm delivery. `free` uses a 1 s bound. |
 
-- **Sizes:** each rank sets the largest message it receives (`max_recv_payload`) and its receive
+- **Sizes.** Each rank sets the largest message it receives (`max_recv_payload`) and its receive
   slot size (`recv_slot_bytes`). A message travels as one or more segments, each one whole slot of
   the peer's, so a small message costs one slot on the wire. Choose slots so the common largest
   message is a whole number of segments, and enough slots (`recv_slots`, up to 32) to hold the
   messages in flight. Apple's provider accepts at most 1,023 4 KiB frames posted per direction, so
   `recv_slots × slot frames` must stay within that (31 slots of 132 KiB, for example). Larger
   messages stream through the window as credit returns.
-- **Timeouts:** a `recv` on a posted request that times out poisons the channel, as does a `submit`,
+- **Timeouts.** A `recv` on a posted request that times out poisons the channel, as does a `submit`,
   `send` or `reply` timing out after part of its message was sent. An idle `serve`, or a call still
   waiting before anything was sent, does not.
-- **Resources:** a channel uses one queue pair, plus the always-on control connection for credit,
-  aborts and closing, and a driver thread. Apple's provider allows 3 queue pairs per process,
-  shared with any group, so one process reaches at most 3 peers.
+- **Resources.** Each channel uses one queue pair, a control connection and a
+  driver thread. Groups and channels share the process's queue-pair budget.
 
 ## Hardware check
 
-`examples/hardware_check.py` runs scenarios through `ctypes` on two hosts:
+Run the [ctypes check](examples/hardware_check.py) from the workspace root on
+both ranks with the same [device map and coordinator](../../README.md#on-hardware).
+Each group or channel uses the next port above the coordinator's base port.
 
-- **Groups:** all-gathers and latency, abort, timeout, `BUSY`, recreating groups, a peer process
-  exiting, and coexisting with MLX's own JACCL group in one process.
-- **Channels:** request/reply round trips, interleaved tickets, abort and close.
+```bash
+python3 crates/jaccl-rs-ffi/examples/hardware_check.py "$MLX_RANK" "$MLX_IBV_DEVICES" \
+  target/release/libjaccl_rs_ffi.dylib "$MLX_JACCL_COORDINATOR" \
+  basic abort timeout busy recreate channel_basic channel_interleave channel_abort channel_close
+```
 
-It also serves as a reference binding.
+Run `death` separately because rank 1 exits. The `coexist` scenario also
+requires MLX and NumPy. Keep the MLX coordinator port separate from the FFI ports.
 
 ## Python
 
 ```python
 import ctypes
+import os
+from pathlib import Path
 
-lib = ctypes.CDLL("libjaccl_rs_ffi.dylib")  # CDLL releases the GIL during calls
+import numpy
+
+lib = ctypes.CDLL("target/release/libjaccl_rs_ffi.dylib")
 group_p = ctypes.c_void_p
 lib.jaccl_rs_init.argtypes = [ctypes.c_int32, ctypes.c_char_p, ctypes.c_char_p,
                               ctypes.c_uint32, ctypes.c_int64, ctypes.POINTER(group_p)]
 lib.jaccl_rs_all_gather.argtypes = [group_p, ctypes.c_void_p, ctypes.c_size_t,
                                     ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64]
-lib.jaccl_rs_abort_handle_new.argtypes = [group_p]
-lib.jaccl_rs_abort_handle_new.restype = ctypes.c_void_p
-lib.jaccl_rs_abort.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+lib.jaccl_rs_size.argtypes = [group_p]
 lib.jaccl_rs_last_error.restype = ctypes.c_char_p
 lib.jaccl_rs_free.argtypes = [group_p]
+lib.jaccl_rs_free.restype = None
 
 ABORT_CHANNEL = 1 << 1
 group = group_p()
-devices = open("devices.json", "rb").read()
-status = lib.jaccl_rs_init(rank, devices, b"172.31.251.1:12400", ABORT_CHANNEL,
+rank = int(os.environ["MLX_RANK"])
+devices = Path(os.environ["MLX_IBV_DEVICES"]).read_bytes()
+address = os.environ["MLX_JACCL_COORDINATOR"].encode()
+status = lib.jaccl_rs_init(rank, devices, address, ABORT_CHANNEL,
                            30_000_000_000, ctypes.byref(group))
 if status != 0:
     raise RuntimeError(lib.jaccl_rs_last_error().decode())
 
-abort = lib.jaccl_rs_abort_handle_new(group)  # for the watchdog thread
-
-src = numpy.ascontiguousarray(frame, dtype=numpy.uint8)
-out = numpy.empty(size * src.nbytes, dtype=numpy.uint8)
-status = lib.jaccl_rs_all_gather(group, src.ctypes.data, src.nbytes,
-                                 out.ctypes.data, out.nbytes, remaining_ns)
+try:
+    src = numpy.full(4096, rank, dtype=numpy.uint8)
+    out = numpy.empty(lib.jaccl_rs_size(group) * src.nbytes, dtype=numpy.uint8)
+    status = lib.jaccl_rs_all_gather(group, src.ctypes.data, src.nbytes,
+                                     out.ctypes.data, out.nbytes, 30_000_000_000)
+    if status != 0:
+        raise RuntimeError(lib.jaccl_rs_last_error().decode())
+finally:
+    lib.jaccl_rs_free(group)
 ```

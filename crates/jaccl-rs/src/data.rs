@@ -122,11 +122,18 @@ impl WireSlice {
 
 /// The parts of a buffer one wire may touch: its [`WireSlice`] of every
 /// `stride`-element chunk, clipped to the buffer.
-pub struct Pieces<'a, T> {
-    stride: usize,
-    slice: WireSlice,
-    /// Indexed by `chunk * dirs + lr`.
-    parts: Vec<&'a mut [T]>,
+pub enum Pieces<'a, T> {
+    /// A single wire can index the entire output directly.
+    Whole(&'a mut [T]),
+    /// Disjoint slices for parallel wires.
+    Split {
+        /// Elements per chunk.
+        stride: usize,
+        /// This wire's offsets in a chunk.
+        slice: WireSlice,
+        /// Indexed by `chunk * dirs + lr`.
+        parts: Vec<&'a mut [T]>,
+    },
 }
 
 impl<'a, T> Pieces<'a, T> {
@@ -143,13 +150,9 @@ impl<'a, T> Pieces<'a, T> {
         let len = data.len();
         let mut rest = data;
         let mut cursor = 0;
-        let mut out: Vec<Self> = slices
+        let mut parts: Vec<_> = slices
             .iter()
-            .map(|&slice| Self {
-                stride,
-                slice,
-                parts: Vec::with_capacity(chunks * slice.dirs),
-            })
+            .map(|slice| Vec::with_capacity(chunks * slice.dirs))
             .collect();
         let dirs = slices.first().map_or(1, |slice| slice.dirs);
         for chunk in 0..chunks {
@@ -164,21 +167,38 @@ impl<'a, T> Pieces<'a, T> {
                     let (part, tail) = skipped.split_at_mut(end - start);
                     rest = tail;
                     cursor = end;
-                    out[wire].parts.push(part);
+                    parts[wire].push(part);
                 }
             }
         }
-        out
+        parts
+            .into_iter()
+            .zip(slices)
+            .map(|(parts, &slice)| Self::Split {
+                stride,
+                slice,
+                parts,
+            })
+            .collect()
     }
 
     /// The `len` elements at absolute index `at`, which must lie in one
     /// piece. `len` must be positive.
     pub fn get(&mut self, at: usize, len: usize) -> &mut [T] {
-        let chunk = at / self.stride;
-        let within = at % self.stride;
-        let lr = usize::from(self.slice.dirs == 2 && within >= self.slice.offset[1]);
-        let part = &mut self.parts[chunk * self.slice.dirs + lr];
-        &mut part[within - self.slice.offset[lr]..][..len]
+        match self {
+            Self::Whole(data) => &mut data[at..][..len],
+            Self::Split {
+                stride,
+                slice,
+                parts,
+            } => {
+                let chunk = at / *stride;
+                let within = at % *stride;
+                let lr = usize::from(slice.dirs == 2 && within >= slice.offset[1]);
+                let part = &mut parts[chunk * slice.dirs + lr];
+                &mut part[within - slice.offset[lr]..][..len]
+            }
+        }
     }
 }
 

@@ -1,9 +1,9 @@
 //! Runs a fixed sequence of collectives and verifies the results, against
 //! other jaccl-rs ranks or MLX ranks running `examples/mlx_peer.py`.
 //!
-//! ```text
-//! MLX_RANK=0 MLX_IBV_DEVICES=devices.json MLX_JACCL_COORDINATOR=10.0.0.1:12345 \
-//!     cargo run --release --example smoke
+//! ```bash
+//! MLX_RANK=0 MLX_IBV_DEVICES=devices.json MLX_JACCL_COORDINATOR="$RANK0_IP:12345" \
+//!     cargo run --release --locked --example smoke
 //! ```
 //!
 //! Every rank must run the same sequence; set `MLX_JACCL_RING=1` on all of

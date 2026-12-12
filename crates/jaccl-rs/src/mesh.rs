@@ -1,11 +1,11 @@
 //! The fully connected mesh group (`MeshGroup` / `MeshImpl`).
 
-use core::mem;
+use core::{array, mem};
 use std::sync::Arc;
 
 use crate::cancel::{Cancellable, Failure};
 use crate::data::{Io, check_len};
-use crate::element::{Element, ReduceOp};
+use crate::element::{self, Element, ReduceOp};
 use crate::error::{Error, Result};
 use crate::link::{self, Backend, Conn, Link, Pool};
 use crate::side_channel::SideChannel;
@@ -138,6 +138,9 @@ impl<L: Link> MeshWire<L> {
     }
 
     fn post_send_all(&mut self, sz: usize, buff: usize) -> Result<()> {
+        if self.layout.size == 2 {
+            return self.send_to(sz, 1 - self.layout.rank, buff);
+        }
         let id = self.layout.send(sz, buff);
         let Self { conns, pool, .. } = self;
         let targets = conns
@@ -161,7 +164,7 @@ impl<L: Link> MeshWire<L> {
     fn send_to(&mut self, sz: usize, rank: usize, buff: usize) -> Result<()> {
         let id = self.layout.send(sz, buff);
         let conn = Self::conn(&mut self.conns, rank)?;
-        self.pool.send(id, [(conn, WorkId::send(buff, rank))])
+        self.pool.send_one(id, conn, WorkId::send(buff, rank))
     }
 
     fn recv_from(&mut self, sz: usize, rank: usize, buff: usize) -> Result<()> {
@@ -175,9 +178,10 @@ impl<L: Link> MeshWire<L> {
         let Self { conns, pool, .. } = self;
         for (rank, conn) in conns.iter_mut().enumerate() {
             if let Some(conn) = conn {
-                pool.send(
+                pool.send_one(
                     layout.scatter_send(sz, buff, rank),
-                    [(conn, WorkId::send(buff, rank))],
+                    conn,
+                    WorkId::send(buff, rank),
                 )?;
             }
         }
@@ -227,9 +231,42 @@ impl<L: Link> MeshWire<L> {
         Ok(wcs)
     }
 
-    /// Fully connected all-reduce with a deterministic order: rank 0's data
-    /// is copied to the output, then every other rank's is reduced into it
-    /// in rank order.
+    /// Reduce a single chunk directly into the caller's output on two ranks.
+    /// The outstanding send reads a separate registered copy of the input.
+    fn reduce_pair<T: Element>(
+        &mut self,
+        sz: usize,
+        op: ReduceOp,
+        io: &mut Io<'_, T>,
+    ) -> Result<()> {
+        let rank = self.layout.rank;
+        let peer = 1 - rank;
+        let count = io.len();
+        self.recv_from(sz, peer, 0)?;
+        self.pool
+            .stage(self.layout.send(sz, 0), io.read(0..count))?;
+        self.send_to(sz, peer, 0)?;
+        let mut pending = 2;
+        while pending > 0 {
+            let wcs = self.poll_one(peer)?;
+            pending -= wcs.len();
+            for work in &wcs {
+                if work.kind == WorkKind::Recv {
+                    let recv = self.pool.view::<T>(self.layout.recv(sz, 0, peer), count)?;
+                    match (rank, io.input()) {
+                        (0, Some(local)) => op.reduce_to(io.output(), local, recv),
+                        (_, Some(local)) => op.reduce_to(io.output(), recv, local),
+                        (0, None) => op.reduce_into(io.output(), recv),
+                        (_, None) => element::reduce_rhs(op, recv, io.output()),
+                    }
+                }
+            }
+            self.wcs = wcs;
+        }
+        Ok(())
+    }
+
+    /// Fully connected all-reduce in deterministic rank order.
     fn all_reduce<T: Element>(&mut self, op: ReduceOp, io: &mut Io<'_, T>) -> Result<()> {
         let Layout { rank, size } = self.layout;
         let (sz, buffer_size) = self.classes.buffer_for(io.len() * mem::size_of::<T>());
@@ -237,6 +274,9 @@ impl<L: Link> MeshWire<L> {
         let total = io.len();
         let num_peers = size - 1;
         let total_chunks = total.div_ceil(n);
+        if size == 2 && total_chunks == 1 {
+            return self.reduce_pair(sz, op, io);
+        }
 
         let mut in_flight = 0;
         let mut read_offset = 0;
@@ -251,10 +291,10 @@ impl<L: Link> MeshWire<L> {
             self.post_recv_all(sz, buff)?;
             let elems = n.min(total - read_offset);
             let src = io.read(read_offset..read_offset + elems);
-            staging::<T>(&mut self.staging, buff, elems).copy_from_slice(src);
             self.pool.stage(self.layout.send(sz, buff), src)?;
-            recv_end[rank] += 1;
             self.post_send_all(sz, buff)?;
+            staging::<T>(&mut self.staging, buff, elems).copy_from_slice(src);
+            recv_end[rank] += 1;
             buff += 1;
             in_flight += 2 * num_peers;
             read_offset += n;
@@ -333,16 +373,15 @@ impl<L: Link> MeshWire<L> {
 
         // Drain the outstanding sends.
         while in_flight > 0 {
-            let wcs = self.poll_all()?;
-            in_flight -= wcs.len();
-            self.wcs = wcs;
+            self.wcs = self.poll_all()?;
+            in_flight -= self.wcs.len();
         }
         Ok(())
     }
 
     /// Fully connected all-gather of this wire's slice of every rank's
-    /// data. `regions[r]` is rank `r`'s slice; ours is already filled.
-    fn all_gather(&mut self, regions: &mut [&mut [u8]]) -> Result<()> {
+    /// data. An in-place gather already has our slice in `regions[rank]`.
+    fn all_gather(&mut self, input: Option<&[u8]>, regions: &mut [&mut [u8]]) -> Result<()> {
         let Layout { rank, size } = self.layout;
         let total = regions[rank].len();
         let (sz, n) = self.classes.buffer_for(total);
@@ -357,12 +396,19 @@ impl<L: Link> MeshWire<L> {
         while read_offset < total && buff < PIPELINE {
             self.post_recv_all(sz, buff)?;
             let end = total.min(read_offset + n);
-            self.pool
-                .stage(self.layout.send(sz, buff), &regions[rank][read_offset..end])?;
+            self.pool.stage(
+                self.layout.send(sz, buff),
+                &input.unwrap_or(regions[rank])[read_offset..end],
+            )?;
             self.post_send_all(sz, buff)?;
             buff += 1;
             in_flight += 2 * num_peers;
             read_offset += n;
+        }
+
+        // The initial sends can progress while we fill our own output.
+        if let Some(input) = input {
+            regions[rank].copy_from_slice(input);
         }
 
         while in_flight > 0 {
@@ -403,12 +449,13 @@ impl<L: Link> MeshWire<L> {
     }
 
     /// Fully connected reduce-scatter: sends `chunk(p)` to every peer `p`
-    /// and reduces every peer's chunk for this rank into `out`, which the
-    /// caller has seeded with this rank's own chunk.
+    /// and reduces every peer's chunk for this rank into `out`. In place,
+    /// `out` already contains the local chunk.
     fn sum_scatter<'c, T: Element>(
         &mut self,
         op: ReduceOp,
         chunk: impl Fn(usize) -> &'c [T],
+        local: Option<&[T]>,
         out: &mut [T],
     ) -> Result<()> {
         let Layout { rank, size } = self.layout;
@@ -440,6 +487,10 @@ impl<L: Link> MeshWire<L> {
             buff += 1;
             in_flight += 2 * num_peers;
             read_offset += n;
+        }
+
+        if let Some(local) = local {
+            out.copy_from_slice(local);
         }
 
         while in_flight > 0 {
@@ -487,8 +538,8 @@ impl<L: Link> MeshWire<L> {
             let input = head.input();
             let mut regions: Vec<&mut [T]> = head.output().chunks_mut(chunk).collect();
             if let Some(input) = input {
-                regions[rank].copy_from_slice(&input[rank * chunk..][..chunk]);
-                self.sum_scatter(op, |peer| &input[peer * chunk..][..chunk], regions[rank])?;
+                let chunk_of = |peer: usize| &input[peer * chunk..][..chunk];
+                self.sum_scatter(op, chunk_of, Some(chunk_of(rank)), regions[rank])?;
             } else {
                 // In place: our shard is already seeded; peers' chunks are
                 // read from the rest of the output.
@@ -501,11 +552,11 @@ impl<L: Link> MeshWire<L> {
                         &*after[peer - rank - 1]
                     }
                 };
-                self.sum_scatter(op, chunk_of, shard)?;
+                self.sum_scatter(op, chunk_of, None, shard)?;
             }
             let mut bytes: Vec<&mut [u8]> =
                 regions.into_iter().map(bytemuck::cast_slice_mut).collect();
-            self.all_gather(&mut bytes)?;
+            self.all_gather(None, &mut bytes)?;
         }
         if tail.len() > 0 {
             self.all_reduce(op, &mut tail)?;
@@ -699,13 +750,12 @@ impl<L: Link> MeshGroup<L> {
     }
 
     /// JACCL's `split_wires`: one wire below 512 KiB, all at and above.
-    fn wires_for(&self, n_bytes: usize, total: usize) -> Vec<(usize, usize)> {
-        let wires = if n_bytes >= MESH_MULTI_WIRE_MIN_BYTES {
+    fn wires_for(&self, n_bytes: usize) -> usize {
+        if n_bytes >= MESH_MULTI_WIRE_MIN_BYTES {
             self.wires.len()
         } else {
             1
-        };
-        split::even(total, wires)
+        }
     }
 
     fn run<J: Send>(
@@ -736,16 +786,21 @@ impl<L: Link> MeshGroup<L> {
     }
 
     fn all_reduce_io<T: Element>(&mut self, op: ReduceOp, io: Io<'_, T>) -> Result<()> {
-        let split = self.wires_for(io.len() * mem::size_of::<T>(), io.len());
+        let wires = self.wires_for(io.len() * mem::size_of::<T>());
         let size = self.size;
-        let jobs = io.split(split.iter().map(|&(_, len)| len));
-        self.run(jobs, |wire, mut io| {
+        let reduce = |wire: &mut MeshWire<L>, mut io: Io<'_, T>| {
             if size > 2 && io.len() * mem::size_of::<T>() > SCATTER_GATHER_MIN_BYTES {
                 wire.all_reduce_scatter_gather(op, io)
             } else {
                 wire.all_reduce(op, &mut io)
             }
-        })
+        };
+        if wires == 1 {
+            return split::single(&self.failure, || reduce(&mut self.wires[0], io));
+        }
+        let split = split::even(io.len(), wires);
+        let jobs = io.split(split.iter().map(|&(_, len)| len));
+        self.run(jobs, reduce)
     }
 
     /// Gathers every rank's `input` into `output`, rank `r`'s at
@@ -757,7 +812,17 @@ impl<L: Link> MeshGroup<L> {
             return self.failure.check();
         }
         let rank = self.rank;
-        let split = self.wires_for(n, n);
+        let wires = self.wires_for(n);
+        if wires == 1 {
+            let mut regions: [&mut [u8]; MESH_MAX_PEERS] = array::from_fn(|_| &mut [][..]);
+            for (dst, part) in regions.iter_mut().zip(output.chunks_mut(n)) {
+                *dst = part;
+            }
+            return split::single(&self.failure, || {
+                self.wires[0].all_gather(Some(input), &mut regions[..self.size])
+            });
+        }
+        let split = split::even(n, wires);
         let mut jobs: Vec<(usize, Vec<&mut [u8]>)> = split
             .iter()
             .map(|&(offset, _)| (offset, Vec::with_capacity(self.size)))
@@ -770,11 +835,9 @@ impl<L: Link> MeshGroup<L> {
                 job.push(part);
             }
         }
-        // Each wire copies its own part of `input`, as JACCL does.
         self.run(jobs, |wire, (offset, mut regions)| {
-            let own = &mut regions[rank];
-            own.copy_from_slice(&input[offset..][..own.len()]);
-            wire.all_gather(&mut regions)
+            let part = &input[offset..][..regions[rank].len()];
+            wire.all_gather(Some(part), &mut regions)
         })
     }
 
@@ -785,17 +848,23 @@ impl<L: Link> MeshGroup<L> {
         let count = output.len();
         check_len(input.len(), count * self.size)?;
         let rank = self.rank;
-        let split = self.wires_for(mem::size_of_val(output), count);
+        let wires = self.wires_for(mem::size_of_val(output));
+        let scatter = |wire: &mut MeshWire<L>, ((offset, len), out): ((usize, usize), &mut [T])| {
+            let chunk = |peer: usize| &input[peer * count + offset..][..len];
+            wire.sum_scatter(ReduceOp::Sum, chunk, Some(chunk(rank)), out)
+        };
+        if wires == 1 {
+            return split::single(&self.failure, || {
+                scatter(&mut self.wires[0], ((0, count), output))
+            });
+        }
+        let split = split::even(count, wires);
         let jobs: Vec<_> = split
             .iter()
             .copied()
             .zip(split::split_mut(output, split.iter().map(|&(_, len)| len)))
             .collect();
-        self.run(jobs, |wire, ((offset, len), out)| {
-            let chunk = |peer: usize| &input[peer * count + offset..][..len];
-            out.copy_from_slice(chunk(rank));
-            wire.sum_scatter(ReduceOp::Sum, chunk, out)
-        })
+        self.run(jobs, scatter)
     }
 
     /// Fails unless [`send`](Self::send) and [`recv`](Self::recv) can
@@ -814,7 +883,11 @@ impl<L: Link> MeshGroup<L> {
     /// length.
     pub fn send(&mut self, data: &[u8], dst: usize) -> Result<()> {
         self.check_peer(dst)?;
-        let split = self.wires_for(data.len(), data.len());
+        let wires = self.wires_for(data.len());
+        if wires == 1 {
+            return split::single(&self.failure, || self.wires[0].send(data, dst));
+        }
+        let split = split::even(data.len(), wires);
         let jobs: Vec<_> = split
             .iter()
             .map(|&(offset, len)| &data[offset..offset + len])
@@ -825,7 +898,11 @@ impl<L: Link> MeshGroup<L> {
     /// Receives `out.len()` bytes from rank `src`.
     pub fn recv(&mut self, out: &mut [u8], src: usize) -> Result<()> {
         self.check_peer(src)?;
-        let split = self.wires_for(out.len(), out.len());
+        let wires = self.wires_for(out.len());
+        if wires == 1 {
+            return split::single(&self.failure, || self.wires[0].recv(out, src));
+        }
+        let split = split::even(out.len(), wires);
         let jobs = split::split_mut(out, split.iter().map(|&(_, len)| len));
         self.run(jobs, |wire, out| wire.recv(out, src))
     }

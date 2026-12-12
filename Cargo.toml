@@ -18,14 +18,23 @@ librdma-rs = "0.1"
 jaccl-rs = { path = "crates/jaccl-rs", version = "0.3.0" }
 
 bytemuck = { version = "1", features = ["derive"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 half = { version = "2", features = ["bytemuck"] }
 libc = "0.2"
 num-complex = { version = "0.4", default-features = false, features = ["bytemuck"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue",
+    "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLDevice", "MTLLibrary",
+    "MTLResource", "MTLTypes",
+] }
 proptest = "1"
 serde_json = "1"
 thiserror = "2"
 
 [workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(jaccl_bench_ffi)", "cfg(jaccl_bench_small)", "cfg(jaccl_bench_batch)"] }
 unsafe_op_in_unsafe_fn = "deny"
 missing_docs = "warn"
 unused_imports = "warn"
