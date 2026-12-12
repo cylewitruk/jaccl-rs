@@ -287,14 +287,16 @@ impl<L: Link> RingWire<L> {
         let offset = pass.slice.offset[lr] + count * n;
         let len = n.min(pass.send_limit(lr).saturating_sub(offset));
         let at = pass.send_offset[lr] + offset;
-        if len > 0 {
-            let src = match source {
+        let src = if len == 0 {
+            &[]
+        } else {
+            match source {
                 RecvOp::Gather(input) => &input[offset..offset + len],
                 RecvOp::Reduce(_, input) => &input[at..at + len],
                 RecvOp::Copy | RecvOp::ReduceInPlace(_) => &*out.get(at, len),
-            };
-            self.pool.stage(send_id(sz, buff, lr), src)?;
-        }
+            }
+        };
+        self.pool.stage(send_id(sz, buff, lr), src)?;
         self.send_to(sz, buff, lr)
     }
 
@@ -418,6 +420,8 @@ impl<L: Link> RingWire<L> {
                     } else {
                         dst.copy_from_slice(recv);
                     }
+                } else if first {
+                    self.pool.stage::<T>(send_id(sz, 1, lr), &[])?;
                 }
                 // Empty slices still post a matching transfer, as in ring_pass.
                 if first {
@@ -945,5 +949,64 @@ impl<L: Link> RingGroup<L> {
     /// Waits for every rank: an in-place all-sum of one byte.
     pub fn barrier(&mut self) -> Result<()> {
         self.all_reduce_in_place(ReduceOp::Sum, &mut [0_u8])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+    use crate::fake::{Fabric, Stage, local_all_gathers};
+
+    /// Check the two-rank fast path and the general ring with reused send slots.
+    #[test]
+    fn empty_ring_slices_clear_reused_slots() {
+        check_ring_padding(2);
+        check_ring_padding(3);
+    }
+
+    /// Prime a full frame per rank, then inspect the frames received for a one-byte sum.
+    fn check_ring_padding(size: usize) {
+        let fabric = Arc::new(Fabric::default());
+        thread::scope(|scope| {
+            for (rank, gather) in local_all_gathers(size).into_iter().enumerate() {
+                let mut backend = fabric.backend();
+                scope.spawn(move || {
+                    let devices = ["rdma_en0".to_owned()];
+                    let mut group = RingGroup::new(
+                        &mut backend,
+                        rank,
+                        size,
+                        &devices,
+                        &devices,
+                        SideChannel::new(size, gather),
+                        SizeClasses::Enabled,
+                    )
+                    .unwrap();
+                    // The pair receives the empty tail in a different slot on each rank.
+                    // The general ring reuses slot 0 for both passes.
+                    let buff = if size == 2 { rank } else { 0 };
+                    let id = recv_id(0, buff, RIGHTWARD);
+                    let mut data = vec![1_u8; size * FRAME_SIZE];
+                    group.all_reduce_in_place(ReduceOp::Sum, &mut data).unwrap();
+                    let frame = group.wires[0].pool.bytes(id).unwrap();
+                    let primed = frame.iter().all(|&b| b != 0);
+
+                    let mut sum = [1_u8];
+                    group.all_reduce_in_place(ReduceOp::Sum, &mut sum).unwrap();
+                    assert_eq!(usize::from(sum[0]), size);
+                    let frame = group.wires[0].pool.bytes(id).unwrap();
+                    assert!(primed);
+                    assert_eq!(frame.len(), FRAME_SIZE);
+                    // Only rank 1 of the three-rank ring receives the sum last.
+                    let expected = if size == 3 && rank == 1 { sum[0] } else { 0 };
+                    assert_eq!(frame[0], expected);
+                    assert!(frame[1..].iter().all(|&b| b == 0));
+                });
+            }
+        });
+        // Two reductions of two passes each, with size - 1 steps per pass.
+        assert_eq!(fabric.steps(Stage::PostSend), 4 * size * (size - 1));
     }
 }
