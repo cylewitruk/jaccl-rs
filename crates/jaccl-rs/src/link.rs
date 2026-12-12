@@ -399,17 +399,23 @@ impl<L: Link> Pool<L> {
         conn.post_recv(buf, Self::tag(id, work))
     }
 
-    /// Returns a completed request's buffer to its slot; yields its work id.
-    fn complete(&mut self, tag: u64, buf: Option<L::Buf>) -> Result<WorkId> {
+    /// Validates a completion before returning its buffer to the slot and yielding its work id.
+    fn complete(&mut self, tag: u64, buf: Option<(L::Buf, usize)>) -> Result<WorkId> {
         let protocol = || Error::Transfer(format!("completion with unknown tag {tag:#x}"));
         let id = usize::try_from(tag >> 32).map_err(|_| protocol())?;
         #[allow(clippy::cast_possible_truncation, reason = "lower 32 bits")]
         let work = WorkId::decode(tag as u32).ok_or_else(protocol)?;
         let slot = self.slots.get_mut(id).ok_or_else(protocol)?;
         match (&mut *slot, buf) {
-            (Slot::Posted(kind), Some(buf)) if *kind == work.kind => {
+            (Slot::Posted(kind), Some((buf, len))) if *kind == work.kind => {
                 if work.kind == WorkKind::Recv {
-                    self.dirty[id] = buf.len();
+                    if len != buf.len() {
+                        return Err(Error::Transfer(format!(
+                            "collective receive completed with {len} bytes, expected {}",
+                            buf.len()
+                        )));
+                    }
+                    self.dirty[id] = len;
                 }
                 *slot = Slot::Idle(buf);
             }
@@ -438,7 +444,7 @@ pub fn poll<'c, L: Link + 'c>(
         }
         let mut error = None;
         conn.poll(max - polled, |tag, received| {
-            match pool.complete(tag, received.map(|(buf, _)| buf)) {
+            match pool.complete(tag, received) {
                 Ok(work) => out.push(work),
                 Err(e) => error = Some(e),
             }
@@ -491,6 +497,31 @@ mod tests {
 
     const FRAME: usize = 4096;
 
+    /// Collective receives require the full slot even when both lengths span one frame.
+    #[test]
+    fn collective_receive_requires_full_slot() {
+        let (mut conn, mut peer) = connected(&Arc::default());
+        let mut pool = Pool::<FakeLink>::default();
+        let id = pool.push(Some(FakeLink::alloc(&[conn.link()], FRAME).unwrap()));
+        let work = WorkId::recv(0, 1);
+        let mut out = Vec::new();
+        for len in [FRAME, FRAME - 1] {
+            pool.recv(id, &mut conn, work).unwrap();
+            let buf = FakeLink::alloc(&[&peer], len).unwrap();
+            peer.post_send(&FakeLink::freeze(buf), 7).unwrap();
+            let result = poll(&mut pool, [&mut conn], 1, &mut out);
+            if len == FRAME {
+                result.unwrap();
+                assert_eq!(out, [work]);
+                out.clear();
+            } else {
+                std::assert_matches!(result, Err(Error::Transfer(_)));
+                assert_eq!(out, []);
+                std::assert_matches!(conn.failure().check(), Err(Error::Failed(_)));
+            }
+        }
+    }
+
     /// An owned send returns unchanged storage, including the dirty prefix
     /// that must be cleared before sending a shorter message.
     #[test]
@@ -505,7 +536,7 @@ mod tests {
         assert!(pool.stage(id, &[0_u8]).is_err());
         assert!(pool.take(id, WorkKind::Recv).is_err());
         assert!(pool.complete(tag, None).is_err());
-        assert_eq!(pool.complete(tag, Some(buf)).unwrap(), work);
+        assert_eq!(pool.complete(tag, Some((buf, 0))).unwrap(), work);
         assert_eq!(pool.dirty[id], 42);
         pool.stage(id, &[9_u8]).unwrap();
         let bytes = pool.bytes(id).unwrap();
