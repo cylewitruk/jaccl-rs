@@ -24,7 +24,23 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-metal.workspace = true
 proptest.workspace = true
+
+[[bench]]
+name = "reduce"
+harness = false
+
+[[example]]
+name = "bench"
+test = true
+
+[[example]]
+name = "metal"
+test = true
 
 [package.metadata.docs.rs]
 targets = ["aarch64-apple-darwin"]

@@ -13,7 +13,7 @@ use super::*;
 use crate::Config;
 use crate::cancel::{CancelToken, SetupContext};
 use crate::channel::ChannelBuilder;
-use crate::control::Ready;
+use crate::control::{Ready, test_stream};
 use crate::fake::{Fabric, FakeBuf, FakeLink, Stage, TestMemory};
 use crate::wire::{FRAME_SIZE, MAX_POSTED_FRAMES};
 
@@ -67,10 +67,24 @@ fn connect_on(
     handles.map(|handle| handle.join().unwrap())
 }
 
-/// A connected pair, both in zero-copy mode with `modes`.
-fn pair_with(modes: [ZeroCopy; 2]) -> (Channel<FakeLink>, Channel<FakeLink>) {
-    let [a, b] = connect_on(&Arc::new(Fabric::default()), modes.map(Some));
-    (a.unwrap(), b.unwrap())
+/// Keep both control and data in memory so Miri can exercise the lease lifecycle.
+fn pair_with([a, b]: [ZeroCopy; 2]) -> (Channel<FakeLink>, Channel<FakeLink>) {
+    let fabric = Arc::new(Fabric::default());
+    let (left, right) = test_stream::pair(test_stream::Behaviour::default());
+    thread::scope(|scope| {
+        let connect = |mode, stream| {
+            ChannelBuilder::new("rdma_en0", options())
+                .zero_copy(mode)
+                .connect(
+                    &mut fabric.backend(),
+                    Ready(stream),
+                    &SetupContext::new(soon(), None),
+                )
+                .unwrap()
+        };
+        let peer = scope.spawn(move || connect(b, right));
+        (connect(a, left), peer.join().unwrap())
+    })
 }
 
 fn pair() -> (Channel<FakeLink>, Channel<FakeLink>) {
@@ -79,7 +93,8 @@ fn pair() -> (Channel<FakeLink>, Channel<FakeLink>) {
 
 #[allow(clippy::unnecessary_wraps, reason = "the deadline parameters' type")]
 fn soon() -> Option<Instant> {
-    Some(Instant::now() + Duration::from_secs(5))
+    // Interpreting a multi-slot transfer can exceed the native test deadline.
+    Some(Instant::now() + Duration::from_secs(if cfg!(miri) { 60 } else { 5 }))
 }
 
 fn bytes(seed: usize, len: usize) -> Vec<u8> {
@@ -227,14 +242,45 @@ fn copying_claims_work_in_zero_copy_mode() {
     }
 }
 
-#[test]
-fn a_receive_arena_holds_the_slots_until_everything_is_gone() {
-    let drops = Arc::new(AtomicUsize::new(0));
-    let memory = TestMemory::new(4 * SLOT, &drops);
-    let base = memory.base().as_ptr() as usize;
+/// Supply caller memory and retain its address for slot identity checks.
+fn receive_arena(drops: &Arc<AtomicUsize>) -> (ZeroCopy, usize) {
+    let memory = TestMemory::new(4 * SLOT, drops);
+    let base = memory.base().as_ptr().addr();
     // SAFETY: the memory lives until its owner is dropped, and is the
     // channel's alone.
     let arena = unsafe { ZeroCopy::new().recv_arena(memory.base(), 4 * SLOT, memory) };
+    (arena, base)
+}
+
+/// A normal reply can land in the requester's original slot up to its payload limit.
+#[test]
+fn ordinary_reply_uses_the_registered_arena_until_it_spans_slots() {
+    let (arena, base) = receive_arena(&Arc::default());
+    let (a, b) = pair_with([arena, ZeroCopy::new()]);
+    for len in [SEGMENT, SEGMENT + 1] {
+        let (ticket, sent) = a.submit_region(0, filled(&a, b"q"), 1, soon()).unwrap();
+        let request = b.serve_lease(soon()).unwrap();
+        assert!(request.in_slot());
+        assert_eq!(&*request, b"q");
+        let payload = bytes(4, len);
+        b.reply(request.request().unwrap(), 0, &payload, soon())
+            .unwrap();
+        let reply = a.wait_lease(ticket, soon()).unwrap();
+        let offset = reply.as_ptr().addr().wrapping_sub(base);
+        assert_eq!(offset < 4 * SLOT, len == SEGMENT);
+        assert_eq!(reply.in_slot(), len == SEGMENT);
+        if reply.in_slot() {
+            assert_eq!(offset % SLOT, HEADER_BYTES);
+        }
+        assert_eq!(&*reply, &payload[..]);
+        a.reclaim(sent, soon()).unwrap();
+    }
+}
+
+#[test]
+fn a_receive_arena_holds_the_slots_until_everything_is_gone() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (arena, base) = receive_arena(&drops);
     let (a, b) = pair_with([ZeroCopy::new(), arena]);
     let payload = bytes(4, 40);
     a.send_region(0, filled(&a, &payload), payload.len(), soon())

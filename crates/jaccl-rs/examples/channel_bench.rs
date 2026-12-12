@@ -1,10 +1,9 @@
-//! Times a [`Channel`] between two hosts, from 64-byte pings to 134 MB
-//! replies: rank 1 serves, replying with as many bytes as each request's
-//! tag asks for, and rank 0 measures.
+//! Compare copied, caller-directed and registered transfers on a two-rank
+//! [`Channel`]. Rank 0 requests and measures. Rank 1 replies.
 //!
-//! ```text
-//! MLX_RANK=0 MLX_IBV_DEVICES=devices.json MLX_JACCL_COORDINATOR=10.0.0.1:12345 \
-//!     cargo run --release --example channel_bench
+//! ```bash
+//! MLX_RANK=0 MLX_IBV_DEVICES=devices.json MLX_JACCL_COORDINATOR="$RANK0_IP:12345" \
+//!     cargo run --release --locked --example channel_bench
 //! ```
 //!
 //! `JACCL_CHANNEL_SLOTS=<rank 0>,<rank 1>` sets each rank's receive slot
@@ -12,23 +11,23 @@
 //! 129 KiB request in 2). Both ranks must agree on it.
 //! `JACCL_CHANNEL_DEPTH` sets the receive slots per rank (default 31, the
 //! most 132 KiB slots Apple's provider accepts posted at once).
-//! `JACCL_CHANNEL_ZERO_COPY=1` on both ranks connects in zero-copy mode,
-//! with receive slots in the benchmark's own memory, and times every
-//! exchange a third way on the same channel: sent from registered memory
-//! and claimed in its receive slot (messages larger than a slot are
-//! copied, as the other ways copy them).
+//! `JACCL_CHANNEL_ZERO_COPY=1` on both ranks adds registered sends and
+//! leased receives. Each rank checks the payload address against its
+//! receive arena and counts in-slot and staged deliveries.
+//! `JACCL_CHANNEL_PAIR=request_bytes,reply_bytes,iters` runs only that
+//! exchange in six rounds with rotating path order.
 
 #![allow(clippy::cast_precision_loss, reason = "rates are only reported")]
 
-use std::alloc::{self, Layout};
-use std::error::Error;
-use std::ptr::NonNull;
+#[path = "support/channel.rs"]
+mod channel;
+
 use std::time::{Duration, Instant};
 use std::{env, hint};
 
-use jaccl_rs::channel::HEADER_BYTES;
-use jaccl_rs::{Channel, ChannelOptions, Config, RdmaBackend, Sent, Ticket, ZeroCopy};
-use librdma_rs::RegisteredBuf;
+use jaccl_rs::{Channel, Config, RdmaBackend, Ticket, ZeroCopy};
+
+use channel::{Held, Result, Slots, registered};
 
 /// The largest reply and request.
 const MAX_REPLY: usize = 134_283_392;
@@ -40,44 +39,33 @@ const MEDIUM_REPLY: usize = 1_049_216;
 const STOP: u64 = u64::MAX;
 /// Tag bit asking for a reply from registered memory.
 const REGION: u64 = 1 << 62;
-
-type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+/// Request a payload check during warm-up.
+const VERIFY: u64 = 1 << 61;
 
 fn main() -> Result {
     let config = Config::from_env()?;
     let rank = config.rank();
-    let slots: Vec<usize> = env::var("JACCL_CHANNEL_SLOTS")
-        .unwrap_or_else(|_| "135168,69632".into())
-        .split(',')
-        .map(str::parse)
-        .collect::<std::result::Result<_, _>>()?;
-    let depth = env::var("JACCL_CHANNEL_DEPTH").map_or(Ok(31), |depth| depth.parse())?;
-    let options = ChannelOptions {
-        max_recv_payload: if rank == 0 { MAX_REPLY } else { MAX_REQUEST },
-        recv_slot_bytes: Some(
-            *slots
-                .get(rank)
-                .ok_or("JACCL_CHANNEL_SLOTS needs two sizes")?,
-        ),
-        recv_slots: depth,
-        inbox: 4,
-        send_slots: 32,
-        max_outstanding: 4,
-    };
+    let limit = if rank == 0 { MAX_REPLY } else { MAX_REQUEST };
+    let (options, slots) = channel::options(rank, limit, [135_168, 69_632], 31)?;
+    let depth = options.recv_slots;
     let backend = &mut RdmaBackend::new()?;
+    let mut arena = Slots::default();
     let channel = if env::var_os("JACCL_CHANNEL_ZERO_COPY").is_some() {
         // The receive slots in this process's own memory.
-        let (ptr, layout) = allocate(options.recv_slots * options.recv_slot_bytes.unwrap_or(0))?;
+        let bytes = depth
+            .checked_mul(slots[rank])
+            .ok_or("receive arena too large")?;
+        let (ptr, memory) = channel::allocate(bytes)?;
+        arena = Slots::new(ptr, slots[rank], bytes);
         // SAFETY: the memory is valid until its owner is dropped, after the
         // registration, and only the channel reaches it.
-        let zero_copy =
-            unsafe { ZeroCopy::new().recv_arena(ptr, layout.size(), Memory { ptr, layout }) };
+        let zero_copy = unsafe { ZeroCopy::new().recv_arena(ptr, bytes, memory) };
         Channel::connect_zero_copy(backend, &config, &options, &zero_copy)?
     } else {
         Channel::connect(backend, &config, &options)?
     };
     if rank == 1 {
-        serve(&channel)?;
+        serve(&channel, &mut arena)?;
     } else {
         println!(
             "slots: rank 0 {} B, rank 1 {} B, {depth} each{}",
@@ -89,69 +77,22 @@ fn main() -> Result {
                 ""
             }
         );
-        measure(&channel)?;
+        measure(&channel, &mut arena)?;
+    }
+    if channel.is_zero_copy() {
+        println!(
+            "rank {rank} region deliveries: {} in slot, {} staged",
+            arena.direct, arena.staged
+        );
     }
     channel.close(Some(Instant::now() + Duration::from_secs(10)))?;
     Ok(())
 }
 
-/// Page-aligned, zeroed heap memory, freed once its registration is gone.
-struct Memory {
-    ptr: NonNull<u8>,
-    layout: Layout,
-}
-
-// SAFETY: plain heap memory, which any thread may free.
-unsafe impl Send for Memory {}
-
-impl Drop for Memory {
-    fn drop(&mut self) {
-        // SAFETY: allocated with this layout by `alloc_zeroed`, freed once.
-        unsafe { alloc::dealloc(self.ptr.as_ptr(), self.layout) };
-    }
-}
-
-/// `len` zeroed, page-aligned bytes.
-fn allocate(len: usize) -> Result<(NonNull<u8>, Layout)> {
-    let layout = Layout::from_size_align(len.max(1), 16 << 10)?;
-    // SAFETY: the layout's size is non-zero.
-    let ptr = NonNull::new(unsafe { alloc::alloc_zeroed(layout) }).ok_or("out of memory")?;
-    Ok((ptr, layout))
-}
-
-/// `len` zeroed bytes registered with `channel`, filled with `fill` after
-/// the header.
-fn registered(channel: &Channel, len: usize, fill: u8) -> Result<RegisteredBuf> {
-    let (ptr, layout) = allocate(HEADER_BYTES + len)?;
-    let memory = Memory { ptr, layout };
-    // SAFETY: the memory is valid until its owner is dropped, after the
-    // registration, and only reached through the buffer.
-    let mut buf = unsafe { Channel::register(&[channel], ptr, layout.size(), memory) }?;
-    buf[HEADER_BYTES..].fill(fill);
-    Ok(buf)
-}
-
-/// A registered buffer, idle or held by a send.
-enum Held {
-    Idle(RegisteredBuf),
-    Sending(Sent),
-}
-
-impl Held {
-    /// The buffer, once no send holds it.
-    fn take(self, channel: &Channel) -> Result<RegisteredBuf> {
-        match self {
-            Self::Idle(buf) => Ok(buf),
-            Self::Sending(sent) => Ok(channel.reclaim(sent, None)?),
-        }
-    }
-}
-
-fn serve(channel: &Channel) -> Result {
+fn serve(channel: &Channel, arena: &mut Slots) -> Result {
     let mut request = vec![0; MAX_REQUEST];
     let reply = vec![7; MAX_REPLY];
-    // Answered from registered memory when asked to; reclaimed lazily, as
-    // the next such reply needs it.
+    // Reclaim the registered buffer on the next registered reply.
     let mut region = if channel.is_zero_copy() {
         Some(Held::Idle(registered(channel, MAX_REPLY, 7)?))
     } else {
@@ -164,12 +105,17 @@ fn serve(channel: &Channel) -> Result {
                 return Ok(());
             }
             let id = incoming.request().ok_or("a request")?;
-            let len = usize::try_from(incoming.tag() & !REGION)?;
+            let len = usize::try_from(incoming.tag() & !(REGION | VERIFY))?;
+            if incoming.tag() & VERIFY != 0 && !incoming.iter().all(|&b| b == 1) {
+                return Err("incorrect request".into());
+            }
             if incoming.tag() & REGION == 0 {
                 request[..incoming.len()].copy_from_slice(&incoming);
+                hint::black_box(&request[..incoming.len()]);
                 drop(incoming);
                 channel.reply(id, 0, &reply[..len], None)?;
             } else {
+                arena.observe(&incoming)?;
                 drop(incoming);
                 let buf = region.take().ok_or("no reply buffer")?.take(channel)?;
                 region = Some(Held::Sending(channel.reply_region(id, 0, buf, len, None)?));
@@ -180,7 +126,10 @@ fn serve(channel: &Channel) -> Result {
         if incoming.tag == STOP {
             return Ok(());
         }
-        let len = usize::try_from(incoming.tag)?;
+        if incoming.tag & VERIFY != 0 && !request[..incoming.len].iter().all(|&b| b == 1) {
+            return Err("incorrect request".into());
+        }
+        let len = usize::try_from(incoming.tag & !VERIFY)?;
         let id = incoming.request.ok_or("a request")?;
         channel.reply(id, 0, &reply[..len], None)?;
     }
@@ -211,6 +160,10 @@ impl Path {
 /// Rank 0's buffers.
 struct Client<'a> {
     channel: &'a Channel,
+    /// Receive slot checks for registered replies.
+    arena: &'a mut Slots,
+    /// Validate both payloads during the first warm-up of each series.
+    verify: bool,
     payload: Vec<u8>,
     out: Vec<u8>,
     /// Registered request buffers (zero-copy mode), one per exchange in
@@ -222,7 +175,7 @@ impl Client<'_> {
     /// Submits a `request`-byte request for a `reply`-byte answer, on
     /// `path`; with [`Path::Region`], from request buffer `slot`.
     fn submit(&mut self, request: usize, reply: usize, path: Path, slot: usize) -> Result<Ticket> {
-        let tag = u64::try_from(reply)?;
+        let tag = u64::try_from(reply)? | if self.verify { VERIFY } else { 0 };
         let channel = self.channel;
         Ok(match path {
             Path::Copied => channel.submit(tag, &self.payload[..request], None)?,
@@ -253,11 +206,22 @@ impl Client<'_> {
 
     /// Claims `ticket`'s reply; returns its length.
     fn claim(&mut self, ticket: Ticket, path: Path) -> Result<usize> {
-        Ok(match path {
+        let len = match path {
             Path::Copied => self.channel.wait(ticket, &mut self.out, None)?.len,
             Path::Into => self.channel.wait(ticket, &mut [], None)?.len,
-            Path::Region => self.channel.wait_lease(ticket, None)?.len(),
-        })
+            Path::Region => {
+                let lease = self.channel.wait_lease(ticket, None)?;
+                self.arena.observe(&lease)?;
+                if self.verify && !lease.iter().all(|&b| b == 7) {
+                    return Err("incorrect registered reply".into());
+                }
+                return Ok(lease.len());
+            }
+        };
+        if self.verify && !self.out[..len].iter().all(|&b| b == 7) {
+            return Err("incorrect reply".into());
+        }
+        Ok(len)
     }
 
     /// One exchange, timed.
@@ -281,6 +245,7 @@ impl Client<'_> {
     ) -> Result {
         let mut samples = Vec::with_capacity(iters);
         for i in 0..iters + 5 {
+            self.verify = i == 0;
             let time = self.exchange(request, reply, path)?;
             if i >= 5 {
                 samples.push(time);
@@ -290,10 +255,9 @@ impl Client<'_> {
         Ok(())
     }
 
-    /// Two medium exchanges in flight: each round claims one's reply,
-    /// "computes" for `compute`, and submits it again, as a pipeline
-    /// overlapping transfers with work would. With [`Path::Into`], each
-    /// reply lands in its own destination.
+    /// Keep two exchanges in flight with a simulated compute interval
+    /// between each claim and resubmission. Each [`Path::Into`] request
+    /// has a separate reply destination.
     fn pipelined(&mut self, compute: Duration, rounds: usize, path: Path) -> Result {
         let mut dests = [vec![0_u8; MEDIUM_REPLY], vec![0_u8; MEDIUM_REPLY]];
         // Declared after the buffers: dropped (detaching) before them.
@@ -389,7 +353,7 @@ impl Drop for Detach<'_> {
     }
 }
 
-fn measure(channel: &Channel) -> Result {
+fn measure(channel: &Channel, arena: &mut Slots) -> Result {
     let regions = if channel.is_zero_copy() {
         [
             Some(Held::Idle(registered(channel, MAX_REQUEST, 1)?)),
@@ -400,6 +364,8 @@ fn measure(channel: &Channel) -> Result {
     };
     let mut client = Client {
         channel,
+        arena,
+        verify: false,
         payload: vec![1; MAX_REQUEST],
         out: vec![0; MAX_REPLY],
         regions,
@@ -409,10 +375,30 @@ fn measure(channel: &Channel) -> Result {
     } else {
         &[Path::Copied, Path::Into]
     };
+    if let Some([request, reply, iters]) = channel::sizes("JACCL_CHANNEL_PAIR")? {
+        if request > MAX_REQUEST || reply > MAX_REPLY || iters == 0 {
+            return Err("invalid size or iteration count".into());
+        }
+        let mut order = paths.to_vec();
+        for round in 0..6 {
+            for &path in &order {
+                client.sequential(
+                    &format!("round {round} {request}/{reply}"),
+                    (request, reply),
+                    iters,
+                    path,
+                )?;
+            }
+            order.reverse();
+            if round % 2 == 1 {
+                order.rotate_left(1);
+            }
+        }
+        channel.send(STOP, &[], None)?;
+        return Ok(());
+    }
     for &path in paths {
         client.sequential("ping 64 B / 64 B", (64, 64), 2000, path)?;
-        // A row of activations out, the experts' outputs for it back, as in
-        // a model split over two hosts.
         client.sequential("8 KiB / 36 KiB", (8192, 36_864), 2000, path)?;
         client.sequential(
             "129 KiB / 1 MiB",

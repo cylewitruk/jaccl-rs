@@ -10,8 +10,8 @@
 //! with optional identities and a cancellable [`SetupContext`](crate::SetupContext).
 //! By default each channel has its own failure domain: a fault on one
 //! doesn't touch another. Channels that join a [`FailureDomain`] share
-//! their fate. Each uses one queue pair, and Apple's provider allows 3 per
-//! process (shared with any group).
+//! their fate. Each channel uses one queue pair. Channels and groups share
+//! the provider's queue-pair limit.
 //!
 //! Each rank posts a ring of equal receive slots and announces their size
 //! and its largest message at setup. A message travels as one or more

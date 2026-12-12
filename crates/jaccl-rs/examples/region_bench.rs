@@ -1,10 +1,9 @@
-//! The hardware facts behind `docs/registered-regions.md`, on raw verbs:
-//! sends from, and receives into, caller-owned registered memory between
-//! two hosts, with no staging copies. Each result is one JSON line.
+//! Measure two-host RDMA transfers between caller-owned registered buffers.
+//! Each result is one JSON line. See `docs/registered-regions.md`.
 //!
-//! ```text
-//! JACCL_RANK=0 JACCL_IBV_DEVICES=devices.json JACCL_COORDINATOR=10.0.0.1:12345 \
-//!     cargo run --release --example region_bench
+//! ```bash
+//! JACCL_RANK=0 JACCL_IBV_DEVICES=devices.json JACCL_COORDINATOR="$RANK0_IP:12345" \
+//!     cargo run --release --locked --example region_bench
 //! ```
 //!
 //! Run rank 1 on the other Mac with `JACCL_RANK=1` and the same device file,

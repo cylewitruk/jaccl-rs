@@ -32,10 +32,10 @@ use crate::wire::SizeClasses;
 /// - with an [abort channel](Config::with_abort_channel), aborting every
 ///   rank when one rank faults or exits.
 ///
-/// A failed, timed-out or aborted call poisons the group: every later call
-/// fails with the same error ([`check`](Self::check)). A collective is
-/// never resumed; drop the group and form a new one. Calls return only once
-/// no thread of theirs touches the caller's buffers.
+/// A transfer failure, timeout or abort stops the group. Use [`check`](Self::check)
+/// to query its state. Drop a stopped group and form a new one. Arguments
+/// rejected before posting leave the group unchanged. Calls return only
+/// once all workers have finished accessing the caller's buffers.
 pub struct Group<L: Link = RdmaLink> {
     topology: Topology<L>,
     failure: Arc<Failure>,

@@ -33,6 +33,18 @@ pub fn split_mut<T>(mut slice: &mut [T], lens: impl IntoIterator<Item = usize>) 
         .collect()
 }
 
+/// Poison the group promptly on panic so the other wires can stop polling.
+fn guarded(failure: &Failure, run: impl FnOnce() -> Result<()>) -> Outcome {
+    panic::catch_unwind(AssertUnwindSafe(run))
+        .inspect_err(|_| failure.abort("a wire's thread panicked"))
+}
+
+/// Dispatch directly on the first wire without constructing a job list.
+pub fn single(failure: &Failure, run: impl FnOnce() -> Result<()>) -> Result<()> {
+    failure.check()?;
+    guarded(failure, run).unwrap_or_else(|payload| panic::resume_unwind(payload))
+}
+
 /// A wire's job, erased to `'static` for a worker; see [`Workers::dispatch`].
 type Task = Box<dyn FnOnce() -> Outcome + Send>;
 
@@ -88,10 +100,7 @@ impl Workers {
         failure: &Failure,
         run: impl Fn(J) -> Result<()> + Sync,
     ) -> Result<()> {
-        let guarded = |job| {
-            panic::catch_unwind(AssertUnwindSafe(|| run(job)))
-                .inspect_err(|_| failure.abort("a wire's thread panicked"))
-        };
+        let guarded = |job| guarded(failure, || run(job));
         let guarded = &guarded;
         let Some(last) = jobs.pop() else {
             return Ok(());

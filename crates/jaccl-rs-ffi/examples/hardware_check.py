@@ -1,13 +1,10 @@
 """Hardware check of libjaccl_rs_ffi through ctypes, and a reference binding.
 
-Both ranks run the same scenarios in order, each on a fresh group with the
-abort channel, at ports after <base port> on rank 0's Thunderbolt address
-(172.31.251.1 here; edit `init` for yours). Scenarios: basic (all-gathers and
-latency), abort, timeout, busy, recreate, death (rank 1 exits; run it alone)
-and coexist (beside MLX's own JACCL group; set MLX_RANK, MLX_IBV_DEVICES and
-MLX_JACCL_COORDINATOR on another port, with mlx and numpy installed).
+Run the same scenarios in order on both ranks. Each group or channel uses
+the next port above the base port on rank 0. Run death separately because
+rank 1 exits. For coexist, configure MLX on a separate port.
 
-usage: python hardware_check.py <rank> <devices.json> <dylib> <base port> <scenario...>
+usage: python hardware_check.py <rank> <devices.json> <dylib> <rank0-ip:base-port> <scenario...>
 """
 
 import ctypes
@@ -16,11 +13,12 @@ import statistics
 import sys
 import threading
 import time
+from pathlib import Path
 
 rank = int(sys.argv[1])
-devices = open(sys.argv[2], "rb").read()
+devices = Path(sys.argv[2]).read_bytes()
 lib = ctypes.CDLL(sys.argv[3])
-base_port = int(sys.argv[4])
+host, base_port = sys.argv[4].rsplit(":", 1)
 scenarios = sys.argv[5:]
 
 G = ctypes.c_void_p
@@ -75,7 +73,7 @@ lib.jaccl_rs_channel_check.argtypes = [C]
 lib.jaccl_rs_channel_abort_handle_new.argtypes = [C]
 lib.jaccl_rs_channel_abort_handle_new.restype = ctypes.c_void_p
 lib.jaccl_rs_channel_free.argtypes = [C]
-port = base_port
+port = int(base_port)
 
 
 def say(*args):
@@ -86,7 +84,7 @@ def init():
     global port
     port += 1
     group = G()
-    status = lib.jaccl_rs_init(rank, devices, f"172.31.251.1:{port}".encode(), ABORT_CHANNEL,
+    status = lib.jaccl_rs_init(rank, devices, f"{host}:{port}".encode(), ABORT_CHANNEL,
                                30_000_000_000, ctypes.byref(group))
     if status != OK:
         raise SystemExit(f"init failed: {NAMES.get(status)} {lib.jaccl_rs_last_error().decode()}")
@@ -108,7 +106,7 @@ def all_gather(group, payload, timeout_ns=-1):
 
 
 def recv(group, n, src, timeout_ns=-1):
-    out, out_c = buf(n)
+    _out, out_c = buf(n)
     return lib.jaccl_rs_recv(group, ctypes.addressof(out_c), n, src, timeout_ns)
 
 
@@ -134,7 +132,7 @@ def basic():
             say("MISMATCH: the gathered bytes differ from both ranks' payloads")
             sys.exit(1)
     for n in [64, 16_384, 81_920]:
-        src, src_c = buf(n, rank)
+        _src, src_c = buf(n, rank)
         out, out_c = buf(2 * n)
         times = []
         for _ in range(2000 if n < 1000 else 500):
@@ -229,7 +227,7 @@ def coexist():
 
     mlx_gather(10)
     group = init()
-    status, out = all_gather(group, bytes([rank]) * 4096)
+    status, _ = all_gather(group, bytes([rank]) * 4096)
     expect("jaccl-rs all_gather beside MLX", status, OK)
     mlx_gather(20)
     handle = lib.jaccl_rs_abort_handle_new(group)
@@ -254,7 +252,7 @@ def open_channel():
     options = ChannelOptions(size=ctypes.sizeof(ChannelOptions),
                              max_recv_payload=REPLY if rank == 0 else REQUEST)
     channel = C()
-    status = lib.jaccl_rs_channel_open(rank, devices, f"172.31.251.1:{port}".encode(),
+    status = lib.jaccl_rs_channel_open(rank, devices, f"{host}:{port}".encode(),
                                        ctypes.byref(options), 30_000_000_000, ctypes.byref(channel))
     if status != OK:
         raise SystemExit(f"channel open failed: {NAMES.get(status)} {lib.jaccl_rs_last_error().decode()}")
@@ -342,13 +340,14 @@ def channel_abort():
     buf = ctypes.create_string_buffer(REPLY)
     if rank == 0:
         status, ticket = submit(channel, 0, b"no reply")
+        expect("submit before peer abort", status, OK)
         start = time.monotonic()
         expect("recv woken by the peer's abort", claim(channel, ticket, buf)[0], ABORTED)
         say(f"  after {time.monotonic() - start:.3f}s: {lib.jaccl_rs_last_error().decode()}")
     else:
         serve(channel, buf)
         handle = lib.jaccl_rs_channel_abort_handle_new(channel)
-        timer = threading.Timer(0.2, lambda: lib.jaccl_rs_abort(handle, b"pro gave up"))
+        timer = threading.Timer(0.2, lambda: lib.jaccl_rs_abort(handle, b"rank 1 aborted"))
         timer.start()
         timer.join()
         lib.jaccl_rs_abort_handle_free(handle)
@@ -361,6 +360,7 @@ def channel_close():
     buf = ctypes.create_string_buffer(REPLY)
     if rank == 0:
         status, ticket = submit(channel, 0, b"no reply")
+        expect("submit before peer close", status, OK)
         expect("recv when the peer closes", claim(channel, ticket, buf)[0], CLOSED)
     else:
         serve(channel, buf)

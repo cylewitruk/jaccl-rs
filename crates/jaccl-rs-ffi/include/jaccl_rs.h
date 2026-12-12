@@ -7,10 +7,10 @@
  * jaccl_rs_check and the abort-handle functions may be called from any
  * thread at any time.
  *
- * Faults: a call that fails, times out or is aborted poisons its group.
- * Every later call returns the same status. A collective is never resumed:
- * free the group and create a new one, and free the old group first,
- * because Apple's provider allows few queue pairs per process.
+ * JACCL_RS_ERR_INVALID and JACCL_RS_ERR_BUSY leave the group unchanged.
+ * A transfer fault, timeout or abort stops the group. A caught panic
+ * returns JACCL_RS_ERR_INTERNAL and aborts the group. Use jaccl_rs_check
+ * to query the group state. Free a stopped group before creating another.
  *
  * Buffers: the caller owns every buffer and keeps it valid for the duration
  * of the call. Input may be shared with other calls but must not change;
@@ -166,8 +166,8 @@ const char *jaccl_rs_last_error(void);
  * version 2 rejects a version 1 peer at setup). A channel uses one queue
  * pair, protection domain and completion queue, plus its control
  * connection for credit, aborts and closing (always on) and a driver
- * thread. Apple's provider allows 3 queue pairs per process, shared with
- * any group, so one process reaches at most 3 peers.
+ * thread. Channels and groups share the provider's queue-pair limit.
+ * The tested provider allowed three queue pairs per process.
  *
  * Unlike groups, channels are thread-safe: one thread may wait for a reply
  * while another submits or serves. timeout_ns 0 never waits for credit or
