@@ -1,5 +1,6 @@
 //! The real transport: JACCL connections on `librdma-rs`.
 
+use core::num::NonZeroUsize;
 use core::ptr::NonNull;
 
 use librdma_rs::{
@@ -39,6 +40,11 @@ impl RdmaBackend {
     }
 }
 
+/// A zero queue depth gives no usable information about the grant.
+fn frame_grant(depth: u32) -> Option<NonZeroUsize> {
+    NonZeroUsize::new(usize::try_from(depth).ok()?.min(MAX_POSTED_FRAMES))
+}
+
 impl Backend for RdmaBackend {
     type Link = RdmaLink;
 
@@ -56,22 +62,9 @@ impl Backend for RdmaBackend {
         let pd = ctx.alloc_pd()?;
         let cq = ctx.create_cq(CQ_ENTRIES)?;
         let qp = pd.create_qp(&cq, &cq, &wire::qp_config())?;
-        // The frames the provider granted (1,023 for JACCL's 32 requests).
-        // Without a usable answer (a failed query, a zero), only the 32
-        // asked for are assumed: channels then refuse larger rings, and
-        // groups, which never use it, are unaffected.
-        let frames = |granted: u32, asked: u32| match usize::try_from(granted) {
-            Ok(granted) if granted > 0 => granted.min(MAX_POSTED_FRAMES),
-            _ => asked as usize,
-        };
-        let frames =
-            qp.capabilities()
-                .map_or((MAX_SEND_WR as usize, MAX_RECV_WR as usize), |cap| {
-                    (
-                        frames(cap.max_send_wr, MAX_SEND_WR),
-                        frames(cap.max_recv_wr, MAX_RECV_WR),
-                    )
-                });
+        let frames = qp.capabilities().map_or((None, None), |cap| {
+            (frame_grant(cap.max_send_wr), frame_grant(cap.max_recv_wr))
+        });
         Ok(RdmaLink {
             ctx,
             pd,
@@ -91,8 +84,8 @@ pub struct RdmaLink {
     cq: CompletionQueue,
     qp: QueuePair,
     sgid_index: u8,
-    /// The frames each queue takes posted at once.
-    frames: (usize, usize),
+    /// Reported frame grants (send, receive), absent for failed queries or zeros.
+    frames: (Option<NonZeroUsize>, Option<NonZeroUsize>),
 }
 
 impl Link for RdmaLink {
@@ -142,7 +135,19 @@ impl Link for RdmaLink {
     }
 
     fn posted_frames(&self) -> (usize, usize) {
-        self.frames
+        // Without a usable grant assume only the requested queue depth.
+        (
+            self.frames
+                .0
+                .map_or(MAX_SEND_WR as usize, NonZeroUsize::get),
+            self.frames
+                .1
+                .map_or(MAX_RECV_WR as usize, NonZeroUsize::get),
+        )
+    }
+
+    fn assumed_frame_limits(&self) -> (bool, bool) {
+        (self.frames.0.is_none(), self.frames.1.is_none())
     }
 
     fn freeze(buf: RegisteredBuf) -> FrozenBuf {
@@ -283,5 +288,18 @@ impl Link for RdmaLink {
             Some((_, reason)) => Err(Error::Transfer(reason)),
             None => Ok(n),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a usable provider depth counts as an explicit grant.
+    #[test]
+    fn frame_grants_preserve_the_requested_depth_and_cap_large_queues() {
+        assert_eq!(frame_grant(0), None);
+        assert_eq!(frame_grant(32), NonZeroUsize::new(32));
+        assert_eq!(frame_grant(u32::MAX), NonZeroUsize::new(MAX_POSTED_FRAMES));
     }
 }

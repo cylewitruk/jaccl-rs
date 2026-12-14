@@ -13,7 +13,7 @@ use bytemuck::Pod;
 use crate::cancel::Failure;
 use crate::element::Element;
 use crate::error::{Error, Result};
-use crate::wire::{Destination, MAX_POSTED_FRAMES, WorkId, WorkKind};
+use crate::wire::{Destination, FRAME_SIZE, MAX_POSTED_FRAMES, SizeClasses, WorkId, WorkKind};
 
 /// One JACCL connection: a UC queue pair whose sends and receives complete
 /// on one completion queue.
@@ -75,11 +75,16 @@ pub trait Link: Send + Sized {
     fn freeze(buf: Self::Buf) -> Self::Frozen;
     /// Recovers the buffer once no send holds it.
     fn try_thaw(frozen: Self::Frozen) -> Result<Self::Buf, Self::Frozen>;
-    /// The 4 KiB frames each queue (send, receive) takes posted at once, as
-    /// the provider granted them, at most [`MAX_POSTED_FRAMES`]: Apple's
-    /// provider sizes its queues in frames, not requests (TN3205).
+    /// Maximum 4 KiB frames posted at once per queue (send, receive),
+    /// capped at [`MAX_POSTED_FRAMES`]. Apple's provider sizes its queues
+    /// in frames (TN3205).
     fn posted_frames(&self) -> (usize, usize) {
         (MAX_POSTED_FRAMES, MAX_POSTED_FRAMES)
+    }
+    /// Which [`posted_frames`](Self::posted_frames) limits (send, receive)
+    /// are estimates because a provider grant was unavailable.
+    fn assumed_frame_limits(&self) -> (bool, bool) {
+        (false, false)
     }
 
     /// This end's address, to send to the peer.
@@ -146,6 +151,24 @@ pub struct Conn<L> {
 }
 
 impl<L: Link> Conn<L> {
+    /// Add the collective's resource requirements to provider failures only.
+    pub fn open(
+        backend: &mut impl Backend<Link = L>,
+        device: &str,
+        failure: &Arc<Failure>,
+        requirements: impl FnOnce() -> String,
+    ) -> Result<Self> {
+        let link = backend.open(device).map_err(|source| match source {
+            Error::Rdma(_) | Error::Transfer(_) => Error::CollectiveSetup {
+                device: device.into(),
+                requirements: requirements(),
+                source: Box::new(source),
+            },
+            other => other,
+        })?;
+        Ok(Self::new(link, Arc::clone(failure)))
+    }
+
     /// Wraps `link`, reporting to `failure`.
     pub fn new(link: L, failure: Arc<Failure>) -> Self {
         let now = Instant::now();
@@ -240,9 +263,21 @@ impl<L: Link> Conn<L> {
     }
 }
 
+/// Keep the same slot indices in both modes, registering only active classes.
+pub fn alloc_slot<L: Link>(
+    classes: SizeClasses,
+    class: usize,
+    links: &[&L],
+) -> Result<Option<L::Buf>> {
+    if class != 0 && classes == SizeClasses::FrameOnly {
+        return Ok(None);
+    }
+    L::alloc(links, FRAME_SIZE << class).map(Some)
+}
+
 /// Ownership state of one staging buffer.
 enum Slot<L: Link> {
-    /// Not allocated (JACCL allocates but never uses these).
+    /// Unused slot in the wire layout or an inactive size class.
     Unused,
     /// Owned and accessible.
     Idle(L::Buf),
@@ -475,17 +510,12 @@ mod tests {
         (Conn::new(a, Arc::default()), b)
     }
 
-    /// Polls `conn` until it has nothing, `polls` times, for at least `stall`.
-    fn stall(conn: &mut Conn<FakeLink>, polls: u64, stall: Duration) {
-        let begun = Instant::now();
-        let mut done = 0;
-        while done < polls || begun.elapsed() < stall {
+    /// The stall timer starts at the first check, after the initial empty polls.
+    fn stall(conn: &mut Conn<FakeLink>) {
+        for _ in 0..STALL_CHECK_POLLS {
             assert_eq!(conn.poll(4, |_, _| {}).unwrap(), 0);
-            done += 1;
-            if done >= polls {
-                thread::sleep(Duration::from_millis(1));
-            }
         }
+        thread::sleep(STALL_WAKE_QUERY);
     }
 
     /// Sends a frame from `from` that `conn` has a receive posted for, and polls `conn` until it arrives.
@@ -565,7 +595,7 @@ mod tests {
         let (mut conn, mut peer) = connected(&fabric);
         let recv = FakeLink::alloc(&[conn.link()], FRAME).unwrap();
         conn.post_recv(recv, 1).unwrap();
-        stall(&mut conn, STALL_CHECK_POLLS, STALL_WAKE_QUERY * 2);
+        stall(&mut conn);
         let checks = fabric.steps(Stage::Check);
         // The completion that ends the stall goes to the caller with no query in its way.
         assert_eq!(arrive(&mut conn, &mut peer).unwrap(), 1);
@@ -583,7 +613,7 @@ mod tests {
         let (mut conn, mut peer) = connected(&fabric);
         let recv = FakeLink::alloc(&[conn.link()], FRAME).unwrap();
         conn.post_recv(recv, 1).unwrap();
-        stall(&mut conn, STALL_CHECK_POLLS, STALL_WAKE_QUERY * 2);
+        stall(&mut conn);
         fabric.fail_next(Stage::Check);
         assert_eq!(arrive(&mut conn, &mut peer).unwrap(), 1);
         assert!(conn.poll(4, |_, _| {}).is_err());

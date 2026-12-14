@@ -86,7 +86,7 @@ impl Fail {
 /// The status for `error`: a setup step's error by what failed in it.
 fn status_of(error: &Error) -> i32 {
     match error {
-        Error::Setup { source, .. } => status_of(source),
+        Error::Setup { source, .. } | Error::CollectiveSetup { source, .. } => status_of(source),
         Error::Config(_) | Error::InvalidArgument(_) => status::INVALID,
         Error::TimedOut(_) => status::TIMEOUT,
         Error::Aborted(_) => status::ABORTED,

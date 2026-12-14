@@ -54,6 +54,16 @@ pub enum Error {
     /// Its channels were faulted, so its peers' channels fault in turn.
     #[error("the channel set's outcome is unknown: {0}")]
     OutcomeUnknown(String),
+    /// Opening a provider link failed during collective setup.
+    #[error("collective setup: open on {device} ({requirements}): {source}")]
+    CollectiveSetup {
+        /// The local RDMA device.
+        device: String,
+        /// The requested topology and its per-rank queue-pair budget.
+        requirements: String,
+        /// The provider error.
+        source: Box<Error>,
+    },
     /// A channel setup step on the RDMA provider failed.
     #[error("channel setup: {step} on {device} (to {peer}): {source}")]
     Setup {

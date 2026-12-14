@@ -50,6 +50,22 @@ fn pair_on(
 fn a_request_and_its_reply_through_the_abi() {
     let (max, pro) = pair();
     let (max, pro) = (Arc::as_ptr(&max), Arc::as_ptr(&pro));
+    let mut buf = [0_u8; 64];
+    let (mut len, mut tag, mut request_id) = (0, 0, 0);
+    // SAFETY: live handles and writable output buffers for each call.
+    let mut serve_request = |timeout| unsafe {
+        serve(
+            pro,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            timeout,
+            &raw mut len,
+            &raw mut tag,
+            &raw mut request_id,
+        )
+    };
+    assert_eq!(serve_request(0), status::WOULD_BLOCK);
+
     let request = b"request";
     let mut ticket = 0;
     // SAFETY: (here and below) live handles, and buffers and out-pointers
@@ -57,20 +73,7 @@ fn a_request_and_its_reply_through_the_abi() {
     let status = unsafe { submit(max, 7, request.as_ptr().cast(), 7, 0, &raw mut ticket) };
     assert_eq!(status, status::OK);
 
-    let mut buf = [0_u8; 64];
-    let (mut len, mut tag, mut request_id) = (0, 0, 0);
-    // SAFETY: as above.
-    let served = unsafe {
-        serve(
-            pro,
-            buf.as_mut_ptr().cast(),
-            64,
-            SECOND,
-            &raw mut len,
-            &raw mut tag,
-            &raw mut request_id,
-        )
-    };
+    let served = serve_request(SECOND);
     assert_eq!(
         (served, len, tag, &buf[..len]),
         (status::OK, 7, 7, &request[..])

@@ -1,6 +1,7 @@
 //! Collectives across in-process ranks on fake links.
 
 use std::net::TcpListener;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,9 +11,9 @@ use proptest::prelude::*;
 use crate::config::Config;
 use crate::element::{Bool, Element, ReduceOp};
 use crate::error::Error;
-use crate::fake::{Fabric, FakeLink, NEXT_RECV, local_all_gathers};
+use crate::fake::{Fabric, FakeLink, NEXT_RECV, Stage, local_all_gathers};
 use crate::group::Group;
-use crate::link::{Link as _, Pool};
+use crate::link::{Backend, Link as _, Pool};
 use crate::side_channel::{AllGather, SideChannel, TcpAllGather};
 use crate::wire::SizeClasses;
 
@@ -71,21 +72,21 @@ impl Topology {
         f: impl Fn(usize, &mut Group<FakeLink>) -> T + Send + Sync + 'static,
     ) -> Vec<T> {
         let gathers = local_all_gathers(self.size);
-        self.run_with(gathers, f)
+        self.run_with(&Arc::new(Fabric::default()), gathers, f)
     }
 
     fn run_with<T: Send + 'static, A: AllGather + 'static>(
         self,
+        fabric: &Arc<Fabric>,
         gathers: Vec<A>,
         f: impl Fn(usize, &mut Group<FakeLink>) -> T + Send + Sync + 'static,
     ) -> Vec<T> {
-        let fabric = Arc::new(Fabric::default());
         let f = Arc::new(f);
         let handles: Vec<_> = gathers
             .into_iter()
             .enumerate()
             .map(|(rank, gather)| {
-                let (fabric, f) = (Arc::clone(&fabric), Arc::clone(&f));
+                let (fabric, f) = (Arc::clone(fabric), Arc::clone(&f));
                 thread::spawn(move || {
                     let channel = SideChannel::new(self.size, gather);
                     let mut group = Group::new(
@@ -411,19 +412,43 @@ fn ring_send_needs_a_neighbour() {
     });
 }
 
+/// Count both allocations and per-link registrations for each size policy.
+#[test]
+fn only_active_classes_register_staging_buffers() {
+    // Per class and wire, a three-rank mesh shares two sends across both
+    // peers. Its other twelve buffers each belong to a single peer.
+    for (shape, buffers, registrations) in [(mesh(3, 1), 14, 16), (ring(2, 1), 8, 8)] {
+        for (classes, active) in [(SizeClasses::FrameOnly, 1), (SizeClasses::Enabled, 8)] {
+            let fabric = Arc::new(Fabric::default());
+            let topology = Topology { classes, ..shape };
+            topology.run_with(&fabric, local_all_gathers(shape.size), |_, _| ());
+            assert_eq!(fabric.steps(Stage::Alloc), shape.size * active * buffers);
+            assert_eq!(
+                fabric.alloc_registrations.load(Ordering::Relaxed),
+                shape.size * active * registrations
+            );
+        }
+    }
+}
+
 #[test]
 fn frame_only_size_classes() {
-    let topology = Topology {
+    let pair = Topology {
         classes: SizeClasses::FrameOnly,
         ..mesh(2, 1)
     };
-    check_all_gather(topology, 50_000);
-    check_all_reduce(topology, 3000, ReduceOp::Sum, true);
-    let topology = Topology {
-        classes: SizeClasses::FrameOnly,
-        ..ring(3, 1)
-    };
-    check_all_reduce(topology, 30_000, ReduceOp::Sum, false);
+    check_all_gather(pair, 50_000);
+    check_all_reduce(pair, 3000, ReduceOp::Sum, true);
+    for shape in [mesh(3, 1), ring(3, 1)] {
+        let topology = Topology {
+            classes: SizeClasses::FrameOnly,
+            ..shape
+        };
+        check_all_gather(topology, 50_000);
+        check_all_reduce(topology, 30_000, ReduceOp::Sum, false);
+        check_sum_scatter(topology, 3001);
+        check_send_recv(topology, 20_001);
+    }
 }
 
 fn float_input(rank: usize, len: usize) -> Vec<f32> {
@@ -509,7 +534,7 @@ fn setup_over_tcp() {
         .collect();
     let mut gathers = vec![TcpAllGather::serve(&listener, size).unwrap()];
     gathers.extend(others.into_iter().map(|handle| handle.join().unwrap()));
-    let results = mesh(size, 1).run_with(gathers, |rank, group| {
+    let results = mesh(size, 1).run_with(&Arc::new(Fabric::default()), gathers, |rank, group| {
         let mut out = vec![0; 3 * 5];
         group.all_gather(&pattern(rank, 5), &mut out).unwrap();
         out
@@ -553,6 +578,52 @@ fn staging_sends_booleans_as_zero_or_one() {
     pool.stage(id, &[Bool(0), Bool(1), Bool(2), Bool(255)])
         .unwrap();
     assert_eq!(pool.view::<u8>(id, 4).unwrap(), [0, 1, 1, 1]);
+}
+
+/// A provider failure retains its cause and reports the full topology.
+#[test]
+fn fourth_link_failure_reports_collective_requirements() {
+    /// Simulate a provider with space for three live queue pairs.
+    struct Limited(Arc<Fabric>);
+
+    impl Backend for Limited {
+        type Link = FakeLink;
+
+        fn open(&mut self, device: &str) -> crate::Result<FakeLink> {
+            if self.0.live_links() == 3 {
+                self.0.fail_next(Stage::Open);
+            }
+            self.0.backend().open(device)
+        }
+    }
+
+    for (shape, name) in [(mesh(3, 2), "mesh"), (ring(2, 2), "ring")] {
+        let fabric = Arc::new(Fabric::default());
+        let side = SideChannel::new(shape.size, |_: &[u8], _: &mut [u8]| unreachable!());
+        let result = Group::new(
+            &mut Limited(Arc::clone(&fabric)),
+            &shape.config(0),
+            side,
+            shape.classes,
+        );
+        let Err(err) = result else {
+            panic!("the fourth link should fail");
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!(
+                "{name}, {} ranks, 2 wires, 4 queue pairs per rank",
+                shape.size
+            )),
+            "{message}"
+        );
+        let Error::CollectiveSetup { source, .. } = err else {
+            panic!("{message}")
+        };
+        std::assert_matches!(*source, Error::Transfer(reason) if reason.contains("Open"));
+        assert_eq!(fabric.steps(Stage::Open), 4);
+        assert_eq!(fabric.live_links(), 0);
+    }
 }
 
 #[test]

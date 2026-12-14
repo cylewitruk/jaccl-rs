@@ -132,9 +132,35 @@ struct Partial<L: Link> {
     tag: u64,
     reply_to: u64,
     len: usize,
+    /// Empty while received segments form a prefix. A gap requires an
+    /// explicit record for duplicate detection and destination detachment.
     got: Vec<bool>,
     missing: usize,
     target: Target<L>,
+}
+
+impl<L: Link> Partial<L> {
+    /// Whether this segment has already been written to the target.
+    fn received(&self, index: usize, segments: usize) -> bool {
+        if self.got.is_empty() {
+            index < segments - self.missing
+        } else {
+            self.got[index]
+        }
+    }
+
+    /// Record a new segment, expanding the prefix only on the first gap.
+    fn record(&mut self, index: usize, segments: usize) {
+        let prefix = segments - self.missing;
+        if self.got.is_empty() && index != prefix {
+            self.got.resize(segments, false);
+            self.got[..prefix].fill(true);
+        }
+        if !self.got.is_empty() {
+            self.got[index] = true;
+        }
+        self.missing -= 1;
+    }
 }
 
 /// A message being sent.
@@ -428,14 +454,12 @@ impl<L: Link> State<L> {
             if segments == 1 {
                 self.deliver(header.kind, id, header.tag, header.reply_to, len, target);
             } else {
-                let mut got = vec![false; segments];
-                got[0] = true;
                 let partial = Partial {
                     kind: header.kind,
                     tag: header.tag,
                     reply_to: header.reply_to,
                     len,
-                    got,
+                    got: Vec::new(),
                     missing: segments - 1,
                     target,
                 };
@@ -443,22 +467,17 @@ impl<L: Link> State<L> {
             }
             return Ok(Some(slot));
         }
-        let matches = self.partial.get(&id).is_some_and(|partial| {
+        let Some(partial) = self.partial.get_mut(&id).filter(|partial| {
             partial.kind == header.kind
                 && partial.tag == header.tag
                 && partial.reply_to == header.reply_to
                 && partial.len == len
-                && !partial.got[header.index]
-        });
-        if !matches {
+                && !partial.received(header.index, segments)
+        }) else {
             return Err(self.fault(protocol("a segment that matches no message in progress")));
-        }
-        let Some(partial) = self.partial.get_mut(&id) else {
-            return Ok(Some(slot));
         };
         partial.target.write(at, payload);
-        partial.got[header.index] = true;
-        partial.missing -= 1;
+        partial.record(header.index, segments);
         if partial.missing == 0
             && let Some(partial) = self.partial.remove(&id)
         {
@@ -1010,7 +1029,8 @@ impl<L: Link> State<L> {
                     let mut buf = self.take_buffer(partial.len);
                     // Only what arrived: the rest of the destination may
                     // never have been written.
-                    for (index, _) in partial.got.iter().enumerate().filter(|(_, got)| **got) {
+                    let segments = protocol::segments(partial.len, segment);
+                    for index in (0..segments).filter(|&i| partial.received(i, segments)) {
                         let at = index * segment;
                         let n = protocol::segment_len(partial.len, segment, index);
                         if n > 0 {
@@ -1207,6 +1227,9 @@ fn copy_out<L: Link>(message: &Message<L>, out: Out) -> Result<Received> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(jaccl_bench_alloc)]
+    use allocation_counter as allocations;
+
     use super::super::protocol::Hello;
     use super::*;
     use crate::cancel::Failure;
@@ -1283,11 +1306,35 @@ mod tests {
 
     #[test]
     fn a_repeated_segment_faults() {
-        let (mut state, _) = state();
-        let first = header(Kind::OneWay, 1, 0, 3 * SEGMENT, 0);
-        feed(&mut state, &first, 1).unwrap();
-        feed(&mut state, &header(Kind::OneWay, 1, 0, 3 * SEGMENT, 1), 1).unwrap();
-        faults(&mut state, &header(Kind::OneWay, 1, 0, 3 * SEGMENT, 1));
+        let part = |i| header(Kind::OneWay, 1, 0, 5 * SEGMENT, i);
+        for (next, duplicate) in [(2, 1), (3, 1), (3, 3)] {
+            let (mut state, _) = state();
+            for i in [0, 1, next] {
+                feed(&mut state, &part(i), 1).unwrap();
+            }
+            faults(&mut state, &part(duplicate));
+        }
+    }
+
+    /// Exclude slot allocation and warm up the inbox and buffer pool.
+    #[cfg(jaccl_bench_alloc)]
+    #[test]
+    fn ordered_reassembly_reuses_storage() {
+        let (mut state, peer) = state();
+        let len = 3 * SEGMENT + 1;
+        let mut out = vec![0; len];
+        let mut slot = Some(FakeLink::alloc(&[state.conn.link()], FRAME_SIZE).unwrap());
+        let mut receive = |id| {
+            for index in 0..4 {
+                let part = header(Kind::OneWay, id, 0, len, index);
+                state.received += 1;
+                slot = state.reassemble(&part, slot.take().unwrap()).unwrap();
+            }
+            state.claim_incoming(&peer, Out::of(&mut out)).unwrap();
+        };
+        receive(1);
+        let counts = allocations::measure(|| receive(2));
+        assert_eq!(counts.count_total, 0);
     }
 
     #[test]
@@ -1352,6 +1399,32 @@ mod tests {
         state
             .outstanding
             .insert(5, Reply::Awaiting(Some(Dest { out, explicit })));
+    }
+
+    /// Detach before the first gap and finish in internal storage.
+    #[test]
+    fn detaching_an_ordered_prefix_keeps_later_segments_claimable() {
+        let (mut state, peer) = state();
+        let len = 3 * SEGMENT + 1;
+        let mut dest = vec![0; len];
+        awaiting_into(&mut state, &mut dest, true);
+        let part = |i| header(Kind::Reply, 1, 5, len, i);
+        for i in 0..2 {
+            feed(&mut state, &part(i), 1).unwrap();
+        }
+        assert_eq!(state.partial[&1].got.capacity(), 0);
+        state.detach(Ticket(5)).unwrap();
+        dest.fill(0);
+        for i in [3, 2] {
+            feed(&mut state, &part(i), 2).unwrap();
+        }
+        let mut out = vec![0; len];
+        state
+            .claim_reply(&peer, Ticket(5), Out::of(&mut out), false)
+            .unwrap();
+        assert!(out[..2 * SEGMENT].iter().all(|&b| b == 1));
+        assert!(out[2 * SEGMENT..].iter().all(|&b| b == 2));
+        assert!(dest.iter().all(|&b| b == 0));
     }
 
     #[test]

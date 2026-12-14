@@ -142,6 +142,18 @@ fn a_second_call_is_busy_and_an_abort_ends_the_first() {
     unsafe { jaccl_rs_abort_handle_free(abort) };
 }
 
+/// A zero deadline persists as the group's first failure.
+#[test]
+fn zero_timeout_barrier_stops_the_group() {
+    let handles = pair();
+    let raw = Raw::of(&handles[0]);
+    // SAFETY: the handles outlive both calls.
+    unsafe {
+        assert_eq!(barrier(raw.0, 0), status::TIMEOUT);
+        assert_eq!(check(raw.0), status::TIMEOUT);
+    }
+}
+
 #[test]
 fn a_timeout_poisons_the_group() {
     let handles = pair();
@@ -329,6 +341,20 @@ fn a_setup_step_reports_what_failed_in_it() {
     assert_eq!(fail.status, status::INVALID);
     assert!(
         fail.message.contains("open on rdma_en9"),
+        "{}",
+        fail.message
+    );
+
+    let requirements = "ring, 2 ranks, 2 wires, 4 queue pairs per rank";
+    let fail = Fail::from(Error::CollectiveSetup {
+        device: "rdma_en9".into(),
+        requirements: requirements.into(),
+        source: Box::new(Error::Transfer("queue pair unavailable".into())),
+    });
+    assert_eq!(fail.status, status::FAILED);
+    assert!(fail.message.contains(requirements), "{}", fail.message);
+    assert!(
+        fail.message.contains("queue pair unavailable"),
         "{}",
         fail.message
     );

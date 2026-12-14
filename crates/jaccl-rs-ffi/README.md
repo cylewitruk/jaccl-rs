@@ -17,8 +17,9 @@ cargo build --release -p jaccl-rs-ffi    # target/release/libjaccl_rs_ffi.dylib
   unchanged. A transfer failure, timeout or abort stops the group. A caught panic
   returns `JACCL_RS_ERR_INTERNAL` and aborts the group. Use `jaccl_rs_check` to
   check its state. Free a stopped group before forming a new one.
-- **Timeouts.** Each call takes `timeout_ns`; a negative value waits indefinitely. When a call
-  runs under an overall deadline, pass the time remaining.
+- **Timeouts.** A negative timeout waits indefinitely. Zero sets an immediate
+  deadline for group setup, transfers and barriers. A transfer or barrier
+  timeout stops the group.
 - **Abort.** `jaccl_rs_abort` (through a handle from `jaccl_rs_abort_handle_new`) wakes calls
   blocked in the group. With `JACCL_RS_ABORT_CHANNEL` on every rank, it also aborts the peers.
   A transfer failure, timeout or process exit on any rank also aborts its peers.
@@ -79,6 +80,9 @@ library dynamically, check for `connect_fd` and `set_open` by symbol.
   messages in flight. The channel limits `recv_slots × slot frames` to 1,023
   frames of 4 KiB, subject to the provider's queue capacity. Larger
   messages stream through the window as credit returns.
+- **Nonblocking calls.** With `timeout_ns` set to zero, `submit`, `submit_into`, `send`,
+  `reply`, `recv`, `serve` and `flush` can return `WOULD_BLOCK` without stopping the
+  channel. `exchange` rejects zero. `close` always consumes the handle.
 - **Timeouts.** A `recv` on a posted request that times out poisons the channel, as does a `submit`,
   `send` or `reply` timing out after part of its message was sent. An idle `serve`, or a call still
   waiting before anything was sent, does not.

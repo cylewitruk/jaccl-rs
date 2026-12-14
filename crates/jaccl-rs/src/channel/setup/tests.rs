@@ -74,6 +74,36 @@ fn round_trip(a: &Channel<FakeLink>, b: &Channel<FakeLink>) {
     assert_eq!(&reply, b"pong");
 }
 
+/// A reported depth of 32 is distinct from the fallback in each direction.
+#[test]
+fn assumed_frame_limits_are_distinct_from_equal_grants() {
+    let fabric = Arc::new(Fabric::default());
+    let mut link = fabric.backend().open("test").unwrap();
+    let options = ChannelOptions::default();
+    let mut peer = hello_of(&options);
+    for send in [false, true] {
+        if send {
+            fabric.grant_frames(32, 1023);
+            peer.slot_bytes = 33 * FRAME_SIZE;
+        } else {
+            fabric.grant_frames(1023, 32);
+        }
+        for assumed in [true, false] {
+            link.assumed_frame_limits = if send {
+                (assumed, !assumed)
+            } else {
+                (!assumed, assumed)
+            };
+            let Err(Error::InvalidArgument(reason)) = agree(&link, (&options, None), &peer, "peer")
+            else {
+                panic!("expected a frame limit error");
+            };
+            assert_eq!(reason.contains("assuming 32 frames"), assumed, "{reason}");
+            assert_eq!(reason.contains("granted 32 frames"), !assumed, "{reason}");
+        }
+    }
+}
+
 #[test]
 fn a_built_pair_exchanges_over_a_unix_socket() {
     let fabric = Arc::new(Fabric::default());

@@ -77,10 +77,18 @@ Collectives split large messages across multiple transfers.
 
 ## Topology and queue pairs
 
-A mesh supports up to eight ranks and uses one queue pair per peer per wire.
-A ring supports up to four connections per direction and uses one queue
-pair per connection. Each channel uses one additional queue pair. Count all
-groups and channels against the provider's queue-pair limit.
+| Topology | Queue pairs per rank | Topology limit |
+| ---- | ---- | ---- |
+| Mesh | `(ranks - 1) × wires` | 8 ranks |
+| Ring | `2 × wires` | 4 connections per direction |
+| Channel | 1 per channel | Subject to provider capacity |
+
+A wire connects a mesh rank to every peer or a ring rank to both neighbours.
+The provider's queue-pair limit can be lower than the topology allows.
+For provider errors opening a collective link, `Error::CollectiveSetup`
+includes the required queue-pair count and the original error. Count all
+groups and channels in the process against the provider limit.
+For example, a three-rank mesh with two wires needs four queue pairs per rank.
 
 In a two-rank ring, both neighbours are the same peer. Listing two devices
 for that peer makes `init` request four queue pairs per rank. The

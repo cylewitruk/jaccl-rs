@@ -11,8 +11,8 @@ use crate::link::{self, Backend, Conn, Link, Pool};
 use crate::side_channel::SideChannel;
 use crate::split::{self, Workers};
 use crate::wire::{
-    BUFFER_SIZES, Destination, FRAME_SIZE, MAX_BUFFER_SIZE, MESH_MAX_PEERS,
-    MESH_MULTI_WIRE_MIN_BYTES, NUM_BUFFERS, SizeClasses, WorkId, WorkKind,
+    BUFFER_SIZES, Destination, MAX_BUFFER_SIZE, MESH_MAX_PEERS, MESH_MULTI_WIRE_MIN_BYTES,
+    NUM_BUFFERS, SizeClasses, WorkId, WorkKind,
 };
 
 /// Pipelined buffers per peer.
@@ -69,15 +69,14 @@ struct MeshWire<L: Link> {
     /// By peer rank; `None` for this rank.
     conns: Vec<Option<Conn<L>>>,
     pool: Pool<L>,
-    /// This rank's chunks during all-reduce: `PIPELINE` buffers of
-    /// `MAX_BUFFER_SIZE` bytes, 8-byte aligned.
+    /// One 8-byte aligned buffer per pipeline stage, sized for the largest active class.
     staging: Vec<u64>,
     wcs: Vec<WorkId>,
 }
 
 /// The `buff` staging buffer viewed as `n` elements.
 fn staging<T: Element>(staging: &mut [u64], buff: usize, n: usize) -> &mut [T] {
-    let per = MAX_BUFFER_SIZE / mem::size_of::<T>();
+    let per = mem::size_of_val(staging) / PIPELINE / mem::size_of::<T>();
     &mut bytemuck::cast_slice_mut::<u64, T>(staging)[buff * per..][..n]
 }
 
@@ -95,20 +94,20 @@ impl<L: Link> MeshWire<L> {
         let mut mesh = Vec::new();
         let mut scatter = Vec::new();
         for k in 0..BUFFER_SIZES {
-            let len = FRAME_SIZE << k;
+            let alloc = |links: &[&L]| link::alloc_slot(self.classes, k, links);
             for _ in 0..NUM_BUFFERS {
                 for (j, link) in links.iter().enumerate() {
-                    mesh.push(Some(match link {
-                        _ if j == rank => L::alloc(&all, len)?,
-                        Some(link) => L::alloc(&[link], len)?,
+                    mesh.push(match link {
+                        _ if j == rank => alloc(&all)?,
+                        Some(link) => alloc(&[link])?,
                         None => return Err(Error::Config(format!("no connection to rank {j}"))),
-                    }));
+                    });
                 }
                 // Send slots, then receive slots; both with the peer's link.
                 for _ in 0..2 {
                     for (j, link) in links.iter().enumerate() {
                         scatter.push(match link {
-                            Some(link) if j != rank => Some(L::alloc(&[link], len)?),
+                            Some(link) if j != rank => alloc(&[link])?,
                             _ => None,
                         });
                     }
@@ -672,6 +671,7 @@ impl<L: Link> MeshGroup<L> {
         }
         let failure = Arc::new(Failure::default());
         let layout = Layout { rank, size };
+        let (_, max_buffer) = classes.buffer_for(MAX_BUFFER_SIZE);
         let mut wires = devices
             .iter()
             .map(|names| {
@@ -682,7 +682,14 @@ impl<L: Link> MeshGroup<L> {
                         if peer == rank {
                             return Ok(None);
                         }
-                        Ok(Some(Conn::new(backend.open(name)?, Arc::clone(&failure))))
+                        Conn::open(backend, name, &failure, || {
+                            let wires = devices.len();
+                            let pairs = wires * (size - 1);
+                            format!(
+                                "mesh, {size} ranks, {wires} wires, {pairs} queue pairs per rank"
+                            )
+                        })
+                        .map(Some)
                     })
                     .collect::<Result<_>>()?;
                 Ok(MeshWire {
@@ -690,7 +697,7 @@ impl<L: Link> MeshGroup<L> {
                     classes,
                     conns,
                     pool: Pool::default(),
-                    staging: vec![0; PIPELINE * MAX_BUFFER_SIZE / 8],
+                    staging: vec![0; PIPELINE * max_buffer / 8],
                     wcs: Vec::with_capacity(WC_NUM),
                 })
             })
