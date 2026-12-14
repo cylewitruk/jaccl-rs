@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use super::{RUNS, Result, SIZES, measure, trials};
+use super::{RUNS, Result, SIZES, SUFFIX, measure, trials};
 
 #[path = "../support/stats.rs"]
 mod stats;
@@ -33,8 +33,13 @@ fn samples(text: &str, mlx: bool) -> Result<BTreeMap<(usize, &str, usize), u64>>
         };
         let kib = kib.parse()?;
         let trial = trial.parse()?;
-        let ns = ns.parse()?;
-        if ns == 0 || times.insert((kib, form, trial), ns).is_some() {
+        let value = ns
+            .strip_suffix(SUFFIX)
+            .ok_or("wrong sample unit")?
+            .parse()?;
+        if (value == 0 && !cfg!(jaccl_bench_alloc))
+            || times.insert((kib, form, trial), value).is_some()
+        {
             return Err(format!("unexpected or duplicate sample: {line}").into());
         }
     }
@@ -53,9 +58,13 @@ fn samples(text: &str, mlx: bool) -> Result<BTreeMap<(usize, &str, usize), u64>>
     Ok(times)
 }
 
-/// Print latency in microseconds and decimal GB/s, counting both legs of a round trip.
+/// Print allocation counts or latency and decimal GB/s, counting both legs of a round trip.
 #[allow(clippy::cast_precision_loss, reason = "reporting bounded payloads")]
 fn print_row(kib: usize, form: &str, ns: f64) {
+    if cfg!(jaccl_bench_alloc) {
+        println!("{kib} {form} {ns}");
+        return;
+    }
     let us = ns / 1000.0;
     let bytes = kib * 1024 * if form == "send_recv" { 2 } else { 1 };
     if bytes == 0 || cfg!(jaccl_bench_batch) {
@@ -74,15 +83,29 @@ pub fn local(results: &[(usize, usize, &str, u128)]) {
             .or_insert_with(Vec::new)
             .push(ns as f64);
     }
-    println!("KiB operation us GB/s");
+    println!("KiB operation {UNITS}");
     for ((kib, name), mut times) in rows {
         print_row(kib, name, median(&mut times));
     }
 }
 
-/// Compute per-run medians of the slower rank at each trial.
+/// Units in a summary row.
+const UNITS: &str = if cfg!(jaccl_bench_alloc) {
+    "allocations"
+} else {
+    "us GB/s"
+};
+
+/// Median and nearest-rank p99 of a nonempty run.
+fn percentiles(values: &mut [f64]) -> (f64, f64) {
+    let p50 = median(values);
+    (p50, values[(values.len() * 99).div_ceil(100) - 1])
+}
+
+/// Combine each trial's larger rank sample, then summarize across runs.
 #[allow(clippy::cast_precision_loss, reason = "reporting elapsed times")]
-fn report(dir: &Path, case: &str, build: &str, mlx: bool) -> Result<()> {
+fn report(dir: &Path, case: &str, build: &str, distribution: bool) -> Result<()> {
+    let mlx = build == "mlx";
     let mut runs = BTreeMap::new();
     for run in 0..RUNS {
         let read = |rank| fs::read_to_string(dir.join(format!("{run}-{case}-{build}-{rank}.txt")));
@@ -95,23 +118,45 @@ fn report(dir: &Path, case: &str, build: &str, mlx: bool) -> Result<()> {
                     a[&key].max(b[&key]) as f64
                 })
                 .collect();
-            runs.entry((kib, form)).or_insert([0.0; RUNS])[run] = median(&mut times);
+            let (medians, tails) = runs
+                .entry((kib, form))
+                .or_insert(([0.0; RUNS], [0.0; RUNS]));
+            (medians[run], tails[run]) = percentiles(&mut times);
         }
     }
-    for ((kib, form), mut values) in runs {
+    for ((kib, form), (mut medians, mut tails)) in runs {
         print!("{case} {build} ");
-        print_row(kib, form, median(&mut values));
+        let p50 = median(&mut medians);
+        if distribution {
+            let scale = if cfg!(jaccl_bench_alloc) { 1.0 } else { 1000.0 };
+            print!("{kib} {form}");
+            for value in [p50, median(&mut tails), medians[0], medians[RUNS - 1]] {
+                print!(" {:.3}", value / scale);
+            }
+            println!();
+        } else {
+            print_row(kib, form, p50);
+        }
     }
     Ok(())
 }
 
 /// Use the configuration saved at launch so a missing case fails replay.
-pub fn summarize(dir: &Path) -> Result<()> {
+pub fn summarize(dir: &Path, distribution: bool) -> Result<()> {
     let plan = fs::read_to_string(dir.join("plan.txt"))?;
-    println!("links build KiB operation us GB/s");
+    if distribution {
+        let unit = if cfg!(jaccl_bench_alloc) {
+            "allocations"
+        } else {
+            "us"
+        };
+        println!("links build KiB operation p50_{unit} p99_{unit} min_p50_{unit} max_p50_{unit}");
+    } else {
+        println!("links build KiB operation {UNITS}");
+    }
     for line in plan.lines() {
         let (case, build) = line.split_once(' ').ok_or("invalid benchmark plan")?;
-        report(dir, case, build, build == "mlx")?;
+        report(dir, case, build, distribution)?;
     }
     Ok(())
 }
@@ -120,7 +165,7 @@ pub fn summarize(dir: &Path) -> Result<()> {
 mod tests {
     use std::fmt::Write as _;
 
-    use super::{median, samples, series, trials};
+    use super::{SUFFIX, median, percentiles, samples, series, trials};
 
     /// Six-run medians must average the middle pair without rounding.
     #[test]
@@ -130,6 +175,10 @@ mod tests {
             3.5_f64.to_bits()
         );
         assert_eq!(median(&mut [2., 9., 1.]).to_bits(), 2_f64.to_bits());
+        let mut run: Vec<_> = (1..=200).rev().map(f64::from).collect();
+        let (p50, p99) = percentiles(&mut run);
+        assert_eq!(p50.to_bits(), 100.5_f64.to_bits());
+        assert_eq!(p99.to_bits(), 198_f64.to_bits());
     }
 
     /// Reject incomplete or repeated trials even when the row count is correct.
@@ -139,7 +188,7 @@ mod tests {
             let mut rows = String::new();
             for (kib, form) in series(mlx) {
                 for trial in (0..trials(kib)).rev() {
-                    writeln!(rows, "{kib} {trial} {form} 42").unwrap();
+                    writeln!(rows, "{kib} {trial} {form} 42{SUFFIX}").unwrap();
                 }
             }
             let form = if cfg!(jaccl_bench_batch) && !mlx {
@@ -149,8 +198,18 @@ mod tests {
             };
             assert_eq!(samples(&rows, mlx).unwrap()[&(4, form, 0)], 42);
             let (_, rest) = rows.split_once('\n').unwrap();
+            let zero = format!("0 {} barrier 0{SUFFIX}\n{rest}", trials(0) - 1);
+            assert_eq!(samples(&zero, mlx).is_ok(), cfg!(jaccl_bench_alloc));
+            let other = if cfg!(jaccl_bench_alloc) { "" } else { "alloc" };
+            assert!(
+                samples(
+                    &format!("0 {} barrier 1{other}\n{rest}", trials(0) - 1),
+                    mlx
+                )
+                .is_err()
+            );
             assert!(samples(rest, mlx).is_err());
-            assert!(samples(&format!("4 0 {form} 1\n{rest}"), mlx).is_err());
+            assert!(samples(&format!("4 0 {form} 1{SUFFIX}\n{rest}"), mlx).is_err());
             assert!(samples(&rows, !mlx).is_err());
         }
     }

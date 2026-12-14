@@ -2,12 +2,15 @@
 
 use std::array;
 use std::hint::black_box;
+#[cfg(not(jaccl_bench_alloc))]
 use std::time::Instant;
 
+#[cfg(jaccl_bench_alloc)]
+use allocation_counter as allocations;
 use bytemuck::{cast_slice, cast_slice_mut};
 use jaccl_rs::{Group, Link, ReduceOp, RingGroup};
 
-use super::{Result, SIZES, WARMUP, report, trials};
+use super::{Result, SIZES, SUFFIX, WARMUP, report, trials};
 
 /// A configured group or a ring with explicit left and right connections.
 pub enum Target<L: Link> {
@@ -164,6 +167,23 @@ struct Prepared<'a> {
     expected: &'a [f32],
 }
 
+/// Measure elapsed nanoseconds without linking the counting allocator.
+#[cfg(not(jaccl_bench_alloc))]
+fn sample(run: impl FnOnce() -> Result<()>) -> Result<u128> {
+    let start = Instant::now();
+    run()?;
+    Ok(start.elapsed().as_nanos())
+}
+
+/// Count Rust allocations on the calling thread, excluding preparation and checks.
+#[cfg(jaccl_bench_alloc)]
+fn sample(run: impl FnOnce() -> Result<()>) -> Result<u128> {
+    let mut result = Ok(());
+    let info = allocations::measure(|| result = run());
+    result?;
+    Ok(info.count_total.into())
+}
+
 /// Synchronize once, invoke all operations consecutively, then verify every result.
 fn measure_calls<L: Link, const N: usize>(
     target: &mut Target<L>,
@@ -171,30 +191,31 @@ fn measure_calls<L: Link, const N: usize>(
     mut calls: [Prepared<'_>; N],
 ) -> Result<u128> {
     call!(*target, barrier())?;
-    let start = Instant::now();
-    for call in &mut calls {
-        let op = call.op;
-        let input = call.input;
-        let out = &mut *call.out;
-        match black_box(op) {
-            Operation::InPlace(kind) => call!(*target, all_reduce_in_place(kind, out))?,
-            Operation::Reduce(kind) => call!(*target, all_reduce(kind, input, out))?,
-            Operation::Scatter => call!(*target, sum_scatter(input, out))?,
-            Operation::Gather => {
-                call!(*target, all_gather(cast_slice(input), cast_slice_mut(out)))?;
+    let value = sample(|| {
+        for call in &mut calls {
+            let op = call.op;
+            let input = call.input;
+            let out = &mut *call.out;
+            match black_box(op) {
+                Operation::InPlace(kind) => call!(*target, all_reduce_in_place(kind, out))?,
+                Operation::Reduce(kind) => call!(*target, all_reduce(kind, input, out))?,
+                Operation::Scatter => call!(*target, sum_scatter(input, out))?,
+                Operation::Gather => {
+                    call!(*target, all_gather(cast_slice(input), cast_slice_mut(out)))?;
+                }
+                Operation::RoundTrip if rank == 0 => {
+                    call!(*target, send(cast_slice(input), 1))?;
+                    call!(*target, recv(cast_slice_mut(out), 1))?;
+                }
+                Operation::RoundTrip if rank == 1 => {
+                    call!(*target, recv(cast_slice_mut(out), 0))?;
+                    call!(*target, send(cast_slice(input), 0))?;
+                }
+                Operation::RoundTrip => {}
             }
-            Operation::RoundTrip if rank == 0 => {
-                call!(*target, send(cast_slice(input), 1))?;
-                call!(*target, recv(cast_slice_mut(out), 1))?;
-            }
-            Operation::RoundTrip if rank == 1 => {
-                call!(*target, recv(cast_slice_mut(out), 0))?;
-                call!(*target, send(cast_slice(input), 0))?;
-            }
-            Operation::RoundTrip => {}
         }
-    }
-    let ns = start.elapsed().as_nanos();
+        Ok(())
+    })?;
     for call in calls {
         if call.out != call.expected {
             return Err(format!(
@@ -204,7 +225,7 @@ fn measure_calls<L: Link, const N: usize>(
             .into());
         }
     }
-    Ok(ns)
+    Ok(value)
 }
 
 /// Time a rotating mix or nine round trips without intervening synchronization.
@@ -241,11 +262,9 @@ pub fn run<L: Link>(mut target: Target<L>, raw: bool) -> Result<()> {
     let mut results = Vec::new();
     for trial in 0..WARMUP + trials(0) {
         call!(target, barrier())?;
-        let start = Instant::now();
-        call!(target, barrier())?;
-        let ns = start.elapsed().as_nanos();
+        let value = sample(|| Ok(call!(target, barrier())?))?;
         if trial >= WARMUP {
-            results.push((0, trial - WARMUP, "barrier", ns));
+            results.push((0, trial - WARMUP, "barrier", value));
         }
     }
     for kib in SIZES {
@@ -257,9 +276,9 @@ pub fn run<L: Link>(mut target: Target<L>, raw: bool) -> Result<()> {
             let mut outputs = array::from_fn(|_| vec![0.0; data.inputs.len()]);
             for (index, name) in BATCHES.into_iter().enumerate() {
                 for i in 0..WARMUP + trials(kib) {
-                    let ns = batch(&mut target, &data, &mut outputs, i, index == 1)?;
+                    let value = batch(&mut target, &data, &mut outputs, i, index == 1)?;
                     if i >= WARMUP {
-                        results.push((kib, i - WARMUP, name, ns));
+                        results.push((kib, i - WARMUP, name, value));
                     }
                 }
             }
@@ -272,18 +291,19 @@ pub fn run<L: Link>(mut target: Target<L>, raw: bool) -> Result<()> {
                 if matches!(op, Operation::Scatter) && !data.sum.len().is_multiple_of(size) {
                     continue;
                 }
-                let ns = measure_calls(&mut target, rank, [data.prepare(rank, size, op, &mut out)])
-                    .map_err(|e| format!("{name} trial {trial}: {e}"))?;
+                let value =
+                    measure_calls(&mut target, rank, [data.prepare(rank, size, op, &mut out)])
+                        .map_err(|e| format!("{name} trial {trial}: {e}"))?;
                 if trial >= WARMUP {
-                    results.push((kib, trial - WARMUP, name, ns));
+                    results.push((kib, trial - WARMUP, name, value));
                 }
             }
         }
     }
     call!(target, barrier())?;
     if raw {
-        for (kib, trial, form, ns) in results {
-            println!("{kib} {trial} {form} {ns}");
+        for (kib, trial, form, value) in results {
+            println!("{kib} {trial} {form} {value}{SUFFIX}");
         }
     } else if rank == 0 {
         report::local(&results);
@@ -301,6 +321,23 @@ mod tests {
     use jaccl_rs::{Config, Group, RingGroup, SideChannel, SizeClasses};
 
     use super::{Data, FORMS, Target, batch, measure_calls};
+    #[cfg(jaccl_bench_alloc)]
+    use super::{black_box, sample};
+
+    /// Only allocations within the operation count toward a sample.
+    #[cfg(jaccl_bench_alloc)]
+    #[test]
+    fn allocation_samples_are_scoped() {
+        let mut bytes = Vec::new();
+        let count = sample(|| {
+            bytes = black_box(vec![1_u8; 64]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(sample(|| Ok(())).unwrap(), 0);
+        assert_eq!(bytes.len(), 64);
+    }
 
     /// Every operation must produce the expected values on both ranks and topologies.
     #[test]

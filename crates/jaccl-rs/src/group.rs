@@ -258,6 +258,7 @@ impl<L: Link> Group<L> {
     }
 
     /// Reduces `input` across ranks into `output` (same length).
+    /// For floating-point reproducibility on a mesh, see [`MeshGroup::all_reduce`].
     pub fn all_reduce<T: Element>(
         &mut self,
         op: ReduceOp,
@@ -267,7 +268,7 @@ impl<L: Link> Group<L> {
         self.run(|topology| delegate!(topology, group => group.all_reduce(op, input, output)))
     }
 
-    /// Reduces `data` across ranks in place.
+    /// Reduces `data` in place with the same ordering as [`all_reduce`](Self::all_reduce).
     pub fn all_reduce_in_place<T: Element>(&mut self, op: ReduceOp, data: &mut [T]) -> Result<()> {
         self.run(|topology| delegate!(topology, group => group.all_reduce_in_place(op, data)))
     }
@@ -281,6 +282,7 @@ impl<L: Link> Group<L> {
     /// Reduce-scatter with a sum: `input` holds `size` chunks of
     /// `output.len()` elements; rank `r` receives the sum of every rank's
     /// chunk `r`.
+    /// For floating-point reproducibility on a mesh, see [`MeshGroup::sum_scatter`].
     pub fn sum_scatter<T: Element>(&mut self, input: &[T], output: &mut [T]) -> Result<()> {
         self.run(|topology| delegate!(topology, group => group.sum_scatter(input, output)))
     }

@@ -61,8 +61,8 @@ impl ZeroCopy {
     /// Metal buffer in shared storage: registered with the channel's link
     /// at setup and cut into its receive slots from the start (it must
     /// hold `recv_slots` × the slot size). A message's payload is then at
-    /// its slot's offset plus [`HEADER_BYTES`]. Only page-aligned memory
-    /// has been measured on hardware.
+    /// its slot's offset plus [`HEADER_BYTES`]. Follow the RDMA provider's
+    /// alignment requirements for registered memory.
     ///
     /// One channel uses it: the first set up with this (or a clone), once
     /// setup gets past the handshake; another then fails. `owner` is

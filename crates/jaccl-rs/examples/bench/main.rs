@@ -1,4 +1,5 @@
 //! Run JACCL collectives from the environment, launch two ranks or replay samples.
+//! See `docs/benchmarking.md` for profiles and comparison options.
 
 #[cfg(jaccl_bench_ffi)]
 mod ffi;
@@ -22,13 +23,15 @@ use measure::Target;
 
 /// Independent runs per link configuration and build.
 const RUNS: usize = 6;
-/// Both latency profiles run only one 4 KiB frame per rank.
-const SMALL: bool = cfg!(any(jaccl_bench_small, jaccl_bench_batch));
+/// Single-frame profiles use 4 KiB of input per rank.
+const SMALL: bool = cfg!(any(jaccl_bench_small, jaccl_bench_batch, jaccl_bench_alloc));
+/// Keep allocation counts distinct from raw nanoseconds during replay.
+const SUFFIX: &str = if cfg!(jaccl_bench_alloc) { "alloc" } else { "" };
 /// Input KiB per rank, including both mesh striping thresholds.
-#[cfg(not(any(jaccl_bench_small, jaccl_bench_batch)))]
+#[cfg(not(any(jaccl_bench_small, jaccl_bench_batch, jaccl_bench_alloc)))]
 const SIZES: [usize; 8] = [4, 64, 512, 1024, 4096, 16384, 32768, 65536];
 /// The sustained run limits the long warm-up to one frame per rank.
-#[cfg(any(jaccl_bench_small, jaccl_bench_batch))]
+#[cfg(any(jaccl_bench_small, jaccl_bench_batch, jaccl_bench_alloc))]
 const SIZES: [usize; 1] = [4];
 /// Untimed trials before each series.
 const WARMUP: usize = if SMALL { 2000 } else { 3 };
@@ -53,7 +56,9 @@ fn main() -> Result<()> {
             let group = jaccl_rs::init(&Config::from_env()?)?;
             measure::run(Target::Configured(group), false)
         }
-        [cmd, dir] if cmd == "summarize" => report::summarize(Path::new(dir)),
+        [cmd, dir] if cmd == "summarize" || cmd == "distribution" => {
+            report::summarize(Path::new(dir), cmd == "distribution")
+        }
         [mode, rank, coordinator, json] if rank == "0" || rank == "1" => {
             // A peer can exit while the other rank is waiting in a collective.
             thread::spawn(|| {

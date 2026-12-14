@@ -64,9 +64,9 @@ struct PeerSpec {
 /// # let store = MemoryStore::new();
 /// let cx = SetupContext::new(Some(Instant::now() + Duration::from_secs(30)), None);
 /// let mut set = ChannelSetBuilder::new(0, &[0, 1, 2], 1)
-///     .peer(1, "rdma_en3", ChannelOptions::default())
-///     .peer(2, "rdma_en5", ChannelOptions::default())
-///     .advertise("10.0.0.1".parse().unwrap())
+///     .peer(1, "<device-to-rank-1>", ChannelOptions::default())
+///     .peer(2, "<device-to-rank-2>", ChannelOptions::default())
+///     .advertise("192.0.2.1".parse().unwrap())
 ///     .connect(&mut RdmaBackend::new()?, &store, &cx)?;
 /// let to_1 = set.take(1).unwrap();
 /// # Ok(())

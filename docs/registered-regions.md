@@ -26,7 +26,7 @@ use `ChannelBuilder::zero_copy`. The peer must support short segments
 (jaccl-rs 0.3 or later). Enable zero-copy mode on each rank that needs to
 retain received slots. `ChannelSet` and the C ABI do not expose this mode.
 
-This configuration fits an 8 KiB request and a 36 KiB reply in one slot
+This configuration fits a 4 KiB request and a 16 KiB reply in one slot
 each. Rank 0 requests and rank 1 replies.
 
 ```rust
@@ -34,8 +34,8 @@ use jaccl_rs::{Channel, ChannelOptions, Config, RdmaBackend, ZeroCopy};
 
 let config = Config::from_env()?;
 let options = ChannelOptions {
-    recv_slot_bytes: Some(if config.rank() == 0 { 40_960 } else { 12_288 }),
-    recv_slots: 31,
+    recv_slot_bytes: Some(if config.rank() == 0 { 20_480 } else { 8_192 }),
+    recv_slots: 8,
     ..ChannelOptions::default()
 };
 let channel = Channel::connect_zero_copy(
@@ -104,8 +104,8 @@ size plus the 64-byte header up to a multiple of 4,096 bytes. Set
 | Payload | Slot size | Frames per slot | Maximum receive slots |
 | ---- | ---- | ---- | ---- |
 | 64 B | 4,096 B | 1 | 32 |
-| 8 KiB | 12,288 B | 3 | 32 |
-| 36 KiB | 40,960 B | 10 | 32 |
+| 4 KiB | 8,192 B | 2 | 32 |
+| 16 KiB | 20,480 B | 5 | 32 |
 | 1 MiB | 1,052,672 B | 257 | 3 |
 
 The channel allows up to 32 slots and 1,023 posted receive frames in total,
@@ -114,133 +114,6 @@ the same number of frames. A registered send to a peer supporting short
 segments posts at least `slot_bytes - 4096 + 1` bytes. Oversized slots can
 therefore waste link bandwidth even without payload copies.
 
-## Channel benchmarks
-
-One Thunderbolt 5 link, M4 Max requesting and M4 Pro replying. Times are
-round-trip µs, reported as the median of six round p50s. The first two paths
-use a plain channel. A separate run uses registered sends and lease claims on
-both ranks. The last column reports the observed in-slot share for that path
-in both directions. Slot sizes are in rank order, reply first.
-
-| Request / reply (B) | Slots (B) | Depth | Iterations per round | Copied | `submit_into` | Registered + leased | In slot |
-| ---- | ---- | ---- | ---- | ---- | ---- | ---- | ---- |
-| 64 / 64 | 4096,4096 | 31 | 2000 | 10.75 | 10.80 | 10.50 | 100% |
-| 8192 / 36864 | 40960,12288 | 31 | 2000 | 19.05 | 18.85 | 14.50 | 100% |
-| 12224 / 40896 | 40960,12288 | 31 | 1200 | 19.10 | 18.60 | 15.95 | 100% |
-| 12225 / 40897 | 40960,12288 | 31 | 1200 | 35.30 | 34.30 | 35.75 | 0% |
-| 132224 / 1049216 | 1052672,135168 | 3 | 400 | 186.20 | 172.55 | 140.55 | 100% |
-| 132224 / 1049216 | 135168,69632 | 31 | 400 | 173.80 | 157.85 | 156.30 | 0% |
-| 64 / 64 | 1052672,135168 | 3 | 300 | 141.25 | 141.50 | 143.80 | 100% |
-
-Adding one byte in each direction at the slot limit forces both messages
-through staging. With the larger slots in the last row, even a 64-byte
-message occupies 33 request frames and 257 reply frames.
-
-### Multi-slot replies
-
-For large replies, `submit_into` can avoid the cost of copying the complete
-message on claim. In a separate run of the [default channel suite](#running-the-benchmarks),
-a 64-byte request and a 134,283,392-byte reply took 16.4 ms with `wait` and
-14.3 ms with `submit_into` (8.2 and 9.4 GB/s). Each median covers five
-exchanges after five warm-ups on a plain channel with 135,168-byte reply
-slots and 69,632-byte request slots.
-
-### Metal receive latency
-
-The [two-rank example](../crates/jaccl-rs/examples/metal/main.rs) compares
-reading a reply directly from a shared `MTLBuffer` (lease) with a CPU copy
-to a second shared buffer (copy). Both paths use `submit_region`, `serve_lease`,
-`reply` and `wait_lease`. The example rejects staged deliveries. A
-[Metal kernel](../crates/jaccl-rs/examples/metal/verify.metal) checks every
-word, including the sequence number at both ends of the reply.
-
-Both times start before reclaiming and submitting the request. **Ready**
-ends when the input is available to Metal. **GPU complete** includes command
-encoding, dispatch, synchronization and validation. Times are in µs, reported
-as the median of six round medians. Each round alternates the order of the
-two paths for 100 warm-up pairs and 800 measured pairs.
-
-| Request (B) | Reply | Reply slot | Ready, copy / lease | GPU complete, copy / lease |
-| ---- | ---- | ---- | ---- | ---- |
-| 16448 | 32 KiB | 36 KiB | 18.40 / 17.63 | 113.58 / 112.58 |
-| 16448 | 32 KiB | 92 KiB | 24.67 / 24.02 | 121.41 / 119.45 |
-| 16480 | 64 KiB | 92 KiB | 25.81 / 24.71 | 120.93 / 118.74 |
-| 16512 | 88 KiB | 92 KiB | 28.63 / 27.21 | 126.37 / 123.46 |
-
-Reading in place made the input ready sooner in all 24 rounds. GPU completion
-times varied more between rounds than the 1–3 µs differences between the
-reported medians. Treat those differences as indicative for this kernel.
-Reading in place avoids one CPU read and one write per payload byte.
-The benchmark does not measure DRAM traffic or concurrent GPU throughput.
-
-Configure [two ranks](../README.md#on-hardware) on one link. Build on both
-hosts, then run each row on both ranks before starting the next. The example
-compiles the shader at startup. The Metal bindings are development dependencies.
-
-```bash
-cargo build --release --locked --example metal
-export JACCL_CHANNEL_DEPTH=32
-export JACCL_CHANNEL_SLOTS=36864,20480
-JACCL_CHANNEL_PAIR=16448,32768,800 target/release/examples/metal
-export JACCL_CHANNEL_SLOTS=94208,20480
-JACCL_CHANNEL_PAIR=16448,32768,800 target/release/examples/metal
-JACCL_CHANNEL_PAIR=16480,65536,800 target/release/examples/metal
-JACCL_CHANNEL_PAIR=16512,90112,800 target/release/examples/metal
-```
-
-`JACCL_CHANNEL_PAIR` sets request bytes, reply bytes and measured pairs per
-round. `JACCL_CHANNEL_SLOTS` sets reply and request slot bytes, respectively.
-Each payload must fit with its header. Use a reply of at least two whole
-32-bit words. Rank 0 prints one line per round and the final medians.
-
-## Running the benchmarks
-
-Configure the [two-rank environment](../README.md#on-hardware) on both hosts
-with one device per direction. Run the same command on both ranks for each
-measurement. Keep both hosts and the link idle.
-
-```bash
-cargo build --release --locked --example channel_bench
-export JACCL_CHANNEL_PAIR=8192,36864,2000
-export JACCL_CHANNEL_SLOTS=40960,12288
-export JACCL_CHANNEL_DEPTH=31
-unset JACCL_CHANNEL_ZERO_COPY
-target/release/examples/channel_bench
-JACCL_CHANNEL_ZERO_COPY=1 target/release/examples/channel_bench
-```
-
-`JACCL_CHANNEL_PAIR` sets request bytes, reply bytes and timed iterations.
-Each path runs five warm-ups per round. Use the other rows' slot sizes,
-depths and iteration counts to reproduce them. Compare the unlabeled and
-`into` series from the plain run with the `region` series from the second
-run. The in-slot and staged counts include warm-ups. Each rank checks the
-lease address against the arena and the header offset.
-
-For the full [channel suite](../crates/jaccl-rs/examples/channel_bench.rs),
-including multi-slot transfers and two requests in flight, use the defaults.
-
-```bash
-unset JACCL_CHANNEL_PAIR JACCL_CHANNEL_SLOTS JACCL_CHANNEL_DEPTH JACCL_CHANNEL_ZERO_COPY
-target/release/examples/channel_bench
-```
-
-### Raw RDMA
-
-Run the [region benchmark](../crates/jaccl-rs/examples/region_bench.rs) on both
-hosts to measure registered memory without the channel header or credit protocol.
-Its JSON output includes a deliberate frame-count mismatch on a separate queue
-pair, receive ordering checks and round-trip timings.
-
-```bash
-cargo run --release --locked --example region_bench
-```
-
-This separate one-link run used pre-posted receives and busy polling, with
-the M4 Pro requesting and the M4 Max replying. The host roles are reversed
-from the channel benchmark and the frame counts differ, so subtracting
-these times from the channel results would not isolate channel overhead.
-
-| Request | Reply | Median | p99 |
-| ---- | ---- | ---- | ---- |
-| 64 B | 64 B | 9.0 µs | 10.7 µs |
-| 8 KiB | 36 KiB | 14.3 µs | 15.8 µs |
+See the [channel benchmarks](benchmarking.md#channel-benchmarks) for
+transfer path comparisons, [Metal receive latency](benchmarking.md#metal-receive-latency)
+and [raw RDMA measurements](benchmarking.md#raw-rdma).

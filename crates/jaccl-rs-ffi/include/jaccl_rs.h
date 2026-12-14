@@ -167,7 +167,6 @@ const char *jaccl_rs_last_error(void);
  * pair, protection domain and completion queue, plus its control
  * connection for credit, aborts and closing (always on) and a driver
  * thread. Channels and groups share the provider's queue-pair limit.
- * The tested provider allowed three queue pairs per process.
  *
  * Unlike groups, channels are thread-safe: one thread may wait for a reply
  * while another submits or serves. timeout_ns 0 never waits for credit or
@@ -200,7 +199,7 @@ typedef struct jaccl_rs_channel jaccl_rs_channel;
 typedef struct {
     uint32_t size;
     uint32_t recv_slots;      /* receives kept posted, 1 to 32, at most 1,023 4 KiB frames in
-                                 all, Apple's limit (default 8) */
+                                 total (default 8) */
     uint32_t inbox;           /* unsolicited messages held unclaimed at most (4) */
     uint32_t send_slots;      /* segments in flight at most, 1 to 32 (4); fewer if the peer's
                                  slots would exceed 1,023 frames */

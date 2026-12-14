@@ -1,22 +1,12 @@
 //! Measure two-host RDMA transfers between caller-owned registered buffers.
-//! Each result is one JSON line. See `docs/registered-regions.md`.
-//!
-//! ```bash
-//! JACCL_RANK=0 JACCL_IBV_DEVICES=devices.json JACCL_COORDINATOR="$RANK0_IP:12345" \
-//!     cargo run --release --locked --example region_bench
-//! ```
-//!
-//! Run rank 1 on the other Mac with `JACCL_RANK=1` and the same device file,
-//! e.g. `[[null, "rdma_en3"], ["rdma_en3", null]]` (the `MLX_*` names work
-//! too).
+//! Each result is one JSON line. See `docs/benchmarking.md` for setup.
 //!
 //! 1. A send into a receive of the same frame count, both ways; then, on a
 //!    queue pair of its own, a 3-frame send into a 33-frame receive, which
 //!    is expected to fail (TN3205: both need the same frame count).
 //! 2. Four messages from different offsets land in four receives posted at
 //!    other offsets, in posting order, both ways.
-//! 3. Round trips (8 KiB request, 36 KiB reply; 64 B each way) from rank 0,
-//!    into rings of pre-posted receives, busy-polling.
+//! 3. Round trips from rank 0 with pre-posted receives and busy polling.
 
 use std::alloc::{self, Layout};
 use std::collections::VecDeque;
