@@ -10,7 +10,7 @@ use proptest::prelude::*;
 use crate::config::Config;
 use crate::element::{Bool, Element, ReduceOp};
 use crate::error::Error;
-use crate::fake::{Fabric, FakeLink, local_all_gathers};
+use crate::fake::{Fabric, FakeLink, NEXT_RECV, local_all_gathers};
 use crate::group::Group;
 use crate::link::{Link as _, Pool};
 use crate::side_channel::{AllGather, SideChannel, TcpAllGather};
@@ -263,6 +263,54 @@ fn mesh_pair_preserves_operand_order() {
             assert_eq!(data.map(f32::to_bits), expected.map(f32::to_bits));
         }
     });
+}
+
+/// Force each peer to arrive first at rank zero without relying on scheduling.
+#[test]
+fn mesh_reduction_order() {
+    const LIMIT: usize = 32 * 1024 / size_of::<f32>();
+    for (late, expected) in [(1, 0.0_f32), (2, 1.0_f32)] {
+        let gate = Arc::new(Barrier::new(2));
+        let results = mesh(3, 1).run(move |rank, group| {
+            let order = || {
+                if rank == 0 {
+                    NEXT_RECV.set(Some(Arc::clone(&gate)));
+                } else if rank == late {
+                    gate.wait();
+                }
+            };
+            // Adding one to 2^25 rounds away. Cancelling first preserves it.
+            let value = [33_554_432.0_f32, -33_554_432.0, 1.0][rank];
+            let mut shard = [0.0];
+            order();
+            group.sum_scatter(&[value; 3], &mut shard).unwrap();
+            let mut direct = vec![value; LIMIT];
+            order();
+            group
+                .all_reduce_in_place(ReduceOp::Sum, &mut direct)
+                .unwrap();
+            // Three equal shards followed by one element reduced in rank order.
+            let input = vec![value; LIMIT + 2];
+            let mut out = vec![0.0; input.len()];
+            order();
+            group.all_reduce(ReduceOp::Sum, &input, &mut out).unwrap();
+            let mut in_place = input;
+            order();
+            group
+                .all_reduce_in_place(ReduceOp::Sum, &mut in_place)
+                .unwrap();
+            (shard[0], direct, out, in_place)
+        });
+        assert_eq!(results[0].0.to_bits(), expected.to_bits());
+        for (_, direct, out, in_place) in &results {
+            assert!(direct.iter().all(|v| v.to_bits() == 1.0_f32.to_bits()));
+            for (values, reference) in [(out, &results[0].2), (in_place, &results[0].3)] {
+                assert_eq!(values, reference);
+                assert_eq!(values[0].to_bits(), expected.to_bits());
+                assert_eq!(values[LIMIT + 1].to_bits(), 1.0_f32.to_bits());
+            }
+        }
+    }
 }
 
 #[test]

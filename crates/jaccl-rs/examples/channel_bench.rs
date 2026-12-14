@@ -1,21 +1,6 @@
 //! Compare copied, caller-directed and registered transfers on a two-rank
 //! [`Channel`]. Rank 0 requests and measures. Rank 1 replies.
-//!
-//! ```bash
-//! MLX_RANK=0 MLX_IBV_DEVICES=devices.json MLX_JACCL_COORDINATOR="$RANK0_IP:12345" \
-//!     cargo run --release --locked --example channel_bench
-//! ```
-//!
-//! `JACCL_CHANNEL_SLOTS=<rank 0>,<rank 1>` sets each rank's receive slot
-//! size in bytes (default `135168,69632`: a 1 MiB reply in 8 segments, a
-//! 129 KiB request in 2). Both ranks must agree on it.
-//! `JACCL_CHANNEL_DEPTH` sets the receive slots per rank (default 31, the
-//! most 132 KiB slots Apple's provider accepts posted at once).
-//! `JACCL_CHANNEL_ZERO_COPY=1` on both ranks adds registered sends and
-//! leased receives. Each rank checks the payload address against its
-//! receive arena and counts in-slot and staged deliveries.
-//! `JACCL_CHANNEL_PAIR=request_bytes,reply_bytes,iters` runs only that
-//! exchange in six rounds with rotating path order.
+//! See `docs/benchmarking.md` for setup and transfer options.
 
 #![allow(clippy::cast_precision_loss, reason = "rates are only reported")]
 

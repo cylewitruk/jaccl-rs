@@ -1,4 +1,5 @@
 //! Local f32 reduction kernels, with input preparation outside the timed interval.
+//! See `docs/benchmarking.md` for Criterion baselines.
 
 use std::hint::black_box;
 

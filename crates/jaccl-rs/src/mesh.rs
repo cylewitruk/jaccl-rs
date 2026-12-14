@@ -770,6 +770,13 @@ impl<L: Link> MeshGroup<L> {
     }
 
     /// Reduces `input` across ranks into `output` (same length).
+    ///
+    /// With at least three ranks, each wire handling more than 32 KiB uses
+    /// the [reduce-scatter order](Self::sum_scatter) followed by all-gather.
+    /// All ranks agree within a call. Across calls, the order can affect
+    /// floating-point sums and extrema involving NaNs or signed zeros.
+    /// Two-rank reductions, wires handling at most 32 KiB and the remainder
+    /// after equal sharding use rank order.
     pub fn all_reduce<T: Element>(
         &mut self,
         op: ReduceOp,
@@ -780,7 +787,7 @@ impl<L: Link> MeshGroup<L> {
         self.all_reduce_io(op, Io::new(input, output))
     }
 
-    /// Reduces `data` across ranks in place.
+    /// Reduces `data` in place with the same ordering as [`all_reduce`](Self::all_reduce).
     pub fn all_reduce_in_place<T: Element>(&mut self, op: ReduceOp, data: &mut [T]) -> Result<()> {
         self.all_reduce_io(op, Io::in_place(data))
     }
@@ -844,6 +851,10 @@ impl<L: Link> MeshGroup<L> {
     /// Reduce-scatter with a sum: `input` holds `size` chunks of
     /// `output.len()` elements; rank `r` receives the sum of every rank's
     /// chunk `r`.
+    ///
+    /// Each rank starts with its local chunk and adds peer contributions
+    /// in the order it observes receive completions. With three or more
+    /// ranks, floating-point sums can vary across calls.
     pub fn sum_scatter<T: Element>(&mut self, input: &[T], output: &mut [T]) -> Result<()> {
         let count = output.len();
         check_len(input.len(), count * self.size)?;

@@ -17,7 +17,7 @@ const OPTIONS: [&str; 4] = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8"];
 const USAGE: &str = "bench <mesh|ring> PEER LOCAL_IP --a LOCAL PEER [--b LOCAL PEER]
       [--baseline BINARY] [--cpp JACCL_BINARY] [--ffi FFI_BINARY]
       [--mlx LOCAL_PYTHON PEER_PYTHON (mesh only)]
-bench summarize DIRECTORY
+bench <summarize|distribution> DIRECTORY
 bench (no arguments) uses the JACCL environment on each rank";
 
 /// Prepare a non-interactive command on rank 1.
@@ -260,7 +260,7 @@ pub fn run(args: &[String]) -> Result<()> {
     )));
     result?;
     cleanup?;
-    report::summarize(&dir)
+    report::summarize(&dir, false)
 }
 
 #[cfg(test)]

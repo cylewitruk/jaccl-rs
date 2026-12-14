@@ -28,7 +28,7 @@ cargo build --release -p jaccl-rs-ffi    # target/release/libjaccl_rs_ffi.dylib
   A watchdog can't abort it, because no handle exists yet.
 - **Running alongside MLX.** A two-rank mesh with one device per peer uses one
   queue pair per rank. Count both groups against the
-  [provider limit](../../README.md#topology-and-queue-pairs). Give each group its
+  [provider limit](../../docs/hardware-setup.md#topology-and-queue-pairs). Give each group its
   own coordinator port and form the groups in the same order on every rank.
 - **Exact lengths.** `jaccl_rs_recv` must be given the exact length the peer sends, because
   message framing depends on it. For variable-size messages, send a fixed-size header first.
@@ -76,8 +76,8 @@ library dynamically, check for `connect_fd` and `set_open` by symbol.
   slot size (`recv_slot_bytes`). A message travels as one or more segments, each one whole slot of
   the peer's, so a small message costs one slot on the wire. Choose slots so the common largest
   message is a whole number of segments, and enough slots (`recv_slots`, up to 32) to hold the
-  messages in flight. Apple's provider accepts at most 1,023 4 KiB frames posted per direction, so
-  `recv_slots × slot frames` must stay within that (31 slots of 132 KiB, for example). Larger
+  messages in flight. The channel limits `recv_slots × slot frames` to 1,023
+  frames of 4 KiB, subject to the provider's queue capacity. Larger
   messages stream through the window as credit returns.
 - **Timeouts.** A `recv` on a posted request that times out poisons the channel, as does a `submit`,
   `send` or `reply` timing out after part of its message was sent. An idle `serve`, or a call still
@@ -88,7 +88,7 @@ library dynamically, check for `connect_fd` and `set_open` by symbol.
 ## Hardware check
 
 Run the [ctypes check](examples/hardware_check.py) from the workspace root on
-both ranks with the same [device map and coordinator](../../README.md#on-hardware).
+both ranks with the same [device map and coordinator](../../docs/hardware-setup.md#device-map).
 Each group or channel uses the next port above the coordinator's base port.
 
 ```bash

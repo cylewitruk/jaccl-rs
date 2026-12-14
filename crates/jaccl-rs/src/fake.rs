@@ -14,9 +14,13 @@
 
 use core::ptr::NonNull;
 use core::{fmt, slice};
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::ops::{Deref, DerefMut};
+#[cfg(test)]
+use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -27,6 +31,12 @@ use crate::error::{Error, Result};
 use crate::link::{Backend, Link};
 use crate::side_channel::AllGather;
 use crate::wire::{Destination, FRAME_SIZE, MAX_POSTED_FRAMES, PSN};
+
+#[cfg(test)]
+thread_local! {
+    /// Release a delayed peer after this thread observes its next receive.
+    pub static NEXT_RECV: Cell<Option<Arc<Barrier>>> = const { Cell::new(None) };
+}
 
 /// Memory registered with some fake links: allocated (8-byte aligned) or
 /// the caller's.
@@ -539,7 +549,13 @@ impl Link for FakeLink {
         for done in done {
             match done {
                 Done::Send(tag) => on_completion(tag, None),
-                Done::Recv(tag, buf, Some(len)) => on_completion(tag, Some((buf, len))),
+                Done::Recv(tag, buf, Some(len)) => {
+                    on_completion(tag, Some((buf, len)));
+                    #[cfg(test)]
+                    if let Some(gate) = NEXT_RECV.take() {
+                        gate.wait();
+                    }
+                }
                 Done::Recv(tag, ..) => {
                     return Err(Error::Transfer(format!("receive {tag:#x}: length error")));
                 }

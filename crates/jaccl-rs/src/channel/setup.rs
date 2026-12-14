@@ -270,10 +270,10 @@ impl<L: Link + 'static> Channel<L> {
 ///
 /// # fn main() -> jaccl_rs::Result<()> {
 /// let cx = SetupContext::new(Some(Instant::now() + Duration::from_secs(30)), None);
-/// let channel = Channel::builder("rdma_en3", ChannelOptions::default())
+/// let channel = Channel::builder("<device-to-peer>", ChannelOptions::default())
 ///     .local_id(0)
 ///     .expect_peer(3)
-///     .connect(&mut RdmaBackend::new()?, TcpDial("10.0.0.3:5000".parse().unwrap()), &cx)?;
+///     .connect(&mut RdmaBackend::new()?, TcpDial("192.0.2.3:5000".parse().unwrap()), &cx)?;
 /// # Ok(())
 /// # }
 /// ```

@@ -1,6 +1,5 @@
 //! Compare a GPU read from a leased receive slot with a CPU copy to shared
-//! Metal storage. Run `cargo run --release --example metal` on both ranks.
-//! See docs/registered-regions.md for the two-rank environment and case sizes.
+//! Metal storage. See `docs/benchmarking.md` for setup and payload sizes.
 
 #[path = "../support/channel.rs"]
 mod channel;

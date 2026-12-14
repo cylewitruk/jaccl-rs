@@ -230,8 +230,15 @@ impl<L: Link> RingWire<L> {
         } else {
             &mut self.right
         };
-        self.pool
-            .send(send_id(sz, buff, lr), [(conn, WorkId::send(buff, lr))])
+        let id = send_id(sz, buff, lr);
+        let work = WorkId::send(buff, lr);
+        // Ownership avoids a shared allocation for one frame. Multi-frame
+        // sends can have lower latency on the shared path.
+        if sz == 0 {
+            self.pool.send_one(id, conn, work)
+        } else {
+            self.pool.send(id, [(conn, work)])
+        }
     }
 
     fn recv_from(&mut self, sz: usize, buff: usize, lr: usize) -> Result<()> {

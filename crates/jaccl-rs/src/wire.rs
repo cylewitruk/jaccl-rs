@@ -17,10 +17,7 @@ pub const MAX_BUFFER_SIZE: usize = FRAME_SIZE << (BUFFER_SIZES - 1);
 pub const MAX_SEND_WR: u32 = 32;
 /// Receive queue depth.
 pub const MAX_RECV_WR: u32 = 32;
-/// The most 4 KiB frames Apple's provider accepts posted at once on each
-/// queue (send, receive) of a queue pair as deep as JACCL's (32): 1,023
-/// work, 1,024 fail with `ENOMEM` (measured, macOS 27.2), and it reports
-/// 1,023 as the queues' capacity.
+/// Maximum number of 4 KiB frames in flight per send or receive queue.
 pub const MAX_POSTED_FRAMES: usize = 1023;
 /// Completion queue depth of every connection.
 pub const CQ_ENTRIES: u32 = MAX_SEND_WR + MAX_RECV_WR;
