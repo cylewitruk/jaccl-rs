@@ -219,10 +219,19 @@ before using this configuration.
 
 ## Channel benchmarks
 
-Configure the [two-rank environment](hardware-setup.md#device-map) on both hosts
-with one device per direction. Run the same command on both ranks for each
-measurement. See [zero-copy channels](registered-regions.md) for transfer
-paths, slot sizing and buffer lifetimes.
+For hardware measurements, configure the [two-rank environment](hardware-setup.md#device-map)
+on both hosts with one device per direction. Run the same command on both ranks.
+See [zero-copy channels](registered-regions.md) for transfer paths, slot sizing
+and buffer lifetimes.
+
+### Reassembly allocations
+
+To check locally that ordered four-segment reassembly and delivery allocate
+nothing after warm-up, run the allocation test with the fake transport.
+
+```bash
+RUSTFLAGS="--cfg jaccl_bench_alloc" cargo nextest run --locked -p jaccl-rs --lib -E 'test(ordered_reassembly_reuses_storage)'
+```
 
 ### Comparing transfer paths
 

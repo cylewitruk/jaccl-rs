@@ -22,7 +22,11 @@
  * arrives); after another failure its contents are unspecified. Buffers
  * given to jaccl_rs_channel_submit_into follow their own rules there.
  *
- * Timeouts are in nanoseconds; a negative value waits indefinitely.
+ * Timeouts are in nanoseconds. A negative value waits indefinitely.
+ * For group setup, transfers and barriers, zero sets an immediate deadline.
+ * A transfer or barrier timeout stops the group. Subsequent calls to
+ * jaccl_rs_check return JACCL_RS_ERR_TIMEOUT.
+ * Use the channel operations below for nonblocking message calls.
  */
 
 #ifndef JACCL_RS_H
@@ -169,10 +173,13 @@ const char *jaccl_rs_last_error(void);
  * thread. Channels and groups share the provider's queue-pair limit.
  *
  * Unlike groups, channels are thread-safe: one thread may wait for a reply
- * while another submits or serves. timeout_ns 0 never waits for credit or
- * messages and returns JACCL_RS_ERR_WOULD_BLOCK when it would have to (it
- * may wait briefly for another call's step to finish); negative waits
- * indefinitely. A deadline that has passed is checked before each attempt.
+ * while another submits or serves. For submit, submit_into, send, reply,
+ * recv, serve and flush, timeout_ns 0 attempts the operation without
+ * waiting for credit, messages or completions. JACCL_RS_ERR_WOULD_BLOCK
+ * leaves the channel usable. Calls may briefly wait for another call's
+ * step to finish. For positive timeouts, the deadline is checked before
+ * each attempt. Exchange requires a nonzero timeout. Close consumes the
+ * handle even with timeout_ns 0.
  *
  * Faults poison the channel as they do a group: a failed transfer, an
  * abort, a recv (or exchange) on a submitted request timing out, or a

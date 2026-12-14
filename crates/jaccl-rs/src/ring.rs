@@ -11,9 +11,7 @@ use crate::error::{Error, Result};
 use crate::link::{self, Backend, Conn, Link, Pool};
 use crate::side_channel::SideChannel;
 use crate::split::{self, Workers};
-use crate::wire::{
-    BUFFER_SIZES, FRAME_SIZE, NUM_BUFFERS, RING_MAX_CONNS, SizeClasses, WorkId, WorkKind,
-};
+use crate::wire::{BUFFER_SIZES, NUM_BUFFERS, RING_MAX_CONNS, SizeClasses, WorkId, WorkKind};
 
 /// Pipelined buffers per direction.
 const PIPELINE: usize = NUM_BUFFERS;
@@ -213,13 +211,13 @@ impl<L: Link> RingWire<L> {
                     } else {
                         (right, left)
                     };
-                    sends.push(L::alloc(&[to], FRAME_SIZE << k)?);
-                    recvs.push(L::alloc(&[from], FRAME_SIZE << k)?);
+                    sends.push(link::alloc_slot(self.classes, k, &[to])?);
+                    recvs.push(link::alloc_slot(self.classes, k, &[from])?);
                 }
             }
         }
         for buf in sends.into_iter().chain(recvs) {
-            self.pool.push(Some(buf));
+            self.pool.push(buf);
         }
         Ok(())
     }
@@ -692,7 +690,13 @@ impl<L: Link> RingGroup<L> {
         let mut open = |names: &[String]| -> Result<Vec<Conn<L>>> {
             names
                 .iter()
-                .map(|name| Ok(Conn::new(backend.open(name)?, Arc::clone(&failure))))
+                .map(|name| {
+                    Conn::open(backend, name, &failure, || {
+                        let wires = names.len();
+                        let pairs = 2 * wires;
+                        format!("ring, {size} ranks, {wires} wires, {pairs} queue pairs per rank")
+                    })
+                })
                 .collect()
         };
         let lefts = open(left)?;
@@ -965,6 +969,7 @@ mod tests {
 
     use super::*;
     use crate::fake::{Fabric, Stage, local_all_gathers};
+    use crate::wire::FRAME_SIZE;
 
     /// Check the two-rank fast path and the general ring with reused send slots.
     #[test]

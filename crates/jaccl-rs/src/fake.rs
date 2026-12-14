@@ -176,6 +176,9 @@ pub struct Fabric {
     held: AtomicBool,
     fail: Mutex<Option<(Stage, Injected)>>,
     counts: Mutex<HashMap<Stage, usize>>,
+    /// Protection domains included in buffer allocations, counted per buffer.
+    #[cfg(test)]
+    pub alloc_registrations: AtomicUsize,
     live: AtomicUsize,
     /// The frames each queue takes posted, if not the default.
     frames: Mutex<Option<(usize, usize)>>,
@@ -298,6 +301,8 @@ impl Backend for FakeBackend {
             .insert(qpn, Arc::clone(&ep));
         Ok(FakeLink {
             qpn,
+            #[cfg(test)]
+            assumed_frame_limits: (false, false),
             ep,
             peer: None,
             initialised: false,
@@ -308,6 +313,9 @@ impl Backend for FakeBackend {
 
 /// An in-process UC queue pair.
 pub struct FakeLink {
+    /// Simulate unavailable queue grants independently of the frame counts.
+    #[cfg(test)]
+    pub assumed_frame_limits: (bool, bool),
     qpn: u32,
     ep: Arc<Endpoint>,
     peer: Option<Arc<Endpoint>>,
@@ -362,6 +370,10 @@ impl Link for FakeLink {
     fn alloc(links: &[&Self], len: usize) -> Result<FakeBuf> {
         if let Some(link) = links.first() {
             link.fabric.inject(Stage::Alloc)?;
+            #[cfg(test)]
+            link.fabric
+                .alloc_registrations
+                .fetch_add(links.len(), Ordering::Relaxed);
         }
         let words = NonNull::from(Box::leak(vec![0_u64; len.div_ceil(8)].into_boxed_slice()));
         Ok(FakeBuf {
@@ -418,6 +430,11 @@ impl Link for FakeLink {
         } else {
             Err((head, tail))
         }
+    }
+
+    #[cfg(test)]
+    fn assumed_frame_limits(&self) -> (bool, bool) {
+        self.assumed_frame_limits
     }
 
     fn posted_frames(&self) -> (usize, usize) {

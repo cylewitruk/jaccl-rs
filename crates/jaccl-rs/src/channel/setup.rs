@@ -622,16 +622,25 @@ fn agree<L: Link>(
     }
     let (send_frames, recv_frames) = link.posted_frames();
     let frames = |slot: usize| slot / FRAME_SIZE;
+    let limit = |assumed: bool| {
+        if assumed {
+            "provider grant unavailable, assuming"
+        } else {
+            "provider granted"
+        }
+    };
     if options.recv_slots * frames(options.slot_bytes()) > recv_frames {
         return Err(Error::InvalidArgument(format!(
-            "recv_slots × slot frames must be at most {recv_frames}, what the queue pair takes posted"
+            "recv_slots × slot frames exceeds the receive queue limit ({} {recv_frames} frames)",
+            limit(link.assumed_frame_limits().1)
         )));
     }
     let send_slots = send_slots(options, theirs).min(send_frames / frames(theirs.slot_bytes));
     if send_slots == 0 {
         return Err(Error::InvalidArgument(format!(
-            "the queue pair takes {send_frames} frames of sends posted, fewer than one of {label}'s {}-byte slots",
-            theirs.slot_bytes
+            "send queue cannot fit one of {label}'s {}-byte slots ({} {send_frames} frames)",
+            theirs.slot_bytes,
+            limit(link.assumed_frame_limits().0)
         )));
     }
     Ok(Agreed {
