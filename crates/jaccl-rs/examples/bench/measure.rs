@@ -255,7 +255,22 @@ fn batch<L: Link>(
     measure_calls(target, rank, calls)
 }
 
-/// Rotate operation order within each trial and retain samples after warm-up.
+/// Balance positions and immediate predecessors within each block of 18 trials.
+/// Keep the native driver's order in sync (`jaccl_bench.cpp`).
+fn operation_index(trial: usize, step: usize) -> usize {
+    // Alternate positive and negative offsets, then mirror the next nine rows.
+    const OFFSETS: [usize; FORMS.len()] = [0, 1, 8, 2, 7, 3, 6, 4, 5];
+    let n = FORMS.len();
+    let offset = OFFSETS[step];
+    let shift = if (trial / n).is_multiple_of(2) {
+        offset
+    } else {
+        n - offset
+    };
+    (trial + shift) % n
+}
+
+/// Retain samples after warm-up, varying the operation order between trials.
 pub fn run<L: Link>(mut target: Target<L>, raw: bool) -> Result<()> {
     let rank = call!(target, rank());
     let size = call!(target, size());
@@ -287,7 +302,7 @@ pub fn run<L: Link>(mut target: Target<L>, raw: bool) -> Result<()> {
         let mut out = vec![0.0; data.inputs.len()];
         for trial in 0..WARMUP + trials(kib) {
             for step in 0..FORMS.len() {
-                let (name, op) = FORMS[(trial + step) % FORMS.len()];
+                let (name, op) = FORMS[operation_index(trial, step)];
                 if matches!(op, Operation::Scatter) && !data.sum.len().is_multiple_of(size) {
                     continue;
                 }
@@ -309,6 +324,42 @@ pub fn run<L: Link>(mut target: Target<L>, raw: bool) -> Result<()> {
         report::local(&results);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod schedule {
+    use std::array;
+
+    use super::{FORMS, WARMUP, operation_index};
+
+    /// Each operation occupies each position and follows each other operation twice.
+    #[test]
+    fn balanced_positions_and_predecessors() {
+        const N: usize = FORMS.len();
+        let mut positions = [[0; N]; N];
+        let mut pairs = [[0; N]; N];
+        // A measured window can start partway through the cycle after warm-up.
+        for trial in WARMUP..WARMUP + 2 * N {
+            let row: [_; N] = array::from_fn(|step| operation_index(trial, step));
+            let mut seen = [false; N];
+            for (step, &op) in row.iter().enumerate() {
+                assert_eq!(operation_index(trial + 2 * N, step), op);
+                assert!(!seen[op]);
+                seen[op] = true;
+                positions[step][op] += 1;
+            }
+            for &[a, b] in row.array_windows() {
+                pairs[a][b] += 1;
+            }
+        }
+
+        assert_eq!(positions, [[2; N]; N]);
+        for (i, row) in pairs.iter().enumerate() {
+            let mut expected = [2; N];
+            expected[i] = 0;
+            assert_eq!(row, &expected);
+        }
+    }
 }
 
 #[cfg(all(test, feature = "fake"))]
