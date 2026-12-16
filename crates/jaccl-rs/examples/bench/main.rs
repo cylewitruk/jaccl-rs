@@ -20,6 +20,7 @@ use jaccl_rs::RdmaLink;
 use jaccl_rs::{Config, RdmaBackend, RingGroup, SideChannel, SizeClasses, TcpAllGather};
 
 use measure::Target;
+use report::View;
 
 /// Independent runs per link configuration and build.
 const RUNS: usize = 6;
@@ -56,9 +57,11 @@ fn main() -> Result<()> {
             let group = jaccl_rs::init(&Config::from_env()?)?;
             measure::run(Target::Configured(group), false)
         }
-        [cmd, dir] if cmd == "summarize" || cmd == "distribution" => {
-            report::summarize(Path::new(dir), cmd == "distribution")
+        [cmd, dir] if cmd == "summarize" => report::summarize(Path::new(dir), View::Summary),
+        [cmd, dir] if cmd == "distribution" => {
+            report::summarize(Path::new(dir), View::Distribution)
         }
+        [cmd, dir] if cmd == "ranks" => report::summarize(Path::new(dir), View::Ranks),
         [mode, rank, coordinator, json] if rank == "0" || rank == "1" => {
             // A peer can exit while the other rank is waiting in a collective.
             thread::spawn(|| {

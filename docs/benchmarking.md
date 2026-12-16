@@ -93,6 +93,15 @@ order across six rounds. The full sweep uses three warm-ups and 5–200 timed ca
 per operation and size. Group setup, synchronization before each trial and
 result checks are outside the timer.
 
+For single calls, the Rust and native C++ drivers vary which operation runs
+just before each measurement. In any 18 consecutive trials with all nine operations, each
+operation appears twice in each position and follows each other operation
+twice within trials. Transitions between trials and partial blocks are
+unbalanced. The 1,000-call profile has 55 complete blocks and 10 extra
+trials. Some large sizes in the full sweep have fewer than 18 trials.
+Use the same driver revision for both builds when comparing libraries.
+The mixed batch keeps its rotating order.
+
 ### Replaying results
 
 Set `RUN_DIR` to the directory printed by the runner for the run you want
@@ -101,12 +110,26 @@ to inspect. Use the same runner build for replay.
 ```bash
 target/release/examples/bench summarize "$RUN_DIR"
 target/release/examples/bench distribution "$RUN_DIR"
+target/release/examples/bench ranks "$RUN_DIR"
 ```
 
 `distribution` reports the median of the six run p50s, the median of the
 six run p99s, and the lowest and highest run p50. Each trial uses the larger
 of the two rank samples. The p99 uses nearest rank and equals the maximum
 for runs of fewer than 100 trials.
+
+`ranks` reports arithmetic means across all matched trials from all six runs.
+It shows each rank separately, the mean of both ranks, half the mean absolute
+difference between ranks, and the mean of the per-trial maxima. The last
+column is the sum of the preceding two, before rounding. For example, a
+3 µs call on one rank and a 5 µs call on the other contribute 4 µs to the
+pair mean and 1 µs to the half-gap.
+
+Each rank starts its own timer when it leaves the barrier. Ranks can leave
+at different times, carrying timing differences from one call into the next.
+The gap can also reflect peer waiting or local work. The samples alone
+cannot distinguish these causes. Use `distribution` for percentiles and
+interpret changes near one clock tick with care.
 
 The summary reports latency in µs and throughput in decimal GB/s.
 Reductions use f32. Throughput counts input bytes per rank. In a two-rank

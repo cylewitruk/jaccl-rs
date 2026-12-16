@@ -1,5 +1,7 @@
 //! The fully connected mesh group (`MeshGroup` / `MeshImpl`).
 
+#[cfg(all(target_arch = "aarch64", target_vendor = "apple", not(miri)))]
+use core::arch::asm;
 use core::{array, mem};
 use std::sync::Arc;
 
@@ -10,6 +12,8 @@ use crate::error::{Error, Result};
 use crate::link::{self, Backend, Conn, Link, Pool};
 use crate::side_channel::SideChannel;
 use crate::split::{self, Workers};
+#[cfg(all(target_arch = "aarch64", target_vendor = "apple", not(miri)))]
+use crate::wire::FRAME_SIZE;
 use crate::wire::{
     BUFFER_SIZES, Destination, MAX_BUFFER_SIZE, MESH_MAX_PEERS, MESH_MULTI_WIRE_MIN_BYTES,
     NUM_BUFFERS, SizeClasses, WorkId, WorkKind,
@@ -78,6 +82,34 @@ struct MeshWire<L: Link> {
 fn staging<T: Element>(staging: &mut [u64], buff: usize, n: usize) -> &mut [T] {
     let per = mem::size_of_val(staging) / PIPELINE / mem::size_of::<T>();
     &mut bytemuck::cast_slice_mut::<u64, T>(staging)[buff * per..][..n]
+}
+
+/// Prefetch the final KiB of the first frame before the two-rank reduction.
+#[cfg(all(target_arch = "aarch64", target_vendor = "apple", not(miri)))]
+#[inline]
+fn prefetch_received(bytes: &[u8]) {
+    const LINE_BYTES: usize = 128;
+    // Skip the prefix targeted by librdma-rs's receive hints. This is only a tuning choice.
+    const PREFIX_LINES: usize = 24;
+
+    let Some(tail) = bytes.get(PREFIX_LINES * LINE_BYTES..) else {
+        return;
+    };
+
+    for line in tail
+        .chunks(LINE_BYTES)
+        .take(FRAME_SIZE / LINE_BYTES - PREFIX_LINES)
+    {
+        // SAFETY: Each chunk is nonempty and belongs to the completed receive.
+        // PRFM only hints at a read. It does not modify memory or registers.
+        unsafe {
+            asm!(
+                "prfm pldl1keep, [{ptr}]",
+                ptr = in(reg) line.as_ptr(),
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+    }
 }
 
 impl<L: Link> MeshWire<L> {
@@ -252,6 +284,9 @@ impl<L: Link> MeshWire<L> {
             for work in &wcs {
                 if work.kind == WorkKind::Recv {
                     let recv = self.pool.view::<T>(self.layout.recv(sz, 0, peer), count)?;
+                    #[cfg(all(target_arch = "aarch64", target_vendor = "apple", not(miri)))]
+                    prefetch_received(bytemuck::cast_slice(recv));
+
                     match (rank, io.input()) {
                         (0, Some(local)) => op.reduce_to(io.output(), local, recv),
                         (_, Some(local)) => op.reduce_to(io.output(), recv, local),
