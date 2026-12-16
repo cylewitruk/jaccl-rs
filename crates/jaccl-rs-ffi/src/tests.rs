@@ -1,7 +1,8 @@
-//! The ABI's logic on fake groups, through the same generic functions the
-//! exported ones call.
+//! ABI checks on fake groups and an opt-in two-host benchmark.
 
+use std::cell::Cell;
 use std::ffi::CStr;
+use std::mem::MaybeUninit;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
@@ -13,6 +14,88 @@ use jaccl_rs::{SideChannel, SizeClasses};
 use super::*;
 
 const DEVICES: &CStr = c"[[null, \"rdma_en0\"], [\"rdma_en0\", null]]";
+
+thread_local! {
+    /// Only the hardware benchmark enables timing on its calling thread.
+    pub static INIT_TIME: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Measure the output initialization inside each complete C ABI call.
+#[test]
+#[ignore = "requires two RDMA hosts"]
+fn output_initialization() {
+    const TIMEOUT: i64 = 10_000_000_000;
+    const WARMUP: usize = 5;
+    const SAMPLES: usize = 51;
+    let config = Config::from_env()
+        .unwrap()
+        .with_setup_timeout(Some(Duration::from_secs(30)));
+    assert_eq!(config.size(), 2);
+    let mut group = Handle::new(jaccl_rs::init(&config).unwrap()).unwrap();
+    let rank = group.rank;
+
+    println!("rank,operation,output_bytes,trial,init_ns,call_ns,init_percent");
+    for len in [64 * 1024, 4 * 1024 * 1024, 32 * 1024 * 1024] {
+        // Compare equal output sizes. Each rank receives in turn.
+        for receiver in [None, Some(0), Some(1)] {
+            let gather = receiver.is_none();
+            let sending = receiver.is_some_and(|dst| dst != rank);
+            let n = if gather { len / 2 } else { len };
+            let input = vec![if rank == 0 { 0x55_u8 } else { 0xaa }; n];
+            let mut output = vec![0xcc_u8; len];
+            let src = input.as_ptr().cast();
+            let mut samples = Vec::with_capacity(SAMPLES);
+
+            for trial in 0..WARMUP + SAMPLES {
+                // SAFETY: the group is live throughout the trial.
+                let ready = unsafe { jaccl_rs_barrier(&raw mut group, TIMEOUT) };
+                assert_eq!(ready, status::OK, "{}", last_error());
+                if sending {
+                    // SAFETY: input holds n bytes until the send returns.
+                    let sent = unsafe { jaccl_rs_send(&raw mut group, src, n, 1 - rank, TIMEOUT) };
+                    assert_eq!(sent, status::OK, "{}", last_error());
+                    continue;
+                }
+
+                let dst = output.as_mut_ptr().cast();
+                // A missing measurement must fail the interval check.
+                INIT_TIME.set(Some(Duration::MAX));
+                let start = Instant::now();
+                // SAFETY: input and output are disjoint, live and sized for
+                // this operation. Only the call accesses output.
+                let result = unsafe {
+                    if gather {
+                        jaccl_rs_all_gather(&raw mut group, src, n, dst, len, TIMEOUT)
+                    } else {
+                        jaccl_rs_recv(&raw mut group, dst, len, 1 - rank, TIMEOUT)
+                    }
+                };
+                let elapsed = start.elapsed();
+                let init = INIT_TIME.take().unwrap();
+                assert_eq!(result, status::OK, "{}", last_error());
+                assert!(init <= elapsed);
+                for (i, chunk) in output.chunks_exact(n).enumerate() {
+                    let from_zero = if gather { i == 0 } else { rank == 1 };
+                    let expected = if from_zero { 0x55 } else { 0xaa };
+                    assert!(chunk.iter().all(|&byte| byte == expected));
+                }
+                if trial >= WARMUP {
+                    samples.push((init, elapsed));
+                }
+            }
+
+            let op = if gather { "all_gather" } else { "recv" };
+            for (trial, (init, call)) in samples.into_iter().enumerate() {
+                let share = 100.0 * init.as_secs_f64() / call.as_secs_f64();
+                println!(
+                    "{rank},{op},{len},{trial},{},{},{share:.3}",
+                    init.as_nanos(),
+                    call.as_nanos()
+                );
+            }
+        }
+    }
+}
 
 /// A two-rank mesh of fake handles, in rank order.
 fn pair() -> Vec<Arc<Handle<FakeLink>>> {
@@ -73,7 +156,7 @@ fn reports_the_abi_version() {
 }
 
 #[test]
-fn all_gather_through_the_abi() {
+fn all_gather_and_recv_initialize_c_output() {
     let handles = pair();
     let threads: Vec<_> = handles
         .iter()
@@ -81,8 +164,8 @@ fn all_gather_through_the_abi() {
             let raw = Raw::of(handle);
             thread::spawn(move || {
                 let rank = u8::try_from(raw.recv_rank()).unwrap();
-                let input = [rank; 4];
-                let mut output = [0_u8; 8];
+                let input = [rank + 1; 4];
+                let mut output = MaybeUninit::<[u8; 8]>::uninit();
                 // SAFETY: a live handle and buffers of the given lengths.
                 let status = unsafe {
                     all_gather(
@@ -94,15 +177,27 @@ fn all_gather_through_the_abi() {
                         -1,
                     )
                 };
-                (status, output)
+                assert_eq!(status, status::OK);
+                // SAFETY: the successful gather wrote both four-byte inputs.
+                assert_eq!(unsafe { output.assume_init() }, [1, 1, 1, 1, 2, 2, 2, 2]);
+
+                if rank == 0 {
+                    // SAFETY: the handle and input stay live for the send.
+                    let sent = unsafe { send(raw.0, input.as_ptr().cast(), 4, 1, -1) };
+                    assert_eq!(sent, status::OK);
+                } else {
+                    let mut received = MaybeUninit::<[u8; 4]>::uninit();
+                    // SAFETY: the handle is live and four bytes are writable.
+                    let got = unsafe { recv(raw.0, received.as_mut_ptr().cast(), 4, 0, -1) };
+                    assert_eq!(got, status::OK);
+                    // SAFETY: the successful receive wrote all four bytes.
+                    assert_eq!(unsafe { received.assume_init() }, [1; 4]);
+                }
             })
         })
         .collect();
     for thread in threads {
-        assert_eq!(
-            thread.join().unwrap(),
-            (status::OK, [0, 0, 0, 0, 1, 1, 1, 1])
-        );
+        thread.join().unwrap();
     }
 }
 
@@ -124,6 +219,19 @@ fn a_second_call_is_busy_and_an_abort_ends_the_first() {
     let busy = unsafe { recv(raw.0, output.as_mut_ptr().cast(), 64, 1, -1) };
     assert_eq!(busy, status::BUSY);
     assert!(last_error().contains("another call"), "{}", last_error());
+    let input = [1_u8; 32];
+    // SAFETY: the buffers are disjoint and correctly sized for two ranks.
+    let busy = unsafe {
+        all_gather(
+            raw.0,
+            input.as_ptr().cast(),
+            32,
+            output.as_mut_ptr().cast(),
+            64,
+            -1,
+        )
+    };
+    assert_eq!(busy, status::BUSY);
     assert_eq!(
         output, [0xaa; 64],
         "a rejected call leaves its output untouched"
@@ -190,8 +298,8 @@ fn rejects_invalid_arguments_without_poisoning() {
     let handles = pair();
     let raw = Raw::of(&handles[0]).0;
     let input = [0_u8; 8];
-    let mut output = [0_u8; 16];
-    let (input, output) = (input.as_ptr().cast(), output.as_mut_ptr().cast());
+    let mut storage = [0xaa_u8; 16];
+    let (input, output) = (input.as_ptr().cast(), storage.as_mut_ptr().cast());
     let expect = |status: i32, message: &str| {
         assert_eq!(status, status::INVALID, "{message}");
         assert!(
@@ -211,6 +319,7 @@ fn rejects_invalid_arguments_without_poisoning() {
     // SAFETY: as above.
     let overlap = unsafe { all_gather(raw, output, 8, output, 16, -1) };
     expect(overlap, "overlap");
+    assert_eq!(storage, [0xaa; 16]);
     // SAFETY: as above.
     let negative = unsafe { send(raw, input, 8, -1, -1) };
     expect(negative, "dst -1");

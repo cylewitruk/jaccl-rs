@@ -10,9 +10,34 @@ links idle.
 | [Mesh and ring](#collectives) | Rank 0 launches both ranks over SSH | Collective latency, throughput and [MLX comparisons](#comparison-options) |
 | [Small messages](#sustained-small-messages) | Rank 0 | Sustained latency and [back-to-back mesh batches](#back-to-back-mesh) |
 | [Allocations](#single-wire-allocations) | Rank 0 | Rust heap allocations per call |
+| [C output initialization](#c-output-initialization) | Both ranks | Time spent zeroing receive and all-gather output |
 | [Channels](#channel-benchmarks) | Both ranks | Copied, caller-directed and registered transfers |
 | [Metal](#metal-receive-latency) | Both ranks | GPU input readiness and completion |
 | [Raw RDMA](#raw-rdma) | Both ranks | Registered-buffer round trips without the channel protocol |
+
+## C output initialization
+
+Set `MLX_RANK`, `MLX_IBV_DEVICES` and `MLX_JACCL_COORDINATOR` as in the
+[hardware setup](hardware-setup.md#device-map). Build on both hosts before
+starting the ignored test on both ranks.
+
+```bash
+cargo test --locked --release -p jaccl-rs-ffi --lib --no-run
+cargo test --locked --release -p jaccl-rs-ffi --lib -- tests::output_initialization --exact --ignored --nocapture
+```
+
+Each rank reports 51 samples after five warm-ups for each operation and
+output size (64 KiB, 4 MiB and 32 MiB). Each rank contributes half the
+all-gather output. For receive, the ranks take turns receiving the entire
+output. Buffers are reused and checked after each call.
+
+The test times the zero fill inside the C entry point. `init_percent` is
+`100 × init_ns / call_ns` for the same call. The full call includes the
+inner timer and any peer wait. The barrier, verification and reporting
+are outside the timer. Compare the median share separately per rank,
+operation and output size. Removing the pass may also change cache
+behavior and overlap with the peer, so a speedup requires a separate
+end-to-end comparison.
 
 ## Local reductions
 
