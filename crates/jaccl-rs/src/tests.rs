@@ -250,20 +250,36 @@ fn mesh_all_reduce() {
 /// Rank one is the right operand even when its destination is also its input.
 #[test]
 fn mesh_pair_preserves_operand_order() {
-    mesh(2, 1).run(|rank, group| {
-        let nan = f32::from_bits(0x7fc0_0001);
-        let rows = [[0.0, -0.0, nan, 2.0], [-0.0, 0.0, 1.0, nan]];
-        for op in [ReduceOp::Min, ReduceOp::Max] {
-            let mut expected = rows[0];
-            op.reduce_into(&mut expected, &rows[1]);
-            let mut out = [0.0; 4];
-            group.all_reduce(op, &rows[rank], &mut out).unwrap();
-            assert_eq!(out.map(f32::to_bits), expected.map(f32::to_bits));
-            let mut data = rows[rank];
-            group.all_reduce_in_place(op, &mut data).unwrap();
-            assert_eq!(data.map(f32::to_bits), expected.map(f32::to_bits));
-        }
-    });
+    for size in [2, 3, 4] {
+        let topology = Topology {
+            classes: SizeClasses::FrameOnly,
+            ..mesh(size, 1)
+        };
+        topology.run(move |rank, group| {
+            let nan = f32::from_bits(0x7fc0_0001);
+            let rows = [
+                [0.0, -0.0, nan, 2.0],
+                [-0.0, 0.0, 1.0, nan],
+                [nan, 1.0, -0.0, 0.0],
+                [1.0, nan, 0.0, -0.0],
+            ];
+            // A single frame, then two full frames and a short tail.
+            for repeats in [1, 513] {
+                let inputs: Vec<_> = rows[..size].iter().map(|row| row.repeat(repeats)).collect();
+                for op in [ReduceOp::Min, ReduceOp::Max] {
+                    let expected = reference(op, &inputs);
+                    let mut out = vec![0.0; expected.len()];
+                    group.all_reduce(op, &inputs[rank], &mut out).unwrap();
+                    let mut data = inputs[rank].clone();
+                    group.all_reduce_in_place(op, &mut data).unwrap();
+                    for ((a, b), want) in out.iter().zip(&data).zip(expected) {
+                        assert_eq!(a.to_bits(), want.to_bits());
+                        assert_eq!(b.to_bits(), want.to_bits());
+                    }
+                }
+            }
+        });
+    }
 }
 
 /// Force each peer to arrive first at rank zero without relying on scheduling.
@@ -438,7 +454,11 @@ fn frame_only_size_classes() {
         ..mesh(2, 1)
     };
     check_all_gather(pair, 50_000);
-    check_all_reduce(pair, 3000, ReduceOp::Sum, true);
+    for size in [2, 3, 4] {
+        for in_place in [false, true] {
+            check_all_reduce(Topology { size, ..pair }, 3001, ReduceOp::Sum, in_place);
+        }
+    }
     for shape in [mesh(3, 1), ring(3, 1)] {
         let topology = Topology {
             classes: SizeClasses::FrameOnly,
