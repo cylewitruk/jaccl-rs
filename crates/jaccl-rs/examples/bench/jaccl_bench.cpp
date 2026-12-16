@@ -43,7 +43,17 @@ void measure(jaccl::Group& group, std::vector<Sample>& results, int kib,
   }
 }
 
-/// Compare all operations in the Rust driver's rotating order on matching inputs.
+/// Match operation_index in measure.rs, including the mirrored second block.
+constexpr int operation_index(int trial, int step) {
+  constexpr int offsets[] = {0, 1, 8, 2, 7, 3, 6, 4, 5};
+  const int shift = (trial / 9) % 2 == 0 ? offsets[step] : 9 - offsets[step];
+  return (trial + shift) % 9;
+}
+
+static_assert(operation_index(0, 1) == 1 && operation_index(9, 1) == 8);
+static_assert(operation_index(2000, 8) == 7 && operation_index(2018, 8) == 7);
+
+/// Compare all operations in the Rust driver's order on matching inputs.
 void payload(jaccl::Group& group, std::vector<Sample>& results,
              int kib, int warmup, int trials, bool batch) {
   const int rank = group.rank();
@@ -134,7 +144,7 @@ void payload(jaccl::Group& group, std::vector<Sample>& results,
   }
   for (int i = 0; i < warmup + trials; ++i) {
     for (int step = 0; step < 9; ++step) {
-      dispatch((i + step) % 9, [&](auto name, Values expected, bool in_place, auto op) {
+      dispatch(operation_index(i, step), [&](auto name, Values expected, bool in_place, auto op) {
         auto dst = std::span(out).first(expected.size());
         prepare(dst, in_place);
         const float* src = in_place ? dst.data() : input.data();

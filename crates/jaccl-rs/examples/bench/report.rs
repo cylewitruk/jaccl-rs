@@ -12,6 +12,51 @@ mod stats;
 
 use stats::median;
 
+/// Statistics to report from a saved comparison.
+#[derive(Clone, Copy)]
+pub enum View {
+    /// Median latency and throughput or allocation count.
+    Summary,
+    /// Run percentiles and range of medians.
+    Distribution,
+    /// Per-rank means and the effect of taking each trial's maximum.
+    Ranks,
+}
+
+/// Sums over matched trials, including trials where the slower rank changes.
+#[derive(Default)]
+struct RankTotals {
+    /// Sum of samples on each rank.
+    sums: [u128; 2],
+    /// Sum of absolute differences within each trial.
+    gap: u128,
+    /// Number of pairs.
+    count: u64,
+}
+
+impl RankTotals {
+    /// Accumulates a single pair before any sorting or averaging.
+    fn record(&mut self, a: u64, b: u64) {
+        self.sums[0] += u128::from(a);
+        self.sums[1] += u128::from(b);
+        self.gap += u128::from(a.abs_diff(b));
+        self.count += 1;
+    }
+
+    /// The mean maximum is the mean of both ranks plus half their mean absolute gap.
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "reporting bounded sample totals"
+    )]
+    fn means(&self) -> [f64; 5] {
+        let count = self.count as f64;
+        let [a, b] = self.sums.map(|sum| sum as f64 / count);
+        let center = a.midpoint(b);
+        let half_gap = self.gap as f64 / (2.0 * count);
+        [a, b, center, half_gap, center + half_gap]
+    }
+}
+
 /// The barrier has a single latency series independent of payload size.
 fn series(mlx: bool) -> impl Iterator<Item = (usize, &'static str)> {
     [(0, "barrier")].into_iter().chain(
@@ -104,31 +149,46 @@ fn percentiles(values: &mut [f64]) -> (f64, f64) {
 
 /// Combine each trial's larger rank sample, then summarize across runs.
 #[allow(clippy::cast_precision_loss, reason = "reporting elapsed times")]
-fn report(dir: &Path, case: &str, build: &str, distribution: bool) -> Result<()> {
+fn report(dir: &Path, case: &str, build: &str, view: View) -> Result<()> {
     let mlx = build == "mlx";
     let mut runs = BTreeMap::new();
+    let mut ranks = BTreeMap::new();
     for run in 0..RUNS {
         let read = |rank| fs::read_to_string(dir.join(format!("{run}-{case}-{build}-{rank}.txt")));
         let (a, b) = (read(0)?, read(1)?);
         let (a, b) = (samples(&a, mlx)?, samples(&b, mlx)?);
         for (kib, form) in series(mlx) {
-            let mut times: Vec<_> = (0..trials(kib))
-                .map(|trial| {
-                    let key = (kib, form, trial);
-                    a[&key].max(b[&key]) as f64
-                })
-                .collect();
+            let pairs = (0..trials(kib)).map(|trial| {
+                let key = (kib, form, trial);
+                (a[&key], b[&key])
+            });
+            if matches!(view, View::Ranks) {
+                let totals = ranks.entry((kib, form)).or_insert_with(RankTotals::default);
+                for (left, right) in pairs {
+                    totals.record(left, right);
+                }
+                continue;
+            }
+
+            let mut times: Vec<_> = pairs.map(|(left, right)| left.max(right) as f64).collect();
             let (medians, tails) = runs
                 .entry((kib, form))
                 .or_insert(([0.0; RUNS], [0.0; RUNS]));
             (medians[run], tails[run]) = percentiles(&mut times);
         }
     }
+    let scale = if cfg!(jaccl_bench_alloc) { 1.0 } else { 1000.0 };
+    for ((kib, form), totals) in ranks {
+        print!("{case} {build} {kib} {form}");
+        for value in totals.means() {
+            print!(" {:.3}", value / scale);
+        }
+        println!();
+    }
     for ((kib, form), (mut medians, mut tails)) in runs {
         print!("{case} {build} ");
         let p50 = median(&mut medians);
-        if distribution {
-            let scale = if cfg!(jaccl_bench_alloc) { 1.0 } else { 1000.0 };
+        if matches!(view, View::Distribution) {
             print!("{kib} {form}");
             for value in [p50, median(&mut tails), medians[0], medians[RUNS - 1]] {
                 print!(" {:.3}", value / scale);
@@ -142,21 +202,25 @@ fn report(dir: &Path, case: &str, build: &str, distribution: bool) -> Result<()>
 }
 
 /// Use the configuration saved at launch so a missing case fails replay.
-pub fn summarize(dir: &Path, distribution: bool) -> Result<()> {
+pub fn summarize(dir: &Path, view: View) -> Result<()> {
     let plan = fs::read_to_string(dir.join("plan.txt"))?;
-    if distribution {
-        let unit = if cfg!(jaccl_bench_alloc) {
-            "allocations"
-        } else {
-            "us"
-        };
-        println!("links build KiB operation p50_{unit} p99_{unit} min_p50_{unit} max_p50_{unit}");
+    let unit = if cfg!(jaccl_bench_alloc) {
+        "allocations"
     } else {
-        println!("links build KiB operation {UNITS}");
+        "us"
+    };
+    match view {
+        View::Summary => println!("links build KiB operation {UNITS}"),
+        View::Distribution => println!(
+            "links build KiB operation p50_{unit} p99_{unit} min_p50_{unit} max_p50_{unit}"
+        ),
+        View::Ranks => println!(
+            "links build KiB operation mean_rank0_{unit} mean_rank1_{unit} mean_pair_{unit} mean_half_gap_{unit} mean_max_{unit}"
+        ),
     }
     for line in plan.lines() {
         let (case, build) = line.split_once(' ').ok_or("invalid benchmark plan")?;
-        report(dir, case, build, distribution)?;
+        report(dir, case, build, view)?;
     }
     Ok(())
 }
@@ -165,7 +229,21 @@ pub fn summarize(dir: &Path, distribution: bool) -> Result<()> {
 mod tests {
     use std::fmt::Write as _;
 
-    use super::{SUFFIX, median, percentiles, samples, series, trials};
+    use super::{RankTotals, SUFFIX, median, percentiles, samples, series, trials};
+
+    /// Taking the difference of the means would hide alternating slow ranks.
+    #[test]
+    fn rank_gap_preserves_pairing() {
+        let mut totals = RankTotals::default();
+        totals.record(3, 9);
+        totals.record(8, 2);
+        totals.record(4, 4);
+
+        assert_eq!(
+            totals.means().map(f64::to_bits),
+            [5., 5., 5., 2., 7.].map(f64::to_bits)
+        );
+    }
 
     /// Six-run medians must average the middle pair without rounding.
     #[test]
