@@ -410,21 +410,22 @@ dependencies = [
 
 [[package]]
 name = "librdma-rs"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d02b7e7565892db450bfc4f781b10587fc3dfa1d05443f0ffad26b97b323f93"
+checksum = "d6bb54ac104525bc488c8132e95ec67b085c43732d31f033b7eca15ba499303a"
 dependencies = [
  "arrayvec",
  "bitflags",
  "libc",
  "librdma-sys",
+ "rustc-hash",
 ]
 
 [[package]]
 name = "librdma-sys"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d4b06f2558cc073d1a26ff436be0fd0d32801dab92c25f567350e9c9ccd8530"
+checksum = "6dc3ba8ece890d235be893bd2fbd2d32251d0ced97e5cb8bf94052072134c7c8"
 dependencies = [
  "libc",
  "libloading",
@@ -631,6 +632,12 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "rustc-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf"
 
 [[package]]
 name = "rustix"
