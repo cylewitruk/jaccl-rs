@@ -18,6 +18,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 jaccl-rs.workspace = true
 libc.workspace = true
+half.workspace = true
+num-complex.workspace = true
 
 [dev-dependencies]
 jaccl-rs = { workspace = true, features = ["fake"] }

@@ -242,6 +242,21 @@ fn rejects_invalid_arguments() {
     assert!(last_error().contains("options size"), "{}", last_error());
 }
 
+/// Invalid region queries clear a writable result and reject a missing output.
+#[test]
+fn region_data_validates_and_clears_the_output() {
+    // SAFETY: both missing arguments are accepted for validation.
+    let missing = unsafe { region::jaccl_rs_region_data(None, ptr::null_mut()) };
+    assert_eq!(missing, status::INVALID);
+    assert!(last_error().contains("out is NULL"));
+
+    let mut out = ptr::dangling_mut();
+    // SAFETY: the missing region is rejected and out is writable.
+    let invalid = unsafe { region::jaccl_rs_region_data(None, &raw mut out) };
+    assert_eq!(invalid, status::INVALID);
+    assert!(out.is_null());
+}
+
 #[test]
 fn options_read_only_their_size_until_it_matches() {
     /// Just the leading size field, aligned like the struct, as an older,
@@ -326,7 +341,7 @@ fn options_of_either_version_are_read() {
         ..jaccl_rs_channel_options::default()
     };
     // SAFETY: a whole struct, of which the version 1 prefix is read.
-    let v1 = unsafe { super::options(&raw const given) }.unwrap();
+    let (v1, _) = unsafe { super::options(&raw const given) }.unwrap();
     assert_eq!((v1.recv_slots, v1.recv_slot_bytes), (16, None));
     let given = jaccl_rs_channel_options {
         size: u32::try_from(mem::size_of::<jaccl_rs_channel_options>()).unwrap(),
@@ -334,7 +349,7 @@ fn options_of_either_version_are_read() {
         ..given
     };
     // SAFETY: a whole struct.
-    let v2 = unsafe { super::options(&raw const given) }.unwrap();
+    let (v2, _) = unsafe { super::options(&raw const given) }.unwrap();
     assert_eq!(v2.recv_slot_bytes, Some(8192));
 }
 
@@ -483,7 +498,7 @@ mod connect_fd {
         // SAFETY: `fd` is handed over; the string and out-pointer are valid.
         let status = unsafe {
             super::connect_fd(
-                || Ok(fabric.backend()),
+                |_| Ok(fabric.backend()),
                 fd,
                 device.as_ptr(),
                 ptr::null(),
@@ -585,7 +600,7 @@ mod connect_fd {
         // SAFETY: `a` is handed over; the string is valid; out is NULL.
         let status = unsafe {
             super::connect_fd(
-                || Ok(fabric.backend()),
+                |_| Ok(fabric.backend()),
                 a.into_raw_fd(),
                 device.as_ptr(),
                 ptr::null(),

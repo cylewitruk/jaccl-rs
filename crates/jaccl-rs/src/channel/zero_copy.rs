@@ -463,7 +463,19 @@ impl<L: Link> Channel<L> {
         len: usize,
         deadline: Option<Instant>,
     ) -> Result<Sent<L>, RegionError<L>> {
-        self.post_region((Kind::OneWay, tag, 0), buf, len, deadline)
+        self.post_region((Kind::OneWay, tag, 0), buf, len, Wait::Until(deadline))
+            .map(|(_, sent)| sent)
+    }
+
+    /// Attempt the entire send without waiting for credit.
+    #[allow(clippy::result_large_err, reason = "returns the buffer")]
+    pub fn try_send_region(
+        &self,
+        tag: u64,
+        buf: L::Buf,
+        len: usize,
+    ) -> Result<Sent<L>, RegionError<L>> {
+        self.post_region((Kind::OneWay, tag, 0), buf, len, Wait::Try)
             .map(|(_, sent)| sent)
     }
 
@@ -477,7 +489,19 @@ impl<L: Link> Channel<L> {
         len: usize,
         deadline: Option<Instant>,
     ) -> Result<(Ticket, Sent<L>), RegionError<L>> {
-        self.post_region((Kind::Request, tag, 0), buf, len, deadline)
+        self.post_region((Kind::Request, tag, 0), buf, len, Wait::Until(deadline))
+            .map(|(id, sent)| (Ticket(id), sent))
+    }
+
+    /// Attempt the entire submit without waiting for credit.
+    #[allow(clippy::result_large_err, reason = "returns the buffer")]
+    pub fn try_submit_region(
+        &self,
+        tag: u64,
+        buf: L::Buf,
+        len: usize,
+    ) -> Result<(Ticket, Sent<L>), RegionError<L>> {
+        self.post_region((Kind::Request, tag, 0), buf, len, Wait::Try)
             .map(|(id, sent)| (Ticket(id), sent))
     }
 
@@ -492,7 +516,25 @@ impl<L: Link> Channel<L> {
         len: usize,
         deadline: Option<Instant>,
     ) -> Result<Sent<L>, RegionError<L>> {
-        self.post_region((Kind::Reply, tag, request.0), buf, len, deadline)
+        self.post_region(
+            (Kind::Reply, tag, request.0),
+            buf,
+            len,
+            Wait::Until(deadline),
+        )
+        .map(|(_, sent)| sent)
+    }
+
+    /// Attempt the entire reply without waiting for credit.
+    #[allow(clippy::result_large_err, reason = "returns the buffer")]
+    pub fn try_reply_region(
+        &self,
+        request: RequestId,
+        tag: u64,
+        buf: L::Buf,
+        len: usize,
+    ) -> Result<Sent<L>, RegionError<L>> {
+        self.post_region((Kind::Reply, tag, request.0), buf, len, Wait::Try)
             .map(|(_, sent)| sent)
     }
 
@@ -557,7 +599,7 @@ impl<L: Link> Channel<L> {
         (kind, tag, reply_to): (Kind, u64, u64),
         buf: L::Buf,
         len: usize,
-        deadline: Option<Instant>,
+        wait: Wait,
     ) -> Result<(u64, Sent<L>), RegionError<L>> {
         if buf.len() < HEADER_BYTES.saturating_add(len) {
             return Err(RegionError {
@@ -574,7 +616,7 @@ impl<L: Link> Channel<L> {
                 tag,
                 reply_to,
                 &buf[HEADER_BYTES..][..len],
-                Wait::Until(deadline),
+                wait,
                 None,
                 None,
             );
@@ -586,16 +628,28 @@ impl<L: Link> Channel<L> {
         }
         let mut region = Some(buf);
         let mut posted = None;
-        let id = self.block(deadline, Expiry::Benign, |state, peer| {
-            state.send_region(
-                peer,
-                (kind, tag, reply_to),
-                &mut region,
-                len,
-                &mut posted,
-                deadline,
-            )
-        });
+        let id = match wait {
+            Wait::Try => self.with_state(|state, peer| {
+                state.send_region(
+                    peer,
+                    (kind, tag, reply_to),
+                    &mut region,
+                    len,
+                    &mut posted,
+                    None,
+                )
+            }),
+            Wait::Until(deadline) => self.block(deadline, Expiry::Benign, |state, peer| {
+                state.send_region(
+                    peer,
+                    (kind, tag, reply_to),
+                    &mut region,
+                    len,
+                    &mut posted,
+                    deadline,
+                )
+            }),
+        };
         let sent = match (posted, region) {
             (Some((frozen, rest)), _) => Sent {
                 frozen,

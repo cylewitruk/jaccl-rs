@@ -25,7 +25,7 @@ mod edges;
 pub use self::edges::{Edge, EdgeTransport, TcpEdges};
 
 use self::edges::Transport;
-use super::{Channel, ChannelBuilder, ChannelOptions};
+use super::{Channel, ChannelBuilder, ChannelOptions, ZeroCopy};
 use crate::cancel::{CancelToken, SetupContext};
 use crate::config::Config;
 use crate::control::{Rendezvous, thread_builder};
@@ -82,6 +82,8 @@ pub struct ChannelSetBuilder {
     transport: Option<Transport>,
     domain: Option<FailureDomain>,
     local_error: Option<String>,
+    /// Lease eligible single-segment receives on every edge.
+    leases: bool,
     /// The set protocol version it speaks.
     version: u8,
 }
@@ -129,6 +131,13 @@ impl ChannelSet<RdmaLink> {
 }
 
 impl ChannelSetBuilder {
+    /// Enable default receive leases on every local edge.
+    #[must_use]
+    pub fn with_leases(mut self, enabled: bool) -> Self {
+        self.leases = enabled;
+        self
+    }
+
     /// A builder for member `id` of `roster` (every member, including this
     /// one), in attempt `generation`. Every member passes the same roster
     /// and generation.
@@ -142,6 +151,7 @@ impl ChannelSetBuilder {
             transport: None,
             domain: None,
             local_error: None,
+            leases: false,
             version: SET_PROTOCOL,
         }
     }
@@ -277,9 +287,18 @@ pub struct ConfigSetBuilder {
     advertise: Option<IpAddr>,
     domain: Option<FailureDomain>,
     local_error: Option<String>,
+    /// Lease eligible single-segment receives on every edge.
+    leases: bool,
 }
 
 impl ConfigSetBuilder {
+    /// Enable default receive leases on every local edge.
+    #[must_use]
+    pub fn with_leases(mut self, enabled: bool) -> Self {
+        self.leases = enabled;
+        self
+    }
+
     fn new(config: &Config, generation: u64) -> Self {
         Self {
             config: config.clone(),
@@ -288,6 +307,7 @@ impl ConfigSetBuilder {
             advertise: None,
             domain: None,
             local_error: None,
+            leases: false,
         }
     }
 
@@ -368,6 +388,7 @@ impl ConfigSetBuilder {
         };
         let store = TcpStore::join(addr, CONFIG_SCOPE, self.generation, id, cx)?;
         let mut builder = ChannelSetBuilder::new(id, store.roster(), self.generation)
+            .with_leases(self.leases)
             .advertise(self.advertise.unwrap_or_else(|| store.local_ip()));
         if let Some(reason) = self.local_error {
             builder = builder.local_error(reason);
@@ -1167,6 +1188,11 @@ impl<'a> Attempt<'a> {
                         ChannelBuilder::new(spec.device.clone().unwrap_or_default(), spec.options)
                             .local_id(me)
                             .expect_peer(spec.id);
+                    let builder = if self.builder.leases {
+                        builder.zero_copy(ZeroCopy::new())
+                    } else {
+                        builder
+                    };
                     let peer = spec.id;
                     let panicked_first = Arc::new(AtomicBool::new(false));
                     let (own, stopped_by_others, claim_panic) =

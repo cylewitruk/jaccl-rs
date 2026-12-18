@@ -81,7 +81,7 @@ be honored. A later explicit `map_send`
 cannot claim it again. A single-slot region allocated in this mode uses
 a copying write. Check `Channel::direct_send` for the actual registration.
 Keep the default staging policy for producers that fill a mapped region
-in place.
+in place. In C use [the channel flags](../crates/jaccl-rs-ffi/README.md#registered-channels-and-mapped-collectives).
 
 The kernel reports `mapped_tx` frames and `mapped_rx` mode on close.
 With caller-owned TX and 36 KiB slots the two-host check used direct DMA for all 81 frames
@@ -96,7 +96,10 @@ let mut group = Group::connect(&mut backend, &config, SizeClasses::detect())?;
 group.all_gather_with(bytes_per_rank, &mut callbacks)?;
 ```
 
-Set `JACCL_MAPPED=1` on Linux to enable mapping in the `bench` example.
+Set `JACCL_MAPPED=1` on Linux for the environment-driven `bench` example
+for a direct pair. Leave it unset for ordinary I/O. Use
+`JACCL_RS_MAPPED` in the [C API](../crates/jaccl-rs-ffi/README.md).
+See [device memory](device-memory.md) for staging and synchronization.
 See [registration sizing](registered-regions.md#sizing-the-slots).
 
 ## Topology and limits

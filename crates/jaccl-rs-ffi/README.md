@@ -11,6 +11,37 @@ cargo build --release -p jaccl-rs-ffi    # target/release/libjaccl_rs_ffi.dylib
 Linux builds `target/release/libjaccl_rs_ffi.so`. Use the same header and
 [per-rank device names](../../docs/linux.md) as the Rust API.
 
+## Registered channels and mapped collectives
+
+Set `JACCL_RS_MAPPED` on group or channel set flags. For a single
+channel use `options.reserved`. Allocate send regions as one batch with
+`jaccl_rs_regions_new`. Fill, post and reclaim each region independently.
+A reusable lease exposes a read-only view until release. The streaming
+gather callbacks expose registered slots directly for the duration of a
+call. The ordinary gather, typed all-reduce and sum-scatter use host
+arrays. Reductions take initialized, aligned buffers and element counts.
+Only all-reduce accepts identical input and output pointers.
+
+For ordinary or segmented sends, `JACCL_RS_MAPPED_STAGING` reserves the
+single Linux TX mapping for channel staging. It can be combined with
+`JACCL_RS_MAPPED` for receive leases. Set the flags in `options.reserved`
+for open and connect_fd, or on the whole local set for set_open. With
+mapped staging, caller regions use host storage. Leave staging off for
+direct single-slot sends from caller-owned regions. The staging flag
+has no effect on macOS and is invalid for groups.
+
+Run [the C hardware check](examples/mapped.c) on both ranks from the
+workspace root after the release build. Set `JACCL_RANK` and
+`JACCL_COORDINATOR` as in [hardware setup](../../docs/linux.md).
+Choose the same mode on both ranks, one of `mesh`, `ring`, `channel`, `set`,
+`staging` or `staging-set`.
+
+```bash
+cc -std=c11 -O2 -Icrates/jaccl-rs-ffi/include crates/jaccl-rs-ffi/examples/mapped.c \
+  -Ltarget/release -ljaccl_rs_ffi -Wl,-rpath,"$PWD/target/release" -o target/release/mapped-c
+target/release/mapped-c "$JACCL_RANK" "$(cat devices.json)" "$JACCL_COORDINATOR" mesh
+```
+
 ## Semantics
 
 - **One call at a time per group.** A second data call on a group while one runs returns

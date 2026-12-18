@@ -13,7 +13,7 @@
  * returns JACCL_RS_ERR_INTERNAL and aborts the group. Use jaccl_rs_check
  * to query the group state. Free a stopped group before creating another.
  *
- * Buffers: the caller owns every buffer and keeps it valid for the duration
+ * Unless specified otherwise, the caller owns every buffer for the duration
  * of the call. Input may be shared with other calls but must not change;
  * output may be uninitialized, and nothing else may read or write it until
  * the call returns. Input and output must not overlap. A buffer may be NULL
@@ -76,11 +76,20 @@ extern "C" {
  * can't be used with MLX ranks.
  */
 #define JACCL_RS_ABORT_CHANNEL (1u << 1)
+/* Request Linux DMA arenas and enable channel receive leases. Apple
+ * already registers its slots. Set on init, channel set flags or the
+ * channel options reserved field for open and connect_fd. */
+#define JACCL_RS_MAPPED (1u << 2)
+/* Channels only. Reserve the Linux TX mapping for staging ordinary and
+ * segmented sends. Caller regions then use host storage. Independent of
+ * JACCL_RS_MAPPED, which selects RX leases. No effect on Apple. */
+#define JACCL_RS_MAPPED_STAGING (1u << 3)
 
 typedef struct jaccl_rs_group jaccl_rs_group;
 typedef struct jaccl_rs_abort_handle jaccl_rs_abort_handle;
 
-/* The library's ABI version; compare with JACCL_RS_ABI_VERSION. */
+/* Compare with JACCL_RS_ABI_VERSION. Detect additive entry points
+ * (including mapped channels and streaming gather) by symbol. */
 uint32_t jaccl_rs_abi_version(void);
 
 /*
@@ -113,6 +122,40 @@ int32_t jaccl_rs_size(const jaccl_rs_group *group);
  */
 int32_t jaccl_rs_all_gather(jaccl_rs_group *group, const void *input, size_t n_bytes,
                             void *output, size_t output_capacity, int64_t timeout_ns);
+
+/* Streaming gather. Every rank calls this protocol with the same byte
+ * count. A mismatch can desynchronize subsequent transfers without
+ * an error. Calls are synchronous on the calling thread. Produce must write
+ * all len bytes. Consume sees read-only bytes from rank at rank-local
+ * offset. Neither callback may retain a pointer, unwind or reenter the
+ * group. A nonzero callback result stops the local group with
+ * JACCL_RS_ERR_FAILED. With the abort channel, peers receive an abort.
+ * Otherwise they may wait until timeout. A timeout cannot interrupt a
+ * running callback. */
+typedef int32_t (*jaccl_rs_produce)(void *ctx, size_t offset, uint8_t *dst, size_t len);
+typedef int32_t (*jaccl_rs_consume)(void *ctx, size_t rank, size_t offset, const uint8_t *src, size_t len);
+int32_t jaccl_rs_all_gather_with(jaccl_rs_group *group, size_t bytes, void *ctx,
+                                 jaccl_rs_produce produce, jaccl_rs_consume consume,
+                                 int64_t timeout_ns);
+
+/* Typed host reductions. Count and capacity are element counts. Supply
+ * naturally aligned initialized input and output buffers, disjoint
+ * except for identical pointers on all_reduce. All ranks use the same
+ * operation, type and count. Complex values are real/imaginary float pairs,
+ * BOOL is one byte. Sum-scatter takes count total input elements and
+ * writes count/group_size elements. Multi-peer mesh floating-point sums
+ * may vary with receive order. */
+enum jaccl_rs_dtype {
+    JACCL_RS_BOOL, JACCL_RS_I8, JACCL_RS_I16, JACCL_RS_I32, JACCL_RS_I64,
+    JACCL_RS_U8, JACCL_RS_U16, JACCL_RS_U32, JACCL_RS_U64, JACCL_RS_F16,
+    JACCL_RS_BF16, JACCL_RS_F32, JACCL_RS_F64, JACCL_RS_C64
+};
+enum jaccl_rs_op { JACCL_RS_SUM, JACCL_RS_MAX, JACCL_RS_MIN };
+int32_t jaccl_rs_all_reduce(jaccl_rs_group *group, int32_t dtype, int32_t op,
+                            const void *input, size_t count, void *output,
+                            size_t capacity, int64_t timeout_ns);
+int32_t jaccl_rs_sum_scatter(jaccl_rs_group *group, int32_t dtype, const void *input,
+                             size_t count, void *output, size_t capacity, int64_t timeout_ns);
 
 /* Sends `n_bytes` to rank `dst`, which must receive exactly as many. */
 int32_t jaccl_rs_send(jaccl_rs_group *group, const void *data, size_t n_bytes, int32_t dst,
@@ -222,7 +265,7 @@ typedef struct {
     uint32_t send_slots;      /* segments in flight at most, 1 to 32 (4); fewer if the peer's
                                  slots would exceed 1,023 frames */
     uint32_t max_outstanding; /* requests awaiting replies at most (4) */
-    uint32_t reserved;        /* zero */
+    uint32_t reserved;        /* JACCL_RS_MAPPED and/or JACCL_RS_MAPPED_STAGING, or 0 */
     uint64_t max_recv_payload; /* largest message this rank receives, enforced exactly (65536) */
     uint64_t recv_slot_bytes;  /* receive slot size, whole 4 KiB frames up to 4,190,208 (1,023
                                   frames); each slot carries a 64-byte header and one segment
@@ -244,7 +287,7 @@ typedef struct {
  * Opens rank `rank`'s channel to the other rank of a two-rank
  * `devices_json`, over the first device between them, through the TCP
  * coordinator. `options` may be NULL (defaults). Stores the channel in
- * `*out`, or NULL on failure. Compatible with jaccl-rs 0.2.0 peers.
+ * `*out`, or NULL on failure. Mapped mode needs jaccl-rs 0.3 or later.
  */
 int32_t jaccl_rs_channel_open(int32_t rank, const char *devices_json, const char *coordinator,
                               const jaccl_rs_channel_options *options,
@@ -301,8 +344,8 @@ int32_t jaccl_rs_channel_connect_fd(int fd, const char *device,
  * `options` is NULL (all defaults) or `n_peers` pointers, each NULL
  * (defaults) or a sized options struct. `advertise` is NULL (this rank's
  * address towards the coordinator) or the IP peers dial for its edges.
- * `flags` is 0 or JACCL_RS_CHANNEL_SET_SHARED_FAILURE: this rank's channels
- * in the set then share their fate (a fault on one, a lost peer, or a close
+ * Select mapping flags for all local members in `flags`. With
+ * JACCL_RS_CHANNEL_SET_SHARED_FAILURE this rank's channels share their fate (a fault on one, a lost peer, or a close
  * whose drain timed out aborts this rank's others; a clean close doesn't).
  * Each rank chooses for its own channels. `timeout_ns` bounds every wait
  * (negative: none); without one, a lost rank is still detected through the
@@ -314,8 +357,8 @@ int32_t jaccl_rs_channel_connect_fd(int fd, const char *device,
  * fail at their deadline. Once joined, a rank that disappears is detected,
  * so the others fail promptly. Every other problem (NULL `peers` or `out`,
  * unknown flags, a bad `advertise` or options element, a missing device,
- * librdma failing to load) fails every rank together. A rank with no
- * peers never loads librdma. Rank 0 serves the store until every rank that
+ * provider unavailable) fails every rank together. A rank with no
+ * peers never opens a provider. Rank 0 serves the store until every rank that
  * joined has finished, then stops (the next generation can reuse the
  * address); a rank that starts later retries its join until its timeout,
  * so pass every rank a finite `timeout_ns`.
@@ -461,6 +504,45 @@ int32_t jaccl_rs_channel_close(jaccl_rs_channel *channel, int64_t timeout_ns);
  * the peer may take up to 1 s more. NULL is ignored.
  */
 void jaccl_rs_channel_free(jaccl_rs_channel *channel);
+
+/* Reusable exclusive handles. Serialize access to each region and lease.
+ * Allocate count regions together, each with capacity payload bytes.
+ * out has count entries, cleared on failure. Only the opening channel
+ * may post or reclaim. A mapped Linux TX region supports one allocation
+ * and direct single-slot sends. With mapped staging, caller regions use
+ * host storage and sends copy. Multi-slot sends always use staging.
+ * The data pointer expires at post or free. Reclaim after every post,
+ * including failures, before calling data again. Free is valid even while
+ * pending. Never access a region after free. */
+typedef struct jaccl_rs_region jaccl_rs_region;
+int32_t jaccl_rs_regions_new(jaccl_rs_channel *channel, size_t capacity, size_t count,
+                             jaccl_rs_region **out);
+int32_t jaccl_rs_region_data(jaccl_rs_region *region, uint8_t **out);
+/* Non-NULL ticket submits a request and receives its ID on success.
+ * Nonzero request replies to that ID. Leave both empty for one-way.
+ * Timeout zero attempts once. */
+int32_t jaccl_rs_region_post(jaccl_rs_channel *channel, jaccl_rs_region *region, size_t len,
+                             uint64_t tag, uint64_t request, uint64_t *ticket, int64_t timeout_ns);
+int32_t jaccl_rs_region_reclaim(jaccl_rs_channel *channel, jaccl_rs_region *region, int64_t timeout_ns);
+void jaccl_rs_region_free(jaccl_rs_region *region);
+
+/* An empty lease takes a reply for ticket or serves incoming for zero.
+ * On success view.data is read-only until release or free, even if the
+ * channel closes. Release before reuse. Reassembled messages or messages
+ * received under slot pressure can be copied (in_slot == 0). */
+typedef struct jaccl_rs_lease jaccl_rs_lease;
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    uint64_t tag;
+    uint64_t request;
+    uint32_t in_slot;
+} jaccl_rs_view;
+jaccl_rs_lease *jaccl_rs_lease_new(void);
+int32_t jaccl_rs_lease_take(jaccl_rs_channel *channel, jaccl_rs_lease *lease, uint64_t ticket,
+                            jaccl_rs_view *out, int64_t timeout_ns);
+void jaccl_rs_lease_release(jaccl_rs_lease *lease);
+void jaccl_rs_lease_free(jaccl_rs_lease *lease);
 
 #ifdef __cplusplus
 }
