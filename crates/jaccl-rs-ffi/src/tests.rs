@@ -468,3 +468,36 @@ fn a_setup_step_reports_what_failed_in_it() {
         fail.message
     );
 }
+
+/// Exercise ownership transfer through the C ABI with a custom all-gather.
+#[test]
+fn close_consumes_both_handles() {
+    let ranks: Vec<_> = pair()
+        .into_iter()
+        .map(|rank| {
+            thread::spawn(move || {
+                let handle = Arc::into_inner(rank).unwrap();
+                let ptr = Box::into_raw(Box::new(handle));
+                // SAFETY: no other user and close takes sole ownership.
+                unsafe { close(ptr, 5_000_000_000) }
+            })
+        })
+        .collect();
+    for rank in ranks {
+        assert_eq!(rank.join().unwrap(), status::OK);
+    }
+}
+
+/// A timed-out close still owns the handle. Only the independent abort
+/// handle can be queried afterwards.
+#[test]
+fn close_consumes_a_timed_out_handle() {
+    let mut handles = pair();
+    let first = handles.pop().unwrap();
+    let handle = Arc::into_inner(first).unwrap();
+    let abort = handle.abort.clone();
+    let ptr = Box::into_raw(Box::new(handle));
+    // SAFETY: sole owner, consumed here.
+    assert_eq!(unsafe { close(ptr, 0) }, status::TIMEOUT);
+    std::assert_matches!(abort.check(), Err(Error::TimedOut(_)));
+}

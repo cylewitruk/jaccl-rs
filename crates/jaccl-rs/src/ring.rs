@@ -656,7 +656,7 @@ pub struct RingGroup<L: Link> {
     failure: Arc<Failure>,
     workers: Workers,
     /// Kept open for the group's lifetime, as JACCL does.
-    _side_channel: SideChannel,
+    pub(crate) control: Option<SideChannel>,
 }
 
 impl<L: Link> Cancellable for RingGroup<L> {
@@ -760,7 +760,7 @@ impl<L: Link> RingGroup<L> {
             workers,
             wires,
             failure,
-            _side_channel: side_channel,
+            control: Some(side_channel),
         })
     }
 

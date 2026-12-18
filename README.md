@@ -56,6 +56,12 @@ fn main() -> jaccl_rs::Result<()> {
 - **Timeouts and cancellation** let you bound setup and transfer times and
   cancel transfers from another thread. An optional abort channel propagates
   peer failures when every rank enables it.
+- **Acknowledged shutdown** uses the setup connection. After matching all
+  transfers, call `group.close()?` on every jaccl-rs rank, including idle
+  ranks. Each rank waits for everyone to finish before releasing links and
+  for everyone to release links before returning success. Set a group
+  timeout to bound control waits. Every rank needs a version that supports
+  close. Use ordinary drop for local cleanup and with MLX peers.
 
 On meshes with three or more ranks, floating-point reductions can vary
 across calls due to receive order. All ranks agree within each all-reduce.

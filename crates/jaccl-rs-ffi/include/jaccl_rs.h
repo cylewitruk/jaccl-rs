@@ -148,6 +148,15 @@ int32_t jaccl_rs_abort(const jaccl_rs_abort_handle *handle, const char *reason);
 void jaccl_rs_abort_handle_free(jaccl_rs_abort_handle *handle);
 
 /*
+ * Collective shutdown for jaccl-rs peers. Call on every rank after matching
+ * all transfers. Waits for every rank before releasing links. The timeout
+ * bounds the handshake, excluding blocking device destructors. Zero expires
+ * immediately. All ranks must support collective shutdown. No concurrent
+ * use. Consumes the handle even on failure. Do not call jaccl_rs_free after.
+ */
+int32_t jaccl_rs_close(jaccl_rs_group *group, int64_t timeout_ns);
+
+/*
  * Frees a group: closes its connections (without aborting the peers) and
  * releases its RDMA resources. No call may be running on it. NULL is
  * ignored.

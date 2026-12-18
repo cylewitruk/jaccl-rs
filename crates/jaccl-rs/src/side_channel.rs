@@ -3,13 +3,16 @@
 //! over the same connections.
 
 use std::io::{self, Read as _, Write as _};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs as _};
+use std::net::{
+    Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs as _,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::cancel::Failure;
+use crate::cancel::{CancelRegistration, Failure, SetupContext};
 use crate::control::{
     ControlRead, ControlShutdown, ControlStream as _, FrameWriter, Parked, ShutdownGuard, Spoke,
     read_exact_until,
@@ -25,6 +28,14 @@ pub trait AllGather: Send {
     /// Gathers `src` from every rank into `dst`, which holds
     /// `size * src.len()` bytes.
     fn all_gather(&mut self, src: &[u8], dst: &mut [u8]) -> io::Result<()>;
+
+    /// Prepare for the final control exchanges in [`Group::close`](crate::Group::close).
+    /// Implementations can replace setup deadlines and register an I/O wakeup
+    /// with the context. The registration lives through the final exchange.
+    /// Closure implementations retain the default and must bound their own I/O.
+    fn prepare_close(&mut self, _context: &SetupContext) -> io::Result<Option<CancelRegistration>> {
+        Ok(None)
+    }
 }
 
 impl<F: FnMut(&[u8], &mut [u8]) -> io::Result<()> + Send> AllGather for F {
@@ -247,6 +258,20 @@ impl TcpAllGather {
 }
 
 impl AllGather for TcpAllGather {
+    fn prepare_close(&mut self, context: &SetupContext) -> io::Result<Option<CancelRegistration>> {
+        self.set_deadline(context.deadline())?;
+        let streams = self
+            .streams
+            .iter()
+            .map(TcpStream::try_clone)
+            .collect::<io::Result<Vec<_>>>()?;
+        Ok(Some(context.on_cancel(Box::new(move || {
+            for stream in streams {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }))))
+    }
+
     fn all_gather(&mut self, src: &[u8], dst: &mut [u8]) -> io::Result<()> {
         let n = src.len();
         if self.rank == 0 {
@@ -304,6 +329,14 @@ impl SideChannel {
             size,
             inner: Box::new(all_gather),
         }
+    }
+
+    /// Set up cancellation on the original setup transport.
+    pub(crate) fn prepare_close(
+        &mut self,
+        context: &SetupContext,
+    ) -> Result<Option<CancelRegistration>> {
+        Ok(self.inner.prepare_close(context)?)
     }
 
     /// Gathers one `i32` per rank.
@@ -397,6 +430,13 @@ const DRAIN_FRAME: u8 = 5;
 /// Frame (channels): the sender received every segment the peer's drain
 /// announced.
 const DONE_FRAME: u8 = 6;
+/// Collective shutdown phases, in wire order. Each connection carries
+/// exactly one byte for each phase, separate from ordinary channel traffic.
+pub const FINISHED: u8 = 7;
+/// All providers requesting early teardown have dropped their links.
+pub const RELEASED: u8 = 8;
+/// All remaining providers have dropped their links.
+pub const CLOSED: u8 = 9;
 /// Longest reason sent in an abort frame.
 const MAX_REASON: usize = 1024;
 /// Bound on every write to the control connection after setup (credit,
@@ -473,6 +513,11 @@ impl Peers {
     /// writer (nothing follows it either); the caller records the error,
     /// which aborts the peers and shuts the connections down.
     fn frame(&self, kind: u8, words: &[u64]) -> io::Result<()> {
+        self.frame_until(kind, words, None)
+    }
+
+    /// Apply both the per-write bound and the collective close deadline.
+    fn frame_until(&self, kind: u8, words: &[u64], deadline: Option<Instant>) -> io::Result<()> {
         let mut frame = vec![kind];
         for word in words {
             frame.extend_from_slice(&word.to_le_bytes());
@@ -485,7 +530,8 @@ impl Peers {
             if self.closing.load(Ordering::Acquire) {
                 return Err(io::ErrorKind::NotConnected.into());
             }
-            writer.send(&frame, Some(Instant::now() + CONTROL_WRITE_TIMEOUT))?;
+            let bound = Instant::now() + CONTROL_WRITE_TIMEOUT;
+            writer.send(&frame, Some(deadline.map_or(bound, |end| end.min(bound))))?;
         }
         Ok(())
     }
@@ -551,13 +597,14 @@ impl Watcher {
         label: String,
         failure: &Arc<Failure>,
         hooks: &Arc<ControlHooks>,
+        phases: Option<SyncSender<u8>>,
     ) -> io::Result<Self> {
         let (failure, hooks) = (Arc::clone(failure), Arc::clone(hooks));
         let name = format!("jaccl-rs-abort-{label}");
         Parked::spawn(
             &name,
             move |(reader, peers): (Box<dyn ControlRead>, Arc<Peers>)| {
-                watch(reader, &label, &peers, &failure, &hooks);
+                watch(reader, &label, &peers, &failure, &hooks, phases.as_ref());
             },
         )
         .map(Self)
@@ -587,7 +634,7 @@ impl AbortChannel {
         deadline: Option<Instant>,
         failure: &Arc<Failure>,
         hooks: ControlHooks,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Vec<Receiver<u8>>)> {
         let AbortStreams {
             rank,
             size,
@@ -607,10 +654,13 @@ impl AbortChannel {
             .collect();
         let hooks = Arc::new(hooks);
         // Parked first: a spawn failure must fail this rank's handshake.
+        let mut shutdown = Vec::with_capacity(spokes.len());
         let watchers = (0..spokes.len())
             .map(|index| {
                 let peer = if rank == 0 { index + 1 } else { 0 };
-                Watcher::spawn(format!("rank {peer}"), failure, &hooks)
+                let (tx, rx) = mpsc::sync_channel(3);
+                shutdown.push(rx);
+                Watcher::spawn(format!("rank {peer}"), failure, &hooks, Some(tx))
             })
             .collect::<io::Result<Vec<_>>>()?;
         let mut all = vec![0; ABORT_HELLO.len() * size];
@@ -632,7 +682,7 @@ impl AbortChannel {
         for guard in guards {
             guard.defuse();
         }
-        Ok(Self::run(spokes, watchers, failure))
+        Ok((Self::run(spokes, watchers, failure), shutdown))
     }
 
     /// Starts watching `spokes` with their parked `watchers`, in order, and
@@ -684,6 +734,41 @@ impl AbortChannel {
             failure: Arc::clone(failure),
             watchers,
         }
+    }
+
+    /// A star barrier on the framed connections. Only watchers read these
+    /// sockets. One receiver per connection keeps an early peer from
+    /// acknowledging another peer's work.
+    pub fn rendezvous(
+        &self,
+        rank: usize,
+        shutdown: &[Receiver<u8>],
+        phase: u8,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        if rank != 0 {
+            self.peers.frame_until(phase, &[], deadline)?;
+        }
+        for rx in shutdown {
+            let got = match remaining(deadline)? {
+                Some(wait) => rx.recv_timeout(wait),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match got {
+                Ok(value) if value == phase => (),
+                Ok(_) => return Err(Error::Protocol("out-of-order group close".into())),
+                Err(RecvTimeoutError::Timeout) => {
+                    return Err(Error::TimedOut("group close".into()));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(Error::Aborted("peer left during group close".into()));
+                }
+            }
+        }
+        if rank == 0 {
+            self.peers.frame_until(phase, &[], deadline)?;
+        }
+        Ok(())
     }
 
     /// Sends a credit grant (cumulative totals) to the peers.
@@ -754,10 +839,16 @@ fn watch(
     peers: &Peers,
     failure: &Failure,
     hooks: &ControlHooks,
+    phases: Option<&SyncSender<u8>>,
 ) {
     let reason = loop {
         let mut kind = [0];
         match reader.read_exact(&mut kind) {
+            Ok(()) if matches!(kind[0], FINISHED | RELEASED | CLOSED) => {
+                if phases.is_none_or(|tx| tx.try_send(kind[0]).is_err()) {
+                    break format!("unexpected group close from {peer}");
+                }
+            }
             Ok(()) if kind[0] == CREDIT_FRAME => {
                 let mut totals = [0; 16];
                 if reader.read_exact(&mut totals).is_err() {
@@ -855,6 +946,19 @@ mod tests {
             .collect()
     }
 
+    /// Setup may have finished long before the close handshake starts.
+    #[test]
+    fn close_replaces_expired_tcp_deadline() {
+        tcp_ranks(2, |_, mut tcp| {
+            tcp.set_deadline(Some(Instant::now())).unwrap();
+            let mut side = SideChannel::new(2, tcp);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let context = SetupContext::new(Some(deadline), None);
+            let _wake = side.prepare_close(&context).unwrap();
+            assert_eq!(side.all_gather_i32(1).unwrap(), [1, 1]);
+        });
+    }
+
     #[test]
     fn a_lost_connection_aborts_the_peer() {
         use std::sync::Arc;
@@ -862,7 +966,7 @@ mod tests {
         let results = tcp_ranks(2, |rank, tcp| {
             let failure = Arc::new(Failure::default());
             let streams = AbortStreams::clone_from(&tcp, 2).unwrap();
-            let channel =
+            let (channel, _shutdown) =
                 AbortChannel::start(streams, None, &failure, ControlHooks::default()).unwrap();
             if rank == 1 {
                 // As if the process died: the connection ends without a
@@ -886,7 +990,7 @@ mod tests {
         let results = tcp_ranks(2, |rank, tcp| {
             let failure = Arc::new(Failure::default());
             let streams = AbortStreams::clone_from(&tcp, 2).unwrap();
-            let channel =
+            let (channel, _shutdown) =
                 AbortChannel::start(streams, None, &failure, ControlHooks::default()).unwrap();
             if rank == 1 {
                 // The group faulted, but its notifier has not run when the
@@ -920,7 +1024,9 @@ mod tests {
                 test_stream::pair_with(*behaviour, test_stream::Behaviour::default());
             local.push(Spoke::new(Box::new(ours).split().unwrap()));
             remote.push(Spoke::new(Box::new(theirs).split().unwrap()));
-            watchers.push(Watcher::spawn(format!("rank {}", index + 1), &failure, &hooks).unwrap());
+            watchers.push(
+                Watcher::spawn(format!("rank {}", index + 1), &failure, &hooks, None).unwrap(),
+            );
         }
         (
             AbortChannel::run(local, watchers, &failure),
