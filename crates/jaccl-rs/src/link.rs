@@ -25,12 +25,15 @@ use crate::wire::{
 /// [`RdmaLink`](crate::RdmaLink) is the real implementation; tests use an
 /// in-process one.
 ///
-/// Buffers are owned: posting one hands it to the link until its
-/// completion is polled (a frozen send, until every clone is dropped), so
-/// the NIC never touches memory the caller can reach, and a queue pair that
-/// fails to be destroyed leaks its posted buffers rather than freeing them.
-/// Caller-owned memory joins in through [`register`](Self::register): its
-/// parts are buffers like any other.
+/// Posting an owned buffer transfers it to the link until the caller polls
+/// its completion. A frozen send allows shared reads through
+/// [`frozen_bytes`](Self::frozen_bytes) while the NIC reads the buffer.
+/// The caller can recover exclusive access through [`try_thaw`](Self::try_thaw)
+/// once all other references are gone.
+///
+/// If queue pair destruction fails, the link leaks its posted buffers to
+/// keep them valid for the NIC. These rules also apply to caller-owned
+/// memory registered through [`register`](Self::register).
 pub trait Link: Send + Sized {
     /// Release links after all ranks finish their calls, before other providers
     /// release theirs. Used only by explicit collective shutdown.
@@ -104,7 +107,8 @@ pub trait Link: Send + Sized {
     /// Whether `buf` can be posted on this link: it is registered with the
     /// link's protection domain.
     fn can_post(&self, buf: &Self::Buf) -> bool;
-    /// Read the immutable payload while the link also holds a send reference.
+    /// Borrow the entire frozen buffer as a read-only slice, including
+    /// while a send is in flight. Required for custom providers since 0.4.
     fn frozen_bytes(buf: &Self::Frozen) -> &[u8];
     /// Makes `buf` shareable for sending.
     fn freeze(buf: Self::Buf) -> Self::Frozen;
@@ -132,6 +136,8 @@ pub trait Link: Send + Sized {
     fn check(&self) -> Result<()>;
 
     /// Posts a send of all of `buf`, completing with `tag`.
+    /// The caller may drop its handle as soon as this returns. If the
+    /// transfer still needs the buffer, retain a clone until the last read.
     fn post_send(&mut self, buf: &Self::Frozen, tag: u64) -> Result<()>;
     /// Sends to one peer. The default returns a frozen handle for the caller
     /// to thaw after completion. A link that takes ownership returns `None`
