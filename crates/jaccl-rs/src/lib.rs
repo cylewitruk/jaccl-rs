@@ -1,12 +1,10 @@
-//! Unofficial Rust-native port of MLX's JACCL: collective communication
-//! (all-reduce, all-gather, reduce-scatter, send/recv) for Apple silicon and
-//! Linux over RDMA on Thunderbolt, wire-compatible with
-//! JACCL as shipped in MLX 0.32.5. Not affiliated with Apple or MLX.
+//! Thunderbolt RDMA collectives and point-to-point channels for Apple
+//! silicon and Linux. This unofficial Rust port of MLX's JACCL is
+//! independent of Apple and MLX.
 //!
 //! macOS uses [`librdma_rs`]. Linux uses the experimental
 //! [`tb_uc` driver](https://github.com/cylewitruk/linux-thunderbolt-rdma/tree/726369b51582ef615c213479f34f714142706536).
 //! Mixed groups require macOS 26.3 or later for matching size classes.
-//! Both use the same setup, message framing and collective algorithms.
 //!
 //! # Example
 //!
@@ -27,23 +25,25 @@
 //!
 //! # Wire compatibility
 //!
-//! A jaccl-rs rank can join a group with MLX/JACCL ranks. Matching JACCL:
+//! Standard mesh and ring operations match MLX JACCL 0.32.5, including
+//! all-reduce, all-gather, sum-scatter and point-to-point transfers.
+//! Routing, channels, streaming gather and acknowledged shutdown require
+//! jaccl-rs peers.
 //!
-//! - **Setup:** the [side channel](SideChannel) (TCP via rank 0, or any
-//!   [`AllGather`]) exchanges each queue pair's [`Destination`] in JACCL's
-//!   order and layout; queue pairs are UC with 32 send/receive requests,
+//! - The [side channel](SideChannel) exchanges each queue pair's
+//!   [`Destination`] in JACCL order. Use TCP via rank 0 or a custom
+//!   [`AllGather`]. Queue pairs use UC, 32 send and receive requests,
 //!   PSN 7, MTU 1024 and local GID index 1.
-//! - **Framing:** every message is a whole staging buffer of one of 8 size
-//!   classes (4 KiB to 512 KiB, chosen from the per-wire message size; 4
-//!   KiB only before macOS 26.3, see [`SizeClasses`]), two in flight per
-//!   peer and direction. Larger messages are chunked, so any length works.
-//! - **Algorithms:** the mesh and ring collectives, wire splits and size
-//!   thresholds are JACCL's, so both sides post matching sends and
-//!   receives.
+//! - Each wire uses two buffers per peer and direction for each of eight
+//!   [size classes](SizeClasses) from 4 KiB to 512 KiB. macOS 26.2 uses
+//!   only 4 KiB. Larger transfers are split into chunks.
+//! - Matching algorithms, wire splits and size thresholds keep sends
+//!   and receives aligned across ranks.
 //!
-//! Collectives stage through reusable registered buffers. On Linux the
-//! service copies for ordinary reads and writes. Registered channels can
-//! opt into mapped DMA buffers on Linux. See the Linux setup guide.
+//! Collectives reuse registered slots. On Linux, ordinary reads and
+//! writes copy through the kernel. Use [`RdmaBackend`] to request mapped
+//! DMA buffers for collectives and channels. See the
+//! [Linux setup guide](https://github.com/cylewitruk/jaccl-rs/blob/main/docs/linux.md).
 //!
 //! # Threads
 //!

@@ -1,8 +1,8 @@
 # Hardware setup
 
-This guide connects two Apple silicon Macs over one Thunderbolt 5 cable.
-Each Mac runs one process, identified by its rank (0 or 1). Rank 0 hosts
-the TCP coordinator.
+Connect two Apple silicon Macs with a Thunderbolt 5 cable. Run one
+process per Mac. Rank 0 hosts the TCP coordinator and rank 1 connects
+to it.
 
 For a mixed group, see [Linux and macOS](linux.md).
 
@@ -37,18 +37,20 @@ export MLX_IBV_DEVICES="$PWD/devices.json"
 export MLX_JACCL_COORDINATOR="$RANK0_IP:12345"
 ```
 
-For a mesh, leave `MLX_JACCL_RING` unset. For a ring, run
+For a mesh, unset `MLX_JACCL_RING`, `JACCL_RING` and `JACCL_RS_ROUTED`.
+For a ring, leave `JACCL_RS_ROUTED` unset and run
 `export MLX_JACCL_RING=1` on both hosts.
 
 `Config::from_env()` also accepts `JACCL_RANK`, `JACCL_IBV_DEVICES`,
 `JACCL_COORDINATOR` and `JACCL_RING`. These take precedence over their MLX
-equivalents. Unset both ring variables when switching back to mesh.
+equivalents. The ring and routing flags are enabled by their presence,
+even if their value is `0`.
 
 ## Verify the connection
 
 From the repository root, run the [smoke example](../crates/jaccl-rs/examples/smoke.rs)
 on both hosts in the configured shells. Each rank waits for its peer and
-reports the result of each check.
+reports each check. Both processes should print `all checks passed`.
 
 ```bash
 cargo run --release --locked --example smoke
@@ -56,7 +58,8 @@ cargo run --release --locked --example smoke
 
 ### MLX interoperability
 
-Install MLX and NumPy on one host. Run the
+Use a mesh or ring with matching framing on both ranks. Install MLX 0.32.5
+and NumPy on one host. Run the
 [MLX peer](../crates/jaccl-rs/examples/mlx_peer.py) there instead of the Rust
 example, using the same `MLX_*` environment.
 
