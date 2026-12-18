@@ -12,6 +12,7 @@ use super::state::{Body, Message, State};
 use super::{Channel, ChannelOptions, Expiry, RequestId, Shared, Ticket, Wait};
 use crate::error::{Error, Result};
 use crate::link::Link;
+use crate::memory::{Sink, Source};
 use crate::rdma::RdmaLink;
 
 /// Zero-copy mode for a [`Channel`], set with
@@ -179,6 +180,17 @@ pub struct Lease<L: Link = RdmaLink> {
 }
 
 impl<L: Link> Lease<L> {
+    /// Transfer the whole payload to a device or host range while the slot is held.
+    pub fn copy_to(&self, dst: &mut (impl Sink + ?Sized), offset: usize) -> Result<()> {
+        if offset
+            .checked_add(self.len())
+            .is_none_or(|end| end > dst.capacity_bytes())
+        {
+            return Err(Error::InvalidArgument("lease exceeds destination".into()));
+        }
+        dst.write_from(offset, self)
+    }
+
     fn new(message: Message<L>, request: Option<RequestId>, channel: &Arc<Shared<L>>) -> Self {
         Self {
             len: message.len,
@@ -386,6 +398,44 @@ impl<L: Link> Channel<L> {
         let links: Vec<&L> = states.iter().map(|state| state.link()).collect();
         // SAFETY: forwarded caller contract.
         unsafe { L::register(&links, base, len, owner) }
+    }
+
+    /// Allocate transport storage, including headers and padding. Split
+    /// the returned arena on frame boundaries for concurrent sends.
+    pub fn allocate_region(&self, bytes: usize) -> Result<L::Buf> {
+        let state = self.lock()?;
+        let link = state.link();
+        match link.arena(bytes, false)? {
+            Some(arena) => Ok(arena),
+            None => L::alloc(&[link], bytes),
+        }
+    }
+
+    /// Whether this link can DMA directly from this registration. The
+    /// logical payload must also fit in one peer segment.
+    pub fn direct_send(&self, buf: &L::Buf) -> Result<bool> {
+        Ok(self.lock()?.link().direct_send(buf))
+    }
+
+    /// Fill a reusable send region from host or device storage. The buffer
+    /// stays with the caller if production fails. Returns the payload length
+    /// for `submit_region`, `reply_region` or `send_region`.
+    pub fn fill_region(
+        &self,
+        buf: &mut L::Buf,
+        source: &mut (impl Source + ?Sized),
+    ) -> Result<usize> {
+        let n = source.byte_len();
+        let end = HEADER_BYTES
+            .checked_add(n)
+            .ok_or_else(|| Error::InvalidArgument("payload length overflow".into()))?;
+        if buf.len() < self.region_bytes(n).unwrap_or(end) || n > self.max_send_payload() {
+            return Err(Error::InvalidArgument(
+                "payload or padding exceeds capacity".into(),
+            ));
+        }
+        source.read_into(0, &mut buf[HEADER_BYTES..end])?;
+        Ok(n)
     }
 
     /// Whether the channel is in zero-copy mode ([`ZeroCopy`]).

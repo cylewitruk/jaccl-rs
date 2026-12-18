@@ -374,6 +374,7 @@ dependencies = [
  "criterion",
  "half",
  "libc",
+ "libloading",
  "librdma-rs",
  "num-complex",
  "objc2",

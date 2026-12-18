@@ -41,6 +41,8 @@ pub trait Link: Send + Sized {
     /// Prefer a single owner even for multi-frame ring sends.
     const OWN_RING_SENDS: bool = false;
 
+    /// CPU-visible transport storage. Opaque device allocations use
+    /// [`Source`](crate::Source) and [`Sink`](crate::Sink) at the boundary.
     /// An exclusively owned, registered buffer, at least 8-byte aligned when
     /// allocated by [`alloc`](Self::alloc).
     type Buf: DerefMut<Target = [u8]> + Send;

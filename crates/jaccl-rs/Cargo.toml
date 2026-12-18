@@ -23,6 +23,9 @@ num-complex.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading.workspace = true
+
 [dev-dependencies]
 allocation-counter.workspace = true
 criterion.workspace = true

@@ -64,6 +64,32 @@ for concurrent sends. Unaligned TX starts and ordinary registrations
 use writes. RX accepts only whole frames from that link's RX mapping.
 Keep the lease while reading. Its slot returns to the queue after release.
 
+### Choosing the channel TX mapping
+
+Linux offers one transmit arena per link. Choose how to use it when
+opening the channel. The staging flag does not change receive allocation.
+
+| Sending pattern | Linux backend | Data path |
+| ---- | ---- | ---- |
+| Reusable single-slot producer buffers | `with_mapped_buffers(true)` | Mapped receives. Allocate one caller TX arena with `Channel::allocate_region` and split it into frame-aligned ranges |
+| Ordinary slices or segmented sends | `with_mapped_staging(true)` | The channel copies into its own mapped slots and posts them directly to the controller |
+| Both flags | `with_mapped_buffers(true).with_mapped_staging(true)` | Mapped receives and mapped staging. Caller regions use ordinary host storage |
+
+Staging reserves the TX mapping at setup. It requires a driver with
+pre-connection TX mapping support. Setup fails if the request cannot
+be honored. A later explicit `map_send`
+cannot claim it again. A single-slot region allocated in this mode uses
+a copying write. Check `Channel::direct_send` for the actual registration.
+Keep the default staging policy for producers that fill a mapped region
+in place.
+
+The kernel reports `mapped_tx` frames and `mapped_rx` mode on close.
+With caller-owned TX and 36 KiB slots the two-host check used direct DMA for all 81 frames
+each way. With 8 KiB slots it sent 14 frames directly and staged 14
+for two segmented messages. Reassembly, exhausted lease budgets and
+multi-peer fanout can still copy. For mapped collective pools use the
+development driver supporting TX mapping before connection.
+
 Set `JACCL_MAPPED=1` on Linux to enable mapping in the `bench` example.
 See [registration sizing](registered-regions.md#sizing-the-slots).
 
