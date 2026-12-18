@@ -110,9 +110,24 @@ size plus the 64-byte header up to a multiple of 4,096 bytes. Set
 
 The channel allows up to 32 slots and 1,023 posted receive frames in total,
 subject to the provider's queue capacity. A send and its receive must span
-the same number of frames. A registered send to a peer supporting short
-segments posts at least `slot_bytes - 4096 + 1` bytes. Oversized slots can
-therefore waste link bandwidth even without payload copies.
+the same number of frames. Both staged and registered sends to peers supporting short
+segments post at least `slot_bytes - 4096 + 1` bytes on Apple receivers
+and `slot_bytes - 4096 + 13` on Linux receivers. Size the buffer with
+`region_bytes` after setup. Oversized slots can waste link bandwidth
+even without payload copies. Staged sends keep the original backing
+registration and restore the whole slot on completion.
+
+Credits for free receive slots and inbox entries can ride on the next
+outgoing message. The driver schedules a separate grant after 100 µs
+if needed. It can send sooner on a shortage, when half a window is owed,
+or during drain. A waiting receiver expedites a grant when it has seen
+the peer use the last advertised receive or inbox entry.
+
+On Apple senders, round the backing registration up to whole 4 KiB
+frames. A 32,769-byte payload plus its 64-byte header failed with a
+local protection error at an exact 32,833-byte registration. Registering
+36,864 bytes passed with the same wire length. This was observed on a
+mixed link with both copied and mapped Linux receives.
 
 See the [channel benchmarks](benchmarking.md#channel-benchmarks) for
 transfer path comparisons, [Metal receive latency](benchmarking.md#metal-receive-latency)

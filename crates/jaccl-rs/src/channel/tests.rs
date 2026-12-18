@@ -266,6 +266,51 @@ fn claimed_messages_are_not_reported_again() {
     assert_eq!(events, [Event::Incoming { tag: 2, len: 4 }]);
 }
 
+/// Serving or waiting for credit can depend on a runnable driver thread.
+#[test]
+fn ordinary_waits_still_yield_after_a_short_spin() {
+    let mut window = PollWindow::for_wait(Expiry::Benign);
+    let no_clock = || panic!("ordinary waits need no timer");
+
+    for _ in 1..SPINS {
+        assert!(window.spin_again(no_clock));
+    }
+    assert!(!window.spin_again(no_clock));
+    assert!(!window.spin_again(no_clock));
+}
+
+/// The driver may have to return credits before the next reply segment arrives.
+#[test]
+fn an_urgent_grant_ends_only_the_reply_window() {
+    let mut reply = PollWindow::for_wait(Expiry::Fatal(Ticket(1)));
+    assert!(reply.spin_again(Instant::now));
+    reply.grant_due();
+    assert!(!reply.spin_again(Instant::now));
+    assert!(!reply.spin_again(Instant::now));
+
+    let mut ordinary = PollWindow::for_wait(Expiry::Benign);
+    ordinary.grant_due();
+    assert!(ordinary.spin_again(Instant::now));
+}
+
+/// A fast provider may poll many times within one active window.
+#[test]
+fn polling_uses_one_time_budget_per_wait() {
+    let mut window = PollWindow::for_wait(Expiry::Fatal(Ticket(1)));
+    let start = Instant::now();
+
+    for micros in 0..1_000 {
+        assert!(window.spin_again(|| start + Duration::from_micros(micros)));
+    }
+
+    let end = start + Duration::from_millis(1);
+    // Recheck the completion queue once before yielding, even after a long gap.
+    assert!(window.spin_again(|| end));
+    assert!(!window.spin_again(|| end));
+    assert!(!window.spin_again(|| end + Duration::from_millis(1)));
+    assert!(PollWindow::for_wait(Expiry::Fatal(Ticket(1))).spin_again(|| end));
+}
+
 #[test]
 fn an_idle_serve_times_out_without_poisoning() {
     let (max, pro) = pair([ChannelOptions::default(); 2]);

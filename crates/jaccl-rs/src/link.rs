@@ -32,6 +32,9 @@ pub trait Link: Send + Sized {
     /// release theirs. Used only by explicit collective shutdown.
     const CLOSE_FIRST: bool = false;
 
+    /// Require at least 13 bytes in the last frame of an incoming channel segment.
+    const PAD_FINAL_FRAME: bool = false;
+
     /// An exclusively owned, registered buffer, at least 8-byte aligned when
     /// allocated by [`alloc`](Self::alloc).
     type Buf: DerefMut<Target = [u8]> + Send;
@@ -114,8 +117,8 @@ pub trait Link: Send + Sized {
     /// buffer.
     fn post_recv(&mut self, buf: Self::Buf, tag: u64) -> Result<()>;
     /// Polls up to `max` completions. Receives return their buffer and byte
-    /// count, owned sends return their buffer and zero, and shared sends
-    /// return no buffer. Fails if any completion failed.
+    /// count. Owned sends return their buffer with an ignored count. Shared
+    /// sends return no buffer. Fails if any completion failed.
     fn poll(
         &mut self,
         max: usize,
@@ -209,6 +212,17 @@ impl<L: Link> Conn<L> {
     pub fn post_send(&mut self, buf: &L::Frozen, tag: u64) -> Result<()> {
         self.failure.check_deadline()?;
         let result = self.link.post_send(buf, tag);
+        self.guard(result)
+    }
+
+    /// Check the deadline before taking the slot and latch any provider failure.
+    pub fn post_send_single(
+        &mut self,
+        tag: u64,
+        take: impl FnOnce() -> Result<L::Buf>,
+    ) -> Result<Option<L::Frozen>> {
+        self.failure.check_deadline()?;
+        let result = self.link.post_send_single(take()?, tag);
         self.guard(result)
     }
 

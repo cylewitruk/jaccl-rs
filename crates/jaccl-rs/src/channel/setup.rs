@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use super::driver::Driver;
-use super::protocol::{HELLO_BYTES, Hello, SHORT_SEGMENTS};
+use super::protocol::{self, HELLO_BYTES, Hello, PAD_FINAL_FRAME, SHORT_SEGMENTS};
 use super::state::{Sizes, State};
 use super::zero_copy::{self, ZeroCopy};
 use super::{Channel, ChannelOptions, HEADER_BYTES, Peer, Shared, drive, send_slots};
@@ -148,13 +148,18 @@ impl Ends {
     }
 }
 
-fn hello_of(options: &ChannelOptions) -> Hello {
+/// Tell the sender which final-frame lengths this receiver accepts.
+fn hello_of<L: Link>(options: &ChannelOptions) -> Hello {
     Hello {
         slot_bytes: options.slot_bytes(),
         max_message: options.max_recv_payload,
         recv_slots: u64::try_from(options.recv_slots).unwrap_or(u64::MAX),
         inbox: u64::try_from(options.inbox).unwrap_or(u64::MAX),
-        flags: SHORT_SEGMENTS,
+        flags: if L::PAD_FINAL_FRAME {
+            PAD_FINAL_FRAME
+        } else {
+            SHORT_SEGMENTS
+        },
     }
 }
 
@@ -229,7 +234,7 @@ impl<L: Link + 'static> Channel<L> {
             Arc::default(),
             cx.deadline(),
         );
-        let hello = hello_of(options);
+        let hello = hello_of::<L>(options);
         let mut theirs = [0; HELLO_BYTES];
         wire.swap(&hello.encode(), &mut theirs)?;
         let theirs = Hello::decode(&theirs)?;
@@ -452,7 +457,7 @@ impl ChannelBuilder {
             )));
         }
 
-        let hello = hello_of(&self.options);
+        let hello = hello_of::<L>(&self.options);
         let mut theirs = [0; HELLO_BYTES];
         wire.swap(&hello.encode(), &mut theirs)?;
         let theirs = Hello::decode(&theirs)?;
@@ -600,7 +605,7 @@ fn send_slots_of<L: Link>(
 /// What this end runs with, beyond the hellos.
 struct Agreed {
     /// The peer accepts segments shorter than its slots.
-    peer_short: bool,
+    peer_padding: protocol::Padding,
     /// Zero-copy mode: the receive slots that may hold a message.
     max_held: Option<usize>,
     send_slots: usize,
@@ -614,8 +619,14 @@ fn agree<L: Link>(
     theirs: &Hello,
     label: &str,
 ) -> Result<Agreed> {
-    let peer_short = theirs.flags & SHORT_SEGMENTS != 0;
-    if zero_copy.is_some() && !peer_short {
+    let peer_padding = if theirs.flags & PAD_FINAL_FRAME != 0 {
+        protocol::Padding::Padded
+    } else if theirs.flags & SHORT_SEGMENTS != 0 {
+        protocol::Padding::Short
+    } else {
+        protocol::Padding::Full
+    };
+    if zero_copy.is_some() && matches!(peer_padding, protocol::Padding::Full) {
         return Err(Error::Protocol(format!(
             "zero-copy mode needs a peer running jaccl-rs 0.3 or later, and {label} runs an older version"
         )));
@@ -644,7 +655,7 @@ fn agree<L: Link>(
         )));
     }
     Ok(Agreed {
-        peer_short,
+        peer_padding,
         max_held: zero_copy
             .map(|zero_copy| zero_copy::held_slots(zero_copy, options))
             .transpose()?,
@@ -670,7 +681,7 @@ fn finish<L: Link + 'static>(
 ) -> Result<Channel<L>> {
     let label = steps.peer;
     let Agreed {
-        peer_short,
+        peer_padding,
         max_held,
         send_slots,
     } = agree(&link, (options, zero_copy), &theirs, label)?;
@@ -717,7 +728,7 @@ fn finish<L: Link + 'static>(
         send_slots,
         max_outstanding: options.max_outstanding,
         max_held,
-        peer_short,
+        peer_padding,
     };
     let shared = Arc::new(Shared {
         state: Mutex::new(State::new(conn, sizes, idle, Arc::clone(&driver))),
@@ -768,7 +779,7 @@ fn finish<L: Link + 'static>(
         peer_id: ends.peer_id,
         max_send_payload: theirs.max_message,
         peer_segment: theirs.slot_bytes - HEADER_BYTES,
-        peer_short,
+        peer_padding,
         zero_copy: zero_copy.is_some(),
         closed: false,
         domain: None,

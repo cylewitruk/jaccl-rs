@@ -33,6 +33,8 @@ struct Inner {
     advertised: (u64, u64),
     /// Totals owed and when they are due.
     owed: Option<((u64, u64), Instant)>,
+    /// A timed wait already covers new debts with later deadlines.
+    timer: Option<Instant>,
     /// The peer's posted total this rank is short of credit at, and the
     /// last one nudged.
     short_at: u64,
@@ -69,6 +71,7 @@ impl Driver {
             inner: Mutex::new(Inner {
                 advertised,
                 owed: None,
+                timer: None,
                 short_at: 0,
                 nudged: 0,
                 peer_short_at: None,
@@ -90,19 +93,25 @@ impl Driver {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records that `totals` are owed. They are due now when `waiting` (the
-    /// caller is about to wait), once `halves` (half of each capacity) are
-    /// owed, or when the peer said it is short of credit at the posted
-    /// total last sent; else [`GRANT_DELAY`] after the debt began, unless a
-    /// segment carries them first.
-    pub fn owe(&self, totals: (u64, u64), waiting: bool, halves: (u64, u64)) {
+    /// While waiting, grant immediately if the peer used its last known
+    /// receive or inbox entry. Also grant once half of either capacity is
+    /// owed, on a drain or on a peer shortage. Otherwise a segment may
+    /// carry the totals before [`GRANT_DELAY`] runs out.
+    /// Returns whether the driver has a grant to send immediately.
+    pub fn owe(
+        &self,
+        totals: (u64, u64),
+        consumed: Option<(u64, u64)>,
+        halves: (u64, u64),
+    ) -> bool {
         let mut inner = self.lock();
         let (posted, inbox) = inner.advertised;
         if totals.0 <= posted && totals.1 <= inbox {
             inner.owed = None;
-            return;
+            return false;
         }
-        let now = waiting
+        let now = inner.draining
+            || consumed.is_some_and(|(rx, entries)| rx >= posted || entries >= inbox)
             || (totals.0 > posted && inner.peer_short_ever >= posted)
             || totals.0.saturating_sub(posted) >= halves.0
             || totals.1.saturating_sub(inbox) >= halves.1;
@@ -114,9 +123,10 @@ impl Driver {
         };
         let sooner = inner.owed.is_none_or(|(_, before)| due < before);
         inner.owed = Some((totals, due));
-        if sooner {
+        if sooner && inner.timer.is_none_or(|at| due < at) {
             self.signal(&mut inner);
         }
+        now
     }
 
     /// A segment carried `totals` to the peer.
@@ -258,6 +268,7 @@ impl Driver {
             }
             inner = match inner.owed {
                 Some((_, due)) => {
+                    inner.timer = Some(due);
                     self.wake
                         .wait_timeout(inner, due.saturating_duration_since(now))
                         .unwrap_or_else(PoisonError::into_inner)
@@ -268,6 +279,7 @@ impl Driver {
                     .wait(inner)
                     .unwrap_or_else(PoisonError::into_inner),
             };
+            inner.timer = None;
         }
     }
 
@@ -295,6 +307,42 @@ impl Driver {
                 .wait_timeout(inner, wait)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A single outstanding timer can cover successive piggybacked grants.
+    #[test]
+    fn carried_credit_reuses_a_wake_until_a_grant_is_urgent() {
+        let driver = Driver::new((8, 4));
+        assert!(!driver.owe((9, 5), Some((1, 1)), (4, 2)));
+        let (_, due) = driver.lock().owed.unwrap();
+        driver.lock().timer = Some(due);
+        driver.carried((9, 5));
+        assert!(driver.lock().owed.is_none());
+
+        driver.owe((10, 5), Some((2, 1)), (4, 2));
+        assert_eq!(driver.lock().signals, 1);
+        // Model a timer far enough out that scheduling jitter cannot expire it.
+        driver.lock().timer = Some(Instant::now() + Duration::from_secs(60));
+        driver.lock().owed = None;
+        driver.owe((10, 5), Some((9, 1)), (4, 2));
+        assert_eq!(driver.lock().signals, 2);
+    }
+
+    /// Either exhausted window overrides the piggyback delay.
+    #[test]
+    fn waiting_grants_the_last_receive_or_inbox_entry() {
+        for consumed in [(8, 1), (1, 4)] {
+            let driver = Driver::new((8, 4));
+            assert!(driver.owe((9, 5), Some(consumed), (4, 2)));
+            let (totals, due) = driver.lock().owed.unwrap();
+            assert_eq!(totals, (9, 5));
+            assert!(due <= Instant::now());
         }
     }
 }

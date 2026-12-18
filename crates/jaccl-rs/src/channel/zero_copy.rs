@@ -427,9 +427,11 @@ impl<L: Link> Channel<L> {
     /// The bytes a buffer needs to send a `len`-byte message in place: its
     /// header, the payload and the padding to span the peer's slot frames.
     /// `None` if the message takes more than one of the peer's slots (it is
-    /// then copied, and needs [`HEADER_BYTES`] + `len`).
+    /// then copied, and needs [`HEADER_BYTES`] + `len`). For Apple sends,
+    /// round the backing registration up to whole 4096-byte frames even
+    /// when this wire length is shorter.
     pub fn region_bytes(&self, len: usize) -> Option<usize> {
-        protocol::in_place_len(len, self.peer_segment + HEADER_BYTES, self.peer_short)
+        protocol::in_place_len(len, self.peer_segment + HEADER_BYTES, self.peer_padding)
     }
 
     /// Waits until `deadline` for the send holding `sent` to complete, and

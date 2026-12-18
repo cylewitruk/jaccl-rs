@@ -94,7 +94,7 @@ use crate::rdma::RdmaLink;
 use crate::side_channel::{AbortChannel, ControlHooks};
 use crate::wire::{FRAME_SIZE, MAX_RECV_WR, MAX_SEND_WR};
 
-/// Spins before a waiting thread starts yielding.
+/// Polls before the driver and callers outside reply waits back off.
 const SPINS: u32 = 64;
 /// How long the driver waits, serving a NUDGE only a held slot's release
 /// can answer, before it polls again (for a segment still in flight).
@@ -296,6 +296,12 @@ impl Peer {
         }
     }
 
+    /// Grants can arrive out of order over different paths.
+    fn grant(&self, posted: u64, inbox: u64) {
+        self.posted.fetch_max(posted, Ordering::AcqRel);
+        self.inbox.fetch_max(inbox, Ordering::AcqRel);
+    }
+
     /// The peer's announced segment total, once it started closing.
     fn drain(&self) -> Option<u64> {
         let count = self.drain.load(Ordering::Acquire);
@@ -316,8 +322,7 @@ impl Peer {
         let (done, done_driver) = (Arc::clone(peer), Arc::clone(driver));
         ControlHooks {
             credit: Some(Box::new(move |posted, inbox| {
-                credit.posted.fetch_max(posted, Ordering::AcqRel);
-                credit.inbox.fetch_max(inbox, Ordering::AcqRel);
+                credit.grant(posted, inbox);
             })),
             close: Some(Box::new(move || {
                 close.closed.store(true, Ordering::Release);
@@ -498,7 +503,7 @@ pub struct Channel<L: Link = RdmaLink> {
     /// The payload one segment to the peer carries.
     peer_segment: usize,
     /// The peer accepts segments shorter than its slots.
-    peer_short: bool,
+    peer_padding: protocol::Padding,
     /// Zero-copy mode.
     zero_copy: bool,
     /// Its failure domain membership, if any; left after the drain.
@@ -515,6 +520,62 @@ impl<L: Link> fmt::Debug for Channel<L> {
             .field("max_send_payload", &self.max_send_payload)
             .field("failure", &self.shared.failure)
             .finish_non_exhaustive()
+    }
+}
+
+/// Waiting for a specific reply can take less than a scheduling quantum.
+/// Credit and unsolicited traffic may need the channel driver to run first.
+enum PollWindow {
+    /// Count misses before yielding to other runnable threads.
+    Brief(u32),
+    /// Start timing only when the reply isn't already available.
+    Reply,
+    /// Time of the first missed reply poll.
+    Active(Instant),
+    /// Yield on the next miss and every miss thereafter.
+    Yielding,
+}
+
+impl PollWindow {
+    /// Only a ticket claim waits for the peer to answer a posted request.
+    fn for_wait(expiry: Expiry) -> Self {
+        match expiry {
+            Expiry::Benign => Self::Brief(0),
+            Expiry::Fatal(_) => Self::Reply,
+        }
+    }
+
+    /// A segmented reply can need more receive credit before it can finish.
+    fn grant_due(&mut self) {
+        if matches!(self, Self::Reply | Self::Active(_)) {
+            *self = Self::Yielding;
+        }
+    }
+
+    /// Poll once more at expiry in case the reply arrived while we were descheduled.
+    fn spin_again(&mut self, now: impl FnOnce() -> Instant) -> bool {
+        match self {
+            Self::Brief(spins) => {
+                *spins = spins.saturating_add(1);
+                return *spins < SPINS;
+            }
+            Self::Reply => *self = Self::Active(now()),
+            Self::Active(start) if now().duration_since(*start) >= Duration::from_millis(1) => {
+                *self = Self::Yielding;
+            }
+            Self::Active(_) => {}
+            Self::Yielding => return false,
+        }
+        true
+    }
+
+    /// Called only after releasing the channel lock.
+    fn pause(&mut self) {
+        if self.spin_again(Instant::now) {
+            hint::spin_loop();
+        } else {
+            thread::yield_now();
+        }
     }
 }
 
@@ -987,7 +1048,7 @@ impl<L: Link> Channel<L> {
             )
         };
         let mut message = None;
-        let mut spins = 0_u32;
+        let mut window = PollWindow::Brief(0);
         loop {
             let outcome = {
                 let committed = message
@@ -1027,12 +1088,7 @@ impl<L: Link> Channel<L> {
                 // Latched without the state lock: aborting writes to the peer.
                 Err((id, error)) => return Err(fatal(id, error)),
             }
-            spins = spins.saturating_add(1);
-            if spins < SPINS {
-                hint::spin_loop();
-            } else {
-                thread::yield_now();
-            }
+            window.pause();
         }
     }
 
@@ -1144,8 +1200,8 @@ impl<L: Link> Channel<L> {
 
     /// Retries `op` until it stops failing with [`Error::WouldBlock`] or
     /// `deadline` passes, checked after each progress step, right before
-    /// `op`. While waiting, owed credit is granted at once, so a peer
-    /// blocked on this rank's credit can proceed. On expiry, `expiry`
+    /// `op`. Grant at once if the peer has used all its
+    /// advertised credit. On expiry, `expiry`
     /// decides between a plain timeout and poisoning.
     fn block<R>(
         &self,
@@ -1154,7 +1210,7 @@ impl<L: Link> Channel<L> {
         mut op: impl FnMut(&mut State<L>, &Peer) -> Result<R>,
     ) -> Result<R> {
         let Shared { peer, failure, .. } = &*self.shared;
-        let mut spins = 0_u32;
+        let mut window = PollWindow::for_wait(expiry);
         loop {
             {
                 let mut state = self.lock()?;
@@ -1184,19 +1240,18 @@ impl<L: Link> Channel<L> {
                     }
                 }
                 match op(&mut state, peer) {
-                    Err(Error::WouldBlock) if !expired => state.owe(true),
+                    Err(Error::WouldBlock) if !expired => {
+                        if state.owe(true) {
+                            window.grant_due();
+                        }
+                    }
                     other => {
                         state.owe(false);
                         return other;
                     }
                 }
             }
-            spins = spins.saturating_add(1);
-            if spins < SPINS {
-                hint::spin_loop();
-            } else {
-                thread::yield_now();
-            }
+            window.pause();
         }
     }
 }

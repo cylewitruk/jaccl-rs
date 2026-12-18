@@ -11,9 +11,24 @@ pub const HEADER_BYTES: usize = 64;
 /// Bytes of the hello each rank announces at setup.
 pub const HELLO_BYTES: usize = 24;
 /// Hello flag: this rank accepts a segment shorter than its slot, as long
-/// as it spans the slot's frames ([`sent_len`]). Zero-copy senders need
-/// it. jaccl-rs 0.2 leaves the flags byte zero and ignores it.
+/// as it spans the slot's frames ([`sent_len`]). Older peers with neither
+/// short-send flag receive full slots.
 pub const SHORT_SEGMENTS: u8 = 1;
+/// Accept short sends padded to at least 13 bytes in the final frame.
+/// Advertise this instead of `SHORT_SEGMENTS` so older senders use full slots.
+pub const PAD_FINAL_FRAME: u8 = 2;
+
+/// Negotiated layout for in-place sends.
+#[derive(Clone, Copy, Debug)]
+pub enum Padding {
+    /// Send the complete slot.
+    Full,
+    /// Span every posted frame.
+    Short,
+    /// Avoid the tiny final transfers lost by the Linux UC receiver.
+    Padded,
+}
+
 const MAGIC: [u8; 4] = *b"JRCH";
 
 /// The largest message: its length travels as a `u32`.
@@ -40,8 +55,12 @@ pub fn sent_len(payload: usize, slot: usize) -> usize {
 /// memory, into the peer's `slot`-byte receive: [`sent_len`] to a peer
 /// that takes short segments, else the whole slot. `None` if the message
 /// takes more than one slot.
-pub fn in_place_len(len: usize, slot: usize, short: bool) -> Option<usize> {
-    (HEADER_BYTES.checked_add(len)? <= slot).then(|| if short { sent_len(len, slot) } else { slot })
+pub fn in_place_len(len: usize, slot: usize, padding: Padding) -> Option<usize> {
+    (HEADER_BYTES.checked_add(len)? <= slot).then(|| match padding {
+        Padding::Full => slot,
+        Padding::Short => sent_len(len, slot),
+        Padding::Padded => sent_len(len, slot).max(slot - FRAME_SIZE + 13),
+    })
 }
 
 /// The payload bytes segment `index` of a `len`-byte message carries.
@@ -140,7 +159,7 @@ pub struct Hello {
     pub max_message: usize,
     pub recv_slots: u64,
     pub inbox: u64,
-    /// [`SHORT_SEGMENTS`]; unknown bits are ignored.
+    /// [`SHORT_SEGMENTS`] or [`PAD_FINAL_FRAME`]. Unknown bits are ignored.
     pub flags: u8,
 }
 
@@ -192,6 +211,37 @@ impl Hello {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The two short layouts differ only at the start of the final frame.
+    #[test]
+    fn registered_lengths_follow_the_receiving_provider() {
+        for frames in [1, 2, 33, MAX_POSTED_FRAMES] {
+            let slot = frames * FRAME_SIZE;
+            let prefix = slot - FRAME_SIZE;
+            for tail in 0..=14 {
+                let payload = (prefix + tail).saturating_sub(HEADER_BYTES);
+                let message = payload + HEADER_BYTES;
+                assert_eq!(
+                    in_place_len(payload, slot, Padding::Padded),
+                    Some(message.max(prefix + 13))
+                );
+                assert_eq!(
+                    in_place_len(payload, slot, Padding::Short),
+                    Some(message.max(prefix + 1))
+                );
+                assert_eq!(in_place_len(payload, slot, Padding::Full), Some(slot));
+            }
+            assert_eq!(
+                in_place_len(slot - HEADER_BYTES, slot, Padding::Padded),
+                Some(slot)
+            );
+            assert_eq!(
+                in_place_len(slot - HEADER_BYTES + 1, slot, Padding::Padded),
+                None
+            );
+            assert_eq!(in_place_len(usize::MAX, slot, Padding::Padded), None);
+        }
+    }
 
     #[test]
     fn segment_arithmetic() {

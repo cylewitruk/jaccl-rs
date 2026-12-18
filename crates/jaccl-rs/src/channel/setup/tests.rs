@@ -80,7 +80,7 @@ fn assumed_frame_limits_are_distinct_from_equal_grants() {
     let fabric = Arc::new(Fabric::default());
     let mut link = fabric.backend().open("test").unwrap();
     let options = ChannelOptions::default();
-    let mut peer = hello_of(&options);
+    let mut peer = hello_of::<FakeLink>(&options);
     for send in [false, true] {
         if send {
             fabric.grant_frames(32, 1023);
@@ -423,7 +423,7 @@ fn read_n(stream: &mut TcpStream, n: usize) -> Vec<u8> {
 fn hand_played(fabric: &Arc<Fabric>) -> ([u8; HELLO_BYTES], [u8; Destination::SIZE], FakeLink) {
     let mut link = fabric.backend().open("rdma_en0").unwrap();
     link.init().unwrap();
-    let hello = hello_of(&ChannelOptions::default()).encode();
+    let hello = hello_of::<FakeLink>(&ChannelOptions::default()).encode();
     let destination = link.destination().unwrap().encode();
     (hello, destination, link)
 }
