@@ -6,18 +6,21 @@ use std::net::TcpStream;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::Arc;
 use std::time::Instant;
+mod region;
+
 use std::{mem, ptr};
 
 use jaccl_rs::channel::PROTOCOL_VERSION;
 use jaccl_rs::{
     Backend, Channel, ChannelBuilder, ChannelOptions, ChannelSet, Config, Error, Event,
-    FailureDomain, Link, RdmaBackend, RdmaLink, Ready, RequestId, SetupContext, Ticket,
+    FailureDomain, Link, RdmaLink, Ready, RequestId, SetupContext, Ticket, ZeroCopy,
 };
 
 use super::{
-    Fail, Outcome, bytes, check_buffer, guard, index, jaccl_rs_abort_handle, record, status,
-    string, timeout,
+    Fail, MAPPED, MAPPED_STAGING, Outcome, bytes, check_buffer, guard, index,
+    jaccl_rs_abort_handle, provider, record, status, string, timeout,
 };
 
 /// `jaccl_rs_channel_event` kind: a reply can be claimed.
@@ -28,6 +31,8 @@ pub const EVENT_INCOMING: u32 = 2;
 /// A channel behind the C ABI.
 pub struct ChannelHandle<L: Link = RdmaLink> {
     channel: Channel<L>,
+    /// Stable registration identity, including after handle destruction.
+    identity: Arc<()>,
 }
 
 /// The C type `jaccl_rs_channel`.
@@ -51,7 +56,7 @@ pub struct jaccl_rs_channel_options {
     pub send_slots: u32,
     /// Requests awaiting replies at most.
     pub max_outstanding: u32,
-    /// Reserved; zero.
+    /// Channel transport flags.
     pub reserved: u32,
     /// The largest message this rank receives.
     pub max_recv_payload: u64,
@@ -127,7 +132,10 @@ impl Wait {
 
 impl<L: Link> ChannelHandle<L> {
     fn new(channel: Channel<L>) -> Self {
-        Self { channel }
+        Self {
+            channel,
+            identity: Arc::new(()),
+        }
     }
 
     /// Runs `op` on the channel; a panic aborts the channel.
@@ -171,10 +179,10 @@ unsafe fn store<T>(out: *mut T, value: T, name: &str) -> Outcome {
 /// `options` is NULL or valid for reads of its leading `size` field and,
 /// if that is the size of a known version of the struct, of that many
 /// bytes.
-unsafe fn options(options: *const jaccl_rs_channel_options) -> Outcome<ChannelOptions> {
+unsafe fn options(options: *const jaccl_rs_channel_options) -> Outcome<(ChannelOptions, u32)> {
     let mut resolved = ChannelOptions::default();
     if options.is_null() {
-        return Ok(resolved);
+        return Ok((resolved, 0));
     }
     // SAFETY: the `size` field comes first; readable (caller). Nothing
     // beyond it is read until it names a known version.
@@ -210,7 +218,10 @@ unsafe fn options(options: *const jaccl_rs_channel_options) -> Outcome<ChannelOp
                 .map_err(|_| Fail::invalid("recv_slot_bytes is too large"))?,
         );
     }
-    Ok(resolved)
+    if given.reserved & !(MAPPED | MAPPED_STAGING) != 0 {
+        return Err(Fail::invalid("unknown channel flags"));
+    }
+    Ok((resolved, given.reserved))
 }
 
 /// The channel data protocol version, 2 for this library.
@@ -244,17 +255,16 @@ pub unsafe extern "C" fn jaccl_rs_channel_open(
         // SAFETY: as above.
         let coordinator = unsafe { string(coordinator, "coordinator") }?;
         // SAFETY: NULL or valid (caller).
-        let options = unsafe { self::options(options) }?;
+        let (options, flags) = unsafe { self::options(options) }?;
         let config = Config::new(rank, Config::parse_devices(devices)?)?
             .with_coordinator(coordinator)
             .with_setup_timeout(timeout(setup_timeout_ns));
-        if !jaccl_rs::is_available() {
-            return Err(Fail::new(
-                status::UNAVAILABLE,
-                "librdma.dylib can't be loaded (macOS 26.2 or later is required)",
-            ));
-        }
-        let channel = Channel::connect(&mut RdmaBackend::new()?, &config, &options)?;
+        let mut backend = provider(flags)?;
+        let channel = if flags & MAPPED != 0 {
+            Channel::connect_zero_copy(&mut backend, &config, &options, &ZeroCopy::new())?
+        } else {
+            Channel::connect(&mut backend, &config, &options)?
+        };
         let handle = Box::into_raw(Box::new(ChannelHandle::new(channel)));
         // SAFETY: as above.
         unsafe { store(out, handle, "out") }
@@ -282,15 +292,7 @@ pub unsafe extern "C" fn jaccl_rs_channel_connect_fd(
     timeout_ns: i64,
     out: *mut *mut jaccl_rs_channel,
 ) -> i32 {
-    let backend = || {
-        if !jaccl_rs::is_available() {
-            return Err(Fail::new(
-                status::UNAVAILABLE,
-                "librdma.dylib can't be loaded (macOS 26.2 or later is required)",
-            ));
-        }
-        Ok(RdmaBackend::new()?)
-    };
+    let backend = provider;
     // SAFETY: forwarded from the caller.
     unsafe {
         connect_fd(
@@ -309,7 +311,7 @@ pub unsafe extern "C" fn jaccl_rs_channel_connect_fd(
 ///
 /// As [`jaccl_rs_channel_connect_fd`].
 unsafe fn connect_fd<B: Backend>(
-    backend: impl FnOnce() -> Outcome<B>,
+    backend: impl FnOnce(u32) -> Outcome<B>,
     fd: c_int,
     device: *const c_char,
     options: *const jaccl_rs_channel_options,
@@ -334,8 +336,11 @@ where
         // SAFETY: NULL or NUL-terminated (caller).
         let device = unsafe { string(device, "device") }?;
         // SAFETY: NULL or valid (caller).
-        let options = unsafe { self::options(options) }?;
+        let (options, flags) = unsafe { self::options(options) }?;
         let mut builder = ChannelBuilder::new(device, options);
+        if flags & MAPPED != 0 {
+            builder = builder.zero_copy(ZeroCopy::new());
+        }
         if local_id != NO_ID {
             builder = builder.local_id(local_id);
         }
@@ -346,7 +351,7 @@ where
             timeout(timeout_ns).and_then(|timeout| Instant::now().checked_add(timeout)),
             None,
         );
-        let mut backend = backend()?;
+        let mut backend = backend(flags)?;
         let channel = match stream {
             Stream::Tcp(stream) => builder.connect(&mut backend, Ready(stream), &cx),
             Stream::Unix(stream) => builder.connect(&mut backend, Ready(stream), &cx),
@@ -381,15 +386,7 @@ pub unsafe extern "C" fn jaccl_rs_channel_set_open(
     timeout_ns: i64,
     out: *mut *mut jaccl_rs_channel,
 ) -> i32 {
-    let backend = || {
-        if !jaccl_rs::is_available() {
-            return Err(Fail::new(
-                status::UNAVAILABLE,
-                "librdma.dylib can't be loaded (macOS 26.2 or later is required)",
-            ));
-        }
-        Ok(RdmaBackend::new()?)
-    };
+    let backend = || provider(flags);
     // SAFETY: forwarded from the caller.
     unsafe {
         set_open(
@@ -437,7 +434,8 @@ where
             Config::new(rank, Config::parse_devices(devices)?)?.with_coordinator(coordinator);
         // Everything else fails the set collectively, the backend starting
         // included (only for this rank's first edge).
-        let mut builder = ChannelSet::from_config(&config, generation);
+        let mut builder =
+            ChannelSet::from_config(&config, generation).with_leases(flags & MAPPED != 0);
         let mut ids = Vec::with_capacity(n);
         if n > 0 && peers.is_null() {
             builder = builder.local_error("peers is NULL");
@@ -445,7 +443,7 @@ where
         if n > 0 && out.is_null() {
             builder = builder.local_error("out is NULL");
         }
-        if flags & !super::CHANNEL_SET_SHARED_FAILURE != 0 {
+        if flags & !(super::CHANNEL_SET_SHARED_FAILURE | MAPPED | MAPPED_STAGING) != 0 {
             builder = builder.local_error(format!("unknown flags {flags:#x}"));
         }
         // Kept alive by its members: no handle needed.
@@ -472,7 +470,11 @@ where
                 // SAFETY: NULL or a valid options struct (caller).
                 let resolved = unsafe { self::options(element) };
                 match (u64::try_from(peer), resolved) {
-                    (Ok(peer), Ok(resolved)) => {
+                    (Ok(peer), Ok((resolved, requested))) => {
+                        if requested & !flags != 0 {
+                            builder =
+                                builder.local_error("set mapping flags on the whole channel set");
+                        }
                         ids.push(peer);
                         builder = builder.peer(peer, resolved);
                     }
@@ -1225,7 +1227,7 @@ unsafe fn close<L: Link>(channel: *mut ChannelHandle<L>, timeout_ns: i64) -> i32
         }
         // SAFETY: from `Box::into_raw`, freed once, with no call running
         // (caller).
-        let ChannelHandle { channel } = *unsafe { Box::from_raw(channel) };
+        let ChannelHandle { channel, .. } = *unsafe { Box::from_raw(channel) };
         let deadline = match Wait::of(timeout_ns) {
             Wait::Try => Some(Instant::now()),
             Wait::Until(deadline) => deadline,

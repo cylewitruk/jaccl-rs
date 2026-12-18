@@ -19,6 +19,9 @@ ranges until completion. Only a CPU-accessible range provides a Rust slice.
 - Collective pools keep the existing JACCL wire schedule and reduction order.
   Applications can produce and consume chunks directly in the registered
   slots with a separate streaming gather. The ring still needs forwarding.
+- The C surface keeps pointer calls synchronous with respect to caller
+  memory. Explicit region owners, reclaimable sends and leases carry the
+  longer lifetimes. C callers must never access an in-flight range.
 
 ## Discrete GPUs
 
@@ -60,7 +63,7 @@ The CPU driver double tests the protocol. Real GPU validation remains open.
 
 On Linux, select `RdmaBackend::with_mapped_buffers(true)` before opening
 links. Use `Channel::connect_zero_copy` or `ChannelBuilder::zero_copy`
-for receive leases. Allocate
+for receive leases, or `with_leases(true)` for a channel set. Allocate
 the TX arena once. Check `Channel::direct_send` for its registration and
 `region_bytes` for the requested payload. Reclaim before reuse, including
 when a post returns a region error. Drop a lease only after the consumer
@@ -93,6 +96,11 @@ Use bounded timeouts and the abort channel for peer failures.
    adapters cover registered messages and single-wire streaming gather.
    Reductions stay on the host.
    Compare ordinary and mapped CPU timings before changing defaults.
+5. C uses library-owned ranges, with an explicit idle or in-flight state.
+   Errors retain ownership. Reclaim must succeed before access returns.
+   Lease lifetime is independent of the C channel handle. No user free
+   callbacks run on transport workers.
+
 ### Posting and credit
 
 - Mesh preposts two receives per source. Send one chunk per peer, then

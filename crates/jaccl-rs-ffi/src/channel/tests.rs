@@ -326,7 +326,7 @@ fn options_of_either_version_are_read() {
         ..jaccl_rs_channel_options::default()
     };
     // SAFETY: a whole struct, of which the version 1 prefix is read.
-    let v1 = unsafe { super::options(&raw const given) }.unwrap();
+    let (v1, _) = unsafe { super::options(&raw const given) }.unwrap();
     assert_eq!((v1.recv_slots, v1.recv_slot_bytes), (16, None));
     let given = jaccl_rs_channel_options {
         size: u32::try_from(mem::size_of::<jaccl_rs_channel_options>()).unwrap(),
@@ -334,7 +334,7 @@ fn options_of_either_version_are_read() {
         ..given
     };
     // SAFETY: a whole struct.
-    let v2 = unsafe { super::options(&raw const given) }.unwrap();
+    let (v2, _) = unsafe { super::options(&raw const given) }.unwrap();
     assert_eq!(v2.recv_slot_bytes, Some(8192));
 }
 
@@ -483,7 +483,7 @@ mod connect_fd {
         // SAFETY: `fd` is handed over; the string and out-pointer are valid.
         let status = unsafe {
             super::connect_fd(
-                || Ok(fabric.backend()),
+                |_| Ok(fabric.backend()),
                 fd,
                 device.as_ptr(),
                 ptr::null(),
@@ -585,7 +585,7 @@ mod connect_fd {
         // SAFETY: `a` is handed over; the string is valid; out is NULL.
         let status = unsafe {
             super::connect_fd(
-                || Ok(fabric.backend()),
+                |_| Ok(fabric.backend()),
                 a.into_raw_fd(),
                 device.as_ptr(),
                 ptr::null(),

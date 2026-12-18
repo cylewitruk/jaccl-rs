@@ -12,7 +12,9 @@ use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 use std::{ptr, slice};
 
-use jaccl_rs::{AbortHandle, Config, Error, Group, Link, RdmaLink};
+use jaccl_rs::{
+    AbortHandle, Config, Error, Gather, Group, Link, RdmaBackend, RdmaLink, SizeClasses,
+};
 
 /// The ABI version (`JACCL_RS_ABI_VERSION`).
 pub const ABI_VERSION: u32 = 1;
@@ -53,6 +55,20 @@ pub const PREFER_RING: u32 = 1 << 0;
 pub const CHANNEL_SET_SHARED_FAILURE: u32 = 1 << 0;
 /// `jaccl_rs_init` flag: enable the abort channel (`JACCL_RS_ABORT_CHANNEL`).
 pub const ABORT_CHANNEL: u32 = 1 << 1;
+
+/// Use mapped transport slots where available.
+pub const MAPPED: u32 = 1 << 2;
+/// Channel flag reserving the Linux TX arena for staging.
+pub const MAPPED_STAGING: u32 = 1 << 3;
+
+/// Configure one provider for a group or channel.
+fn provider(flags: u32) -> Outcome<RdmaBackend> {
+    require_provider()?;
+    let backend = RdmaBackend::new()?
+        .with_mapped_buffers(flags & MAPPED != 0)
+        .with_mapped_staging(flags & MAPPED_STAGING != 0);
+    Ok(backend)
+}
 
 /// A failed call: its status and description.
 #[derive(Debug)]
@@ -335,7 +351,7 @@ pub unsafe extern "C" fn jaccl_rs_init(
         }
         // SAFETY: `out` is valid for writes (caller).
         unsafe { out.write(ptr::null_mut()) };
-        if flags & !(PREFER_RING | ABORT_CHANNEL) != 0 {
+        if flags & !(PREFER_RING | ABORT_CHANNEL | MAPPED) != 0 {
             return Err(Fail::invalid(format!("unknown flags {flags:#x}")));
         }
         let rank = index(rank, "rank")?;
@@ -348,8 +364,12 @@ pub unsafe extern "C" fn jaccl_rs_init(
             .with_prefer_ring(flags & PREFER_RING != 0)
             .with_abort_channel(flags & ABORT_CHANNEL != 0)
             .with_setup_timeout(timeout(setup_timeout_ns));
-        require_provider()?;
-        let handle = Handle::new(jaccl_rs::init(&config)?)?;
+        let mut backend = provider(flags)?;
+        let handle = Handle::new(Group::connect(
+            &mut backend,
+            &config,
+            SizeClasses::detect(),
+        )?)?;
         // SAFETY: as above.
         unsafe { out.write(Box::into_raw(Box::new(handle))) };
         Ok(())
@@ -438,6 +458,64 @@ pub unsafe extern "C" fn jaccl_rs_all_gather(
 
 /// # Safety
 ///
+/// Synchronous access to one transport slot at a time.
+struct Callbacks {
+    context: *mut c_void,
+    produce: unsafe extern "C" fn(*mut c_void, usize, *mut u8, usize) -> i32,
+    consume: unsafe extern "C" fn(*mut c_void, usize, usize, *const u8, usize) -> i32,
+}
+
+impl Gather for Callbacks {
+    fn produce(&mut self, offset: usize, slot: &mut [u8]) -> jaccl_rs::Result<()> {
+        // SAFETY: the C caller guarantees synchronous, non-retaining access.
+        let rc = unsafe { (self.produce)(self.context, offset, slot.as_mut_ptr(), slot.len()) };
+        if rc != 0 {
+            return Err(Error::Transfer(format!("producer failed ({rc})")));
+        }
+        Ok(())
+    }
+
+    fn consume(&mut self, rank: usize, offset: usize, slot: &[u8]) -> jaccl_rs::Result<()> {
+        // SAFETY: the slot stays readable until the callback returns.
+        let rc = unsafe { (self.consume)(self.context, rank, offset, slot.as_ptr(), slot.len()) };
+        if rc != 0 {
+            return Err(Error::Transfer(format!("consumer failed ({rc})")));
+        }
+        Ok(())
+    }
+}
+
+/// Gather directly through synchronous producer and consumer callbacks.
+///
+/// # Safety
+///
+/// The group and context must stay valid and callbacks must respect the
+/// access and lifetime rules in `jaccl_rs.h`, including on failure.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jaccl_rs_all_gather_with(
+    group: *const jaccl_rs_group,
+    bytes: usize,
+    context: *mut c_void,
+    produce: Option<unsafe extern "C" fn(*mut c_void, usize, *mut u8, usize) -> i32>,
+    consume: Option<unsafe extern "C" fn(*mut c_void, usize, usize, *const u8, usize) -> i32>,
+    timeout_ns: i64,
+) -> i32 {
+    guard(|| {
+        // SAFETY: live group or NULL (caller).
+        let group = unsafe { handle(group) }?;
+        let mut io = Callbacks {
+            context,
+            produce: produce.ok_or_else(|| Fail::invalid("NULL producer"))?,
+            consume: consume.ok_or_else(|| Fail::invalid("NULL consumer"))?,
+        };
+        group.call(
+            timeout(timeout_ns),
+            |_| Ok(()),
+            |group, ()| group.all_gather_with(bytes, &mut io),
+        )
+    })
+}
+
 /// As [`jaccl_rs_send`].
 unsafe fn send<L: Link>(
     group: *const Handle<L>,
@@ -700,6 +778,7 @@ pub extern "C" fn jaccl_rs_last_error() -> *const c_char {
 }
 
 mod channel;
+mod reduce;
 
 #[cfg(test)]
 mod tests;
