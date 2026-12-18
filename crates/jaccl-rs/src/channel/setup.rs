@@ -748,11 +748,12 @@ fn finish<L: Link + 'static>(
         driver,
     });
     // Parked before the barrier: a failed spawn must fail both ends.
-    let watcher = Watcher::spawn(label.into(), &failure, &hooks, None)?;
+    let label = Arc::<str>::from(label);
+    let watcher = Watcher::spawn(Arc::clone(&label), &failure, &hooks, None)?;
     let driving = {
         let shared = Arc::clone(&shared);
         Parked::spawn("jaccl-rs-channel", move |control: Arc<AbortChannel>| {
-            drive(&shared, &control);
+            drive(&shared, &control, &label);
         })?
     };
     // The barrier: both ends are connected, every receive posted.

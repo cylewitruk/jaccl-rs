@@ -51,11 +51,11 @@ fn builder() -> ChannelBuilder {
     ChannelBuilder::new("rdma_en0", ChannelOptions::default())
 }
 
-/// Two named ends over a Unix socket pair.
-fn named(fabric: &Arc<Fabric>) -> (Built, Built) {
+/// Two named ends over the supplied control streams.
+fn named<S: ControlStream>(fabric: &Arc<Fabric>, streams: (S, S)) -> (Built, Built) {
     build_on(
         fabric,
-        UnixStream::pair().unwrap(),
+        streams,
         [
             builder().local_id(0).expect_peer(1),
             builder().local_id(1).expect_peer(0),
@@ -107,7 +107,7 @@ fn assumed_frame_limits_are_distinct_from_equal_grants() {
 #[test]
 fn a_built_pair_exchanges_over_a_unix_socket() {
     let fabric = Arc::new(Fabric::default());
-    let (a, b) = named(&fabric);
+    let (a, b) = named(&fabric, UnixStream::pair().unwrap());
     let (a, b) = (a.unwrap(), b.unwrap());
     assert_eq!((a.local_id(), a.peer_id()), (Some(0), Some(1)));
     assert_eq!((b.local_id(), b.peer_id()), (Some(1), Some(0)));
@@ -317,13 +317,37 @@ fn a_failure_at_any_stage_fails_both_ends_and_frees_everything() {
     ] {
         let fabric = Arc::new(Fabric::default());
         fabric.fail_next(stage);
-        let (a, b) = named(&fabric);
+        let (a, b) = named(&fabric, UnixStream::pair().unwrap());
         assert!(a.is_err() && b.is_err(), "{stage:?}: {a:?} {b:?}");
         assert_eq!(fabric.live_links(), 0, "{stage:?}");
         // An immediate retry works.
-        let (a, b) = named(&fabric);
+        let (a, b) = named(&fabric, UnixStream::pair().unwrap());
         round_trip(&a.unwrap(), &b.unwrap());
     }
+}
+
+/// A credit write can detect peer loss before the watcher reads an abort.
+#[test]
+fn a_broken_credit_write_reports_the_lost_peer() {
+    let streams = test_stream::pair(Behaviour::default());
+    let disconnect = streams.0.disconnect_reader();
+    let (a, b) = named(&Arc::new(Fabric::default()), streams);
+    let (a, b) = (a.unwrap(), b.unwrap());
+
+    // Receiving a one-way message returns credit over the control
+    // stream. Only that direction is broken, so the watcher cannot win.
+    disconnect();
+    a.send(1, b"ping", soon()).unwrap();
+    b.serve(&mut [0; 4], soon()).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while b.check().is_ok() && Instant::now() < deadline {
+        thread::yield_now();
+    }
+    std::assert_matches!(
+        b.check(),
+        Err(Error::Aborted(reason)) if reason.starts_with("lost the connection to peer 0: ")
+    );
 }
 
 #[test]

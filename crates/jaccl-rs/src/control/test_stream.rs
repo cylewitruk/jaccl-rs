@@ -95,6 +95,18 @@ pub struct TestStream {
     behaviour: Behaviour,
 }
 
+impl TestStream {
+    /// Stop accepting writes from the peer without closing the reverse
+    /// direction. Its writer will observe the disconnect before its watcher.
+    pub fn disconnect_reader(&self) -> impl FnOnce() + use<> {
+        let pipe = Arc::clone(&self.inbound);
+        move || {
+            pipe.lock().unread = true;
+            pipe.changed.notify_all();
+        }
+    }
+}
+
 /// A connected pair, both ends behaving alike.
 pub fn pair(behaviour: Behaviour) -> (TestStream, TestStream) {
     pair_with(behaviour, behaviour)
