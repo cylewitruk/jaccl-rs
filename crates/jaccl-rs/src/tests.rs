@@ -14,6 +14,7 @@ use crate::error::Error;
 use crate::fake::{Fabric, FakeLink, NEXT_RECV, Stage, local_all_gathers};
 use crate::group::Group;
 use crate::link::{Backend, Link as _, Pool};
+use crate::routed::Plan;
 use crate::side_channel::{self, AllGather, SideChannel, TcpAllGather};
 use crate::wire::SizeClasses;
 use crate::{Gather, Result as TransportResult};
@@ -943,16 +944,230 @@ fn the_abort_channel_needs_every_rank() {
     );
     assert!(results[0].is_err(), "{results:?}");
 }
+
+/// Rank-independent sparse configuration, with one simulated device per edge.
+fn routed_config(rank: usize, size: usize, edges: &[(usize, usize)]) -> Config {
+    let mut devices = vec![vec![vec![]; size]; size];
+    for &(a, b) in edges {
+        devices[a][b].push(format!("{a}-{b}"));
+        devices[b][a].push(format!("{b}-{a}"));
+    }
+    Config::new(rank, devices).unwrap().with_routing(true)
+}
+
+/// Run every group operation over the same queues and reuse them after skew.
+fn routed_case(size: usize, edges: &[(usize, usize)], classes: SizeClasses, len: usize) {
+    let mut fabric = Fabric::default();
+    // Per-edge fake arenas force a relay copy, while ordinary receive
+    // buffers are registered for direct repost on every outgoing peer.
+    fabric.mapped = classes == SizeClasses::FrameOnly;
+    let fabric = Arc::new(fabric);
+    thread::scope(|scope| {
+        for (rank, gather) in local_all_gathers(size).into_iter().enumerate() {
+            let fabric = Arc::clone(&fabric);
+            scope.spawn(move || {
+                let mut group = Group::new(
+                    &mut fabric.backend(),
+                    &routed_config(rank, size, edges),
+                    SideChannel::new(size, gather),
+                    classes,
+                )
+                .unwrap();
+                group.set_timeout(Some(Duration::from_secs(8)));
+                assert!(group.is_routed());
+                assert!(group.forward(rank, (rank + 1) % size, 1).is_err());
+                assert!(group.send(&[], size).is_err());
+                let mut output = vec![0; size * len];
+                let input = pattern(rank, len);
+                group.all_gather(&input, &mut output).unwrap();
+                for peer in 0..size {
+                    assert_eq!(&output[peer * len..][..len], pattern(peer, len));
+                }
+                let mut io = Skew {
+                    rank,
+                    seen: vec![0; size],
+                    fail: false,
+                };
+                group.all_gather_with(len, &mut io).unwrap();
+                assert_eq!(io.seen, vec![len; size]);
+
+                for (src, dst) in [(0, size - 1), (size - 1, 0), (1, 0)] {
+                    if rank == src {
+                        group.send(&input, dst).unwrap();
+                    } else if rank == dst {
+                        let mut received = vec![0; len];
+                        group.recv(&mut received, src).unwrap();
+                        assert_eq!(received, pattern(src, len));
+                    } else {
+                        group.forward(src, dst, len).unwrap();
+                    }
+                }
+                group.barrier().unwrap();
+                let count = len.div_ceil(8);
+                let mut result = vec![0; count];
+                let inputs: Vec<_> = (0..size).map(|p| values(p, count)).collect();
+                for op in [ReduceOp::Sum, ReduceOp::Min, ReduceOp::Max] {
+                    group.all_reduce(op, &inputs[rank], &mut result).unwrap();
+                    assert_eq!(result, reference(op, &inputs));
+                }
+                // IEEE max picks the right operand on ties. Both halves
+                // of a split reduction must agree on the sign of zero.
+                let mut zero = [if rank % 2 == 0 { 0.0_f32 } else { -0.0_f32 }];
+                group.all_reduce_in_place(ReduceOp::Max, &mut zero).unwrap();
+                let mut signs = vec![0; size];
+                group
+                    .all_gather(&[u8::from(zero[0].is_sign_negative())], &mut signs)
+                    .unwrap();
+                assert!(signs.iter().all(|&s| s == signs[0]));
+                if size == 2 {
+                    assert_eq!(signs[0], 1);
+                }
+                let mut bools = [Bool(42); 3];
+                group
+                    .all_reduce_in_place(ReduceOp::Max, &mut bools)
+                    .unwrap();
+                assert_eq!(bools, [Bool(1); 3]);
+                let shards: Vec<_> = (0..size).map(|p| values(p, count * size)).collect();
+                group.sum_scatter(&shards[rank], &mut result).unwrap();
+                assert_eq!(
+                    result,
+                    &reference(ReduceOp::Sum, &shards)[rank * count..][..count]
+                );
+                group.barrier().unwrap();
+
+                // Even a producer argument error is fatal after entering a gather.
+                io.fail = true;
+                std::assert_matches!(group.all_gather_with(1, &mut io), Err(Error::Transfer(_)));
+                assert!(group.check().is_err());
+            });
+        }
+    });
+}
+
+/// Lines, a congested branch and a diamond with equal-cost paths.
+#[test]
+fn routed_collectives() {
+    let star: Vec<_> = (1..10).map(|p| (0, p)).collect();
+    routed_case(10, &star, SizeClasses::FrameOnly, 4097);
+    routed_case(3, &[(0, 1), (1, 2), (2, 0)], SizeClasses::Enabled, 65_535);
+    routed_case(
+        6,
+        &[(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 0)],
+        SizeClasses::FrameOnly,
+        65_537,
+    );
+    let branch = [(0, 1), (1, 2), (1, 3), (3, 4), (3, 5)];
+    assert!((0..6).any(|rank| Plan::new(&routed_config(rank, 6, &branch)).unwrap().saved > 0));
+    routed_case(2, &[(0, 1)], SizeClasses::FrameOnly, 0);
+    routed_case(
+        4,
+        &[(0, 1), (1, 2), (2, 3)],
+        SizeClasses::Enabled,
+        1_048_593,
+    );
+    routed_case(6, &branch, SizeClasses::FrameOnly, 20_577);
+    routed_case(
+        5,
+        &[(0, 2), (0, 1), (1, 3), (2, 3), (3, 4)],
+        SizeClasses::Enabled,
+        8193,
+    );
+}
+
+/// Reject an invalid graph before any transport operation.
+#[test]
+fn routed_rejects_bad_edges() {
+    for edges in [&[(0, 1)][..], &[(0, 1), (1, 2), (2, 2)][..]] {
+        assert!(Plan::new(&routed_config(0, 3, edges)).is_err());
+    }
+    let one_way = Config::new(
+        0,
+        vec![vec![vec![], vec!["x".into()]], vec![vec![], vec![]]],
+    )
+    .unwrap();
+    assert!(Plan::new(&one_way).is_err());
+}
+
+/// Reject mixed framing or opt-in at the first side-channel exchange.
+#[test]
+fn routed_setup_must_agree() {
+    for routed_rank in [Some(0), Some(1), None] {
+        let fabric = Arc::new(Fabric::default());
+        thread::scope(|scope| {
+            for (rank, gather) in local_all_gathers(2).into_iter().enumerate() {
+                let fabric = Arc::clone(&fabric);
+                scope.spawn(move || {
+                    let config = mesh(2, 1)
+                        .config(rank)
+                        .with_routing(routed_rank.is_none_or(|r| r == rank));
+                    let classes = if rank == 0 {
+                        SizeClasses::FrameOnly
+                    } else {
+                        SizeClasses::Enabled
+                    };
+                    std::assert_matches!(
+                        Group::new(
+                            &mut fabric.backend(),
+                            &config,
+                            SideChannel::new(2, gather),
+                            classes
+                        ),
+                        Err(Error::Protocol(_))
+                    );
+                });
+            }
+        });
+    }
+}
+
+/// A missing sender cannot leave a relay spinning past the deadline.
+#[test]
+fn routed_forward_timeout() {
+    let fabric = Arc::new(Fabric::default());
+    let done = Barrier::new(3);
+    thread::scope(|scope| {
+        for (rank, gather) in local_all_gathers(3).into_iter().enumerate() {
+            let fabric = Arc::clone(&fabric);
+            let done = &done;
+            scope.spawn(move || {
+                let config = routed_config(rank, 3, &[(0, 1), (1, 2)]);
+                let mut group = Group::new(
+                    &mut fabric.backend(),
+                    &config,
+                    SideChannel::new(3, gather),
+                    SizeClasses::FrameOnly,
+                )
+                .unwrap();
+                if rank == 1 {
+                    group.set_timeout(Some(Duration::from_millis(50)));
+                    let result = group.forward(0, 2, 65537);
+                    done.wait();
+                    std::assert_matches!(result, Err(Error::TimedOut(_)));
+                    assert!(group.check().is_err());
+                } else {
+                    done.wait();
+                }
+            });
+        }
+    });
+}
+
 /// The same shutdown protocol works with independent control sockets or
 /// framed abort watchers, including several ranks connected to a coordinator.
 #[test]
 fn close_after_collectives() {
     for abort in [false, true] {
-        for topology in [mesh(2, 1), mesh(3, 1), ring(3, 2)] {
+        for (topology, routed) in [
+            (mesh(2, 1), false),
+            (mesh(3, 1), false),
+            (ring(3, 2), false),
+            (mesh(3, 1), true),
+        ] {
             let results = connect_ranks(
                 topology,
                 move |_, config| {
                     config
+                        .with_routing(routed)
                         .with_abort_channel(abort)
                         .with_setup_timeout(Some(Duration::from_secs(5)))
                 },

@@ -46,6 +46,7 @@ int main(int argc, char **argv) {
     CHECK(jaccl_rs_all_gather(NULL, buffer, 8, buffer + 8, 8, -1) == JACCL_RS_ERR_INVALID);
     CHECK(jaccl_rs_send(NULL, buffer, 8, 1, -1) == JACCL_RS_ERR_INVALID);
     CHECK(jaccl_rs_recv(NULL, buffer, 8, 1, -1) == JACCL_RS_ERR_INVALID);
+    CHECK(jaccl_rs_forward(NULL, 0, 2, 8, -1) == JACCL_RS_ERR_INVALID);
     CHECK(jaccl_rs_barrier(NULL, -1) == JACCL_RS_ERR_INVALID);
     CHECK(jaccl_rs_check(NULL) == JACCL_RS_ERR_INVALID);
     CHECK(jaccl_rs_abort_handle_new(NULL) == NULL);

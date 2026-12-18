@@ -19,6 +19,7 @@ pub struct Config {
     devices: Devices,
     coordinator: Option<String>,
     prefer_ring: bool,
+    routed: bool,
     setup_timeout: Option<Duration>,
     abort_channel: bool,
 }
@@ -53,6 +54,7 @@ impl Config {
             devices,
             coordinator: None,
             prefer_ring: false,
+            routed: false,
             setup_timeout: None,
             abort_channel: false,
         })
@@ -64,7 +66,8 @@ impl Config {
     /// - `JACCL_IBV_DEVICES` / `MLX_IBV_DEVICES`: path to the device JSON
     ///   (see [`parse_devices`](Self::parse_devices));
     /// - `JACCL_COORDINATOR` / `MLX_JACCL_COORDINATOR`: rank 0's `ip:port`;
-    /// - `JACCL_RING` / `MLX_JACCL_RING`: if set, prefer a ring.
+    /// - `JACCL_RING` / `MLX_JACCL_RING`: if set, prefer a ring;
+    /// - `JACCL_RS_ROUTED`: if set, use the sparse, jaccl-rs-only protocol.
     pub fn from_env() -> Result<Self> {
         let rank = match var(["JACCL_RANK", "MLX_RANK"]) {
             Some(rank) => rank
@@ -81,6 +84,7 @@ impl Config {
         let mut config = Self::new(rank, Self::parse_devices(&json)?)?;
         config.coordinator = var(["JACCL_COORDINATOR", "MLX_JACCL_COORDINATOR"]);
         config.prefer_ring = var(["JACCL_RING", "MLX_JACCL_RING"]).is_some();
+        config.routed = env::var_os("JACCL_RS_ROUTED").is_some();
         Ok(config)
     }
 
@@ -136,6 +140,19 @@ impl Config {
     pub fn with_prefer_ring(mut self, prefer: bool) -> Self {
         self.prefer_ring = prefer;
         self
+    }
+
+    /// Select cooperative shortest-path routing on a connected, symmetric
+    /// device matrix. Overrides ring preference. All ranks must opt in.
+    #[must_use]
+    pub fn with_routing(mut self, enabled: bool) -> Self {
+        self.routed = enabled;
+        self
+    }
+
+    /// Whether to plan routes and sparse collectives at setup.
+    pub fn routed(&self) -> bool {
+        self.routed
     }
 
     /// Bounds [`init`](crate::init): connecting to the coordinator, the
