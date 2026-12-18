@@ -1,9 +1,11 @@
 # Zero-copy channels
 
-A registered send lets the RDMA device read the payload from the producer's
+On macOS a registered send lets the RDMA device read the payload from the producer's
 buffer. A receive lease lets the consumer read the payload where it arrived.
 These are independent choices. They apply to Rust `Channel` operations.
-Collectives use their own staging buffers.
+Collectives use their own staging buffers. On Linux the same ownership and
+lease API avoids extra user-space staging. [Mapped buffers](linux.md#mapped-dma-buffers)
+also avoid the kernel copy. Ordinary Linux registrations use copying I/O.
 
 ## Choosing a transfer path
 

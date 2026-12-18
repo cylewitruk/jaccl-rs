@@ -4,6 +4,8 @@
 #[cfg(jaccl_bench_ffi)]
 mod ffi;
 mod measure;
+#[path = "../support/provider.rs"]
+mod provider;
 mod report;
 mod runner;
 
@@ -17,7 +19,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(jaccl_bench_ffi)]
 use jaccl_rs::RdmaLink;
-use jaccl_rs::{Config, RdmaBackend, RingGroup, SideChannel, SizeClasses, TcpAllGather};
+use jaccl_rs::{Config, Group, RdmaBackend, RingGroup, SideChannel, SizeClasses, TcpAllGather};
 
 use measure::Target;
 use report::View;
@@ -54,7 +56,11 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [] => {
-            let group = jaccl_rs::init(&Config::from_env()?)?;
+            let group = Group::connect(
+                &mut provider::provider()?,
+                &Config::from_env()?,
+                SizeClasses::detect(),
+            )?;
             measure::run(Target::Configured(group), false)
         }
         [cmd, dir] if cmd == "summarize" => report::summarize(Path::new(dir), View::Summary),

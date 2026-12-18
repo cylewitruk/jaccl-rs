@@ -584,3 +584,23 @@ fn built_channels_in_one_domain_share_their_fate() {
     }
     assert!(b.check().is_err() && b_peer.check().is_err() && a_peer.check().is_err());
 }
+
+/// A real Linux hello selects the padded short format even when the sender is fake.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_hello_selects_padded_regions() {
+    let fabric = Arc::new(Fabric::default());
+    let link = fabric.backend().open("test").unwrap();
+    let options = ChannelOptions {
+        recv_slot_bytes: Some(2 * FRAME_SIZE),
+        ..ChannelOptions::default()
+    };
+    let hello = hello_of::<RdmaLink>(&options);
+    let peer = Hello::decode(&hello.encode()).unwrap();
+    assert_eq!(peer.flags, PAD_FINAL_FRAME);
+    let agreed = agree(&link, (&options, Some(&ZeroCopy::new())), &peer, "peer").unwrap();
+    assert_eq!(
+        protocol::in_place_len(1, peer.slot_bytes, agreed.peer_padding),
+        Some(FRAME_SIZE + 13)
+    );
+}

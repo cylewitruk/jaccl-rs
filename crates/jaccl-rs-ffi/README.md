@@ -8,6 +8,9 @@ See [`include/jaccl_rs.h`](include/jaccl_rs.h) for the full contract.
 cargo build --release -p jaccl-rs-ffi    # target/release/libjaccl_rs_ffi.dylib
 ```
 
+Linux builds `target/release/libjaccl_rs_ffi.so`. Use the same header and
+[per-rank device names](../../docs/linux.md) as the Rust API.
+
 ## Semantics
 
 - **One call at a time per group.** A second data call on a group while one runs returns

@@ -61,11 +61,11 @@ pub enum SizeClasses {
 
 impl SizeClasses {
     /// What JACCL picks on this host: [`Enabled`](Self::Enabled) from macOS
-    /// 26.3 on.
+    /// 26.3 on and on the Linux UC service.
     pub fn detect() -> Self {
         static DETECTED: OnceLock<SizeClasses> = OnceLock::new();
         *DETECTED.get_or_init(|| {
-            if os_version().is_some_and(|version| version >= (26, 3)) {
+            if cfg!(target_os = "linux") || os_version().is_some_and(|version| version >= (26, 3)) {
                 Self::Enabled
             } else {
                 Self::FrameOnly
@@ -110,8 +110,7 @@ fn os_version() -> Option<(u32, u32)> {
     parse_version(version.trim_end_matches('\0'))
 }
 
-/// Unknown elsewhere: there is no `librdma.dylib` to use, but the crate
-/// still builds (for packaging and cross-platform tooling).
+/// No macOS version is available on other providers.
 #[cfg(not(target_os = "macos"))]
 fn os_version() -> Option<(u32, u32)> {
     None
@@ -286,7 +285,7 @@ mod tests {
         assert_eq!(parse_version("27.2.1"), Some((27, 2)));
         assert_eq!(parse_version("27"), Some((27, 0)));
         assert_eq!(parse_version("x"), None);
-        assert!(os_version().is_some());
+        assert_eq!(os_version().is_some(), cfg!(target_os = "macos"));
     }
 
     #[test]

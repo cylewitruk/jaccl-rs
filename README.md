@@ -1,9 +1,10 @@
 # jaccl-rs
 
 Rust implementation of MLX's JACCL collective communication library for
-Apple silicon Macs over Thunderbolt 5 RDMA. Built on
-[librdma-rs](https://github.com/cylewitruk/librdma-rs), with a collective
-wire format compatible with MLX 0.32.5.
+Apple silicon and Linux over Thunderbolt RDMA. The Mac uses
+[librdma-rs](https://github.com/cylewitruk/librdma-rs) and Linux uses the
+[experimental UC service](docs/linux.md). Standard collectives are
+wire-compatible with MLX 0.32.5. Streaming gather requires jaccl-rs peers.
 
 > **Unofficial.** This project is independent of Apple and the MLX project.
 
@@ -15,10 +16,17 @@ wire format compatible with MLX 0.32.5.
 ## Requirements
 
 - Rust 1.100.1, pinned in `rust-toolchain.toml`.
-- macOS 26.2 or later on Apple silicon.
+- macOS 26.2 or later on Apple silicon for Mac groups. Mixed groups need
+  macOS 26.3 or later and the Linux `tb_uc` kernel module.
 - For transfers between hosts, [enable Thunderbolt 5 RDMA](docs/hardware-setup.md) on each Mac.
 
 ## Quick start
+
+For a group with Linux peers, follow the [Linux setup guide](docs/linux.md)
+and build all ranks from the same checkout. Releases through 0.3.1
+support macOS only.
+
+For macOS groups using the published crate, run
 
 ```bash
 cargo add jaccl-rs

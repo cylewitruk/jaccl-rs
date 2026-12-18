@@ -1,5 +1,5 @@
 //! Compiles `tests/c/client.c` against `include/jaccl_rs.h`, links it to the
-//! built `libjaccl_rs_ffi.dylib` and runs it. Skips, with a message, where
+//! built shared library and runs it. Skips, with a message, where
 //! no C compiler is available.
 
 use std::env;
@@ -8,6 +8,9 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[cfg(target_os = "linux")]
+const DYLIB: &str = "libjaccl_rs_ffi.so";
+#[cfg(not(target_os = "linux"))]
 const DYLIB: &str = "libjaccl_rs_ffi.dylib";
 
 /// The directory holding the freshest built dylib: beside this test binary
@@ -34,10 +37,10 @@ fn dylib_dir() -> Option<PathBuf> {
 #[test]
 fn c_client_uses_the_abi() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let deps = dylib_dir().expect("the built libjaccl_rs_ffi.dylib");
+    let deps = dylib_dir().expect("the built C library");
     let client = Path::new(env!("CARGO_TARGET_TMPDIR")).join("jaccl_rs_client");
-    let compiled = Command::new("xcrun")
-        .args(["clang", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
+    let compiled = Command::new("cc")
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
         .arg(manifest.join("include"))
         .arg(manifest.join("tests/c/client.c"))
         .arg("-L")
