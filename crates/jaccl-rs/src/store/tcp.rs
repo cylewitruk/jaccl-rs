@@ -70,7 +70,7 @@ const FIRST_REQUEST: Duration = Duration::from_secs(30);
 /// The longest single connection attempt by a client.
 const DIAL_ATTEMPT: Duration = Duration::from_millis(250);
 const DIAL_RETRY: Duration = Duration::from_millis(20);
-/// The longest connection attempt for a request on a joined session.
+/// Total dial budget for a request on a joined session.
 const REQUEST_CONNECT: Duration = Duration::from_secs(1);
 
 /// Time left before `deadline`, or a timeout.
@@ -743,18 +743,26 @@ impl std::fmt::Debug for TcpStore {
     }
 }
 
-/// Connects to `addr`, retrying until it accepts or `cx` ends.
-fn dial(addr: SocketAddr, cx: &SetupContext) -> Result<TcpStream> {
+/// Retry a slow handshake within the caller's budget. Only the initial
+/// join can precede the listener, so refusal after joining is terminal.
+fn dial(
+    cx: &SetupContext,
+    joining: bool,
+    mut connect: impl FnMut(Duration) -> io::Result<TcpStream>,
+) -> Result<TcpStream> {
     loop {
         let left = cx.remaining()?;
         let attempt = left.map_or(DIAL_ATTEMPT, |left| left.min(DIAL_ATTEMPT));
-        match TcpStream::connect_timeout(&addr, attempt) {
+        match connect(attempt) {
             Ok(stream) => {
                 cx.remaining()?;
                 stream.set_nodelay(true)?;
                 return Ok(stream);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if !joining && error.kind() != io::ErrorKind::TimedOut => {
+                return Err(error.into());
+            }
             Err(_) => {
                 let left = cx.remaining()?;
                 thread::sleep(left.map_or(DIAL_RETRY, |left| left.min(DIAL_RETRY)));
@@ -800,7 +808,9 @@ impl TcpStore {
         if scope.len() > MAX_KEY {
             return Err(Error::InvalidArgument("the store scope is too long".into()));
         }
-        let mut stream = dial(addr, cx)?;
+        let mut stream = dial(cx, true, |attempt| {
+            TcpStream::connect_timeout(&addr, attempt)
+        })?;
         let local_ip = stream.local_addr()?.ip();
         let request = Out::default()
             .u8(MAGIC[0])
@@ -866,13 +876,12 @@ impl TcpStore {
         self.local_ip
     }
 
-    /// One request on its own connection: a single connection attempt, as
-    /// the host is up once joined.
+    /// Retry the connection only before sending any request bytes.
     fn request(&self, op: u8, payload: &[u8], cx: &SetupContext) -> Result<(u8, Vec<u8>)> {
-        let left = cx.remaining()?;
-        let attempt = left.map_or(REQUEST_CONNECT, |left| left.min(REQUEST_CONNECT));
-        let mut stream = TcpStream::connect_timeout(&self.addr, attempt)?;
-        stream.set_nodelay(true)?;
+        let budget = cx.bounded(Instant::now() + REQUEST_CONNECT);
+        let mut stream = dial(&budget, false, |attempt| {
+            TcpStream::connect_timeout(&self.addr, attempt)
+        })?;
         let (op, payload) = under(&mut stream, cx, |stream| {
             let attach = Out::default().u64(self.token).0;
             let written = write_frame(stream, ATTACH, &attach, cx.deadline())

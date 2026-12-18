@@ -216,3 +216,28 @@ fn a_scope_longer_than_the_limit_is_rejected_before_joining() {
         Err(Error::InvalidArgument(_))
     );
 }
+
+/// A lost handshake can retry before ATTACH. A refused connection
+/// after joining must still fail immediately.
+#[test]
+fn request_retries_timeout_but_not_refusal() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut attempts = 0;
+    let connection = dial(&cx(), false, |timeout| {
+        attempts += 1;
+        if attempts == 1 {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        TcpStream::connect_timeout(&listener.local_addr()?, timeout)
+    })
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert!(connection.nodelay().unwrap());
+
+    let result = dial(&cx(), false, |_| {
+        attempts += 1;
+        Err(io::ErrorKind::ConnectionRefused.into())
+    });
+    std::assert_matches!(result,Err(Error::SideChannel(e)) if e.kind()==io::ErrorKind::ConnectionRefused);
+    assert_eq!(attempts, 3);
+}
