@@ -26,10 +26,12 @@ thiserror.workspace = true
 [dev-dependencies]
 allocation-counter.workspace = true
 criterion.workspace = true
+proptest.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2.workspace = true
 objc2-foundation.workspace = true
 objc2-metal.workspace = true
-proptest.workspace = true
 
 [[bench]]
 name = "reduce"

@@ -2,7 +2,7 @@
 //! per-call timeouts and abort, for C callers and Python's `ctypes`.
 //!
 //! The contract is `include/jaccl_rs.h`; this crate builds
-//! `libjaccl_rs_ffi.dylib`. See the README for a `ctypes` example.
+//! `libjaccl_rs_ffi.dylib` on macOS and `libjaccl_rs_ffi.so` on Linux. See the README for a `ctypes` example.
 
 use std::any::Any;
 use std::cell::RefCell;
@@ -33,7 +33,7 @@ pub mod status {
     pub const BUSY: i32 = -5;
     /// A caught panic.
     pub const INTERNAL: i32 = -6;
-    /// `librdma.dylib` can't be loaded.
+    /// The native RDMA provider is unavailable.
     pub const UNAVAILABLE: i32 = -7;
     /// Nothing could be done without waiting; nothing was accepted.
     pub const WOULD_BLOCK: i32 = -8;
@@ -81,6 +81,19 @@ impl Fail {
             .unwrap_or_else(|| "a panic".into());
         Self::new(status::INTERNAL, format!("internal error: {message}"))
     }
+}
+
+/// Report the native provider failure before entering a rendezvous.
+fn require_provider() -> Outcome<()> {
+    if jaccl_rs::is_available() {
+        return Ok(());
+    }
+    let message = if cfg!(target_os = "linux") {
+        "no Thunderbolt UC service node in /dev"
+    } else {
+        "librdma.dylib can't be loaded (macOS 26.2 or later is required)"
+    };
+    Err(Fail::new(status::UNAVAILABLE, message))
 }
 
 /// The status for `error`: a setup step's error by what failed in it.
@@ -335,12 +348,7 @@ pub unsafe extern "C" fn jaccl_rs_init(
             .with_prefer_ring(flags & PREFER_RING != 0)
             .with_abort_channel(flags & ABORT_CHANNEL != 0)
             .with_setup_timeout(timeout(setup_timeout_ns));
-        if !jaccl_rs::is_available() {
-            return Err(Fail::new(
-                status::UNAVAILABLE,
-                "librdma.dylib can't be loaded (macOS 26.2 or later is required)",
-            ));
-        }
+        require_provider()?;
         let handle = Handle::new(jaccl_rs::init(&config)?)?;
         // SAFETY: as above.
         unsafe { out.write(Box::into_raw(Box::new(handle))) };

@@ -30,6 +30,20 @@ impl RdmaBackend {
         })
     }
 
+    /// Apple already registers collective buffers and channel receive slots.
+    /// This Linux allocation preference has no effect on macOS.
+    #[must_use]
+    pub fn with_mapped_buffers(self, _enabled: bool) -> Self {
+        self
+    }
+
+    /// Apple already registers channel staging slots. This Linux allocation
+    /// preference has no effect on macOS.
+    #[must_use]
+    pub fn with_mapped_staging(self, _enabled: bool) -> Self {
+        self
+    }
+
     /// Routes from local GID `index` instead of JACCL's fixed index 1
     /// (link-local on Thunderbolt). Not visible to the peer beyond the
     /// packets' source GID.
@@ -128,6 +142,10 @@ impl Link for RdmaLink {
         tail: RegisteredBuf,
     ) -> Result<RegisteredBuf, (RegisteredBuf, RegisteredBuf)> {
         head.unsplit(tail)
+    }
+
+    fn direct_send(&self, buf: &Self::Buf) -> bool {
+        self.can_post(buf)
     }
 
     fn can_post(&self, buf: &RegisteredBuf) -> bool {
@@ -289,6 +307,11 @@ impl Link for RdmaLink {
             None => Ok(n),
         }
     }
+}
+
+/// Whether the Apple verbs library loads.
+pub fn is_available() -> bool {
+    librdma_rs::sys::LibRdma::get().is_ok()
 }
 
 #[cfg(test)]

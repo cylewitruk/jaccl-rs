@@ -6,8 +6,6 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use librdma_rs::sys::LibRdma;
-
 use crate::cancel::{AbortHandle, CancelToken, Cancellable as _, Failure, SetupContext};
 use crate::config::Config;
 use crate::element::{Element, ReduceOp};
@@ -399,9 +397,9 @@ impl<L: Link> fmt::Debug for Group<L> {
     }
 }
 
-/// Whether `librdma.dylib` loads (JACCL's `is_available`).
+/// Whether the native provider is available on this host.
 pub fn is_available() -> bool {
-    LibRdma::get().is_ok()
+    crate::rdma::is_available()
 }
 
 /// Forms the group `config` describes over RDMA, exchanging addresses

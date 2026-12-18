@@ -6,8 +6,12 @@ use std::error::Error;
 use std::ptr::NonNull;
 
 use jaccl_rs::channel::HEADER_BYTES;
+use jaccl_rs::wire::FRAME_SIZE;
 use jaccl_rs::{Channel, ChannelOptions, Lease, Sent};
-use librdma_rs::RegisteredBuf;
+use jaccl_rs::{Link, RdmaLink};
+
+/// The provider owns the registered range.
+type RegisteredBuf = <RdmaLink as Link>::Buf;
 
 /// Fallible benchmark setup or exchange.
 pub type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
@@ -126,7 +130,10 @@ pub fn allocate(len: usize) -> Result<(NonNull<u8>, Memory)> {
 /// `len` zeroed bytes registered with `channel`, filled with `fill` after
 /// the header.
 pub fn registered(channel: &Channel, len: usize, fill: u8) -> Result<RegisteredBuf> {
-    let (ptr, memory) = allocate(HEADER_BYTES + len)?;
+    // Cover the last frame in the Apple registration even when the work
+    // request ends earlier. The negotiated wire length remains unchanged.
+    let bytes = channel.region_bytes(len).unwrap_or(HEADER_BYTES + len);
+    let (ptr, memory) = allocate(bytes.next_multiple_of(FRAME_SIZE))?;
     // SAFETY: the memory is valid until its owner is dropped, after the
     // registration, and only reached through the buffer.
     let mut buf = unsafe { Channel::register(&[channel], ptr, memory.layout.size(), memory) }?;

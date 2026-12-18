@@ -1,6 +1,7 @@
 /*
  * jaccl-rs C ABI: blocking JACCL collectives over RDMA on Thunderbolt, with
- * per-call timeouts and abort. Link against libjaccl_rs_ffi.dylib.
+ * per-call timeouts and abort. Link against libjaccl_rs_ffi.dylib on
+ * macOS or libjaccl_rs_ffi.so on Linux.
  *
  * Threads: one call at a time per group. A second data call on a group
  * while one runs returns JACCL_RS_ERR_BUSY. jaccl_rs_rank, jaccl_rs_size,
@@ -56,7 +57,7 @@ extern "C" {
 #define JACCL_RS_ERR_BUSY (-5)
 /* A bug in jaccl-rs (a caught panic); the group is aborted. */
 #define JACCL_RS_ERR_INTERNAL (-6)
-/* librdma.dylib can't be loaded (macOS before 26.2). */
+/* Native provider unavailable (Apple librdma or Linux tb_uc). */
 #define JACCL_RS_ERR_UNAVAILABLE (-7)
 /* Channels: nothing could be done without waiting; nothing was accepted. */
 #define JACCL_RS_ERR_WOULD_BLOCK (-8)
@@ -88,7 +89,8 @@ uint32_t jaccl_rs_abi_version(void);
  *
  * `devices_json` is the text (not a path) of JACCL's device file, as in
  * MLX_IBV_DEVICES: devices[src][dst] is null, a device name or a list of
- * names. Use one device per pair (one wire) beside MLX's own group, to stay
+ * names. On Linux a device is /dev/tbuc-...@local-IPv4.
+ * Use one device per pair (one wire) beside MLX's own group, to stay
  * within the queue pair limit. Ranks forming several groups must form them
  * in the same order.
  *

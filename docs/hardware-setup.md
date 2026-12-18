@@ -4,6 +4,8 @@ This guide connects two Apple silicon Macs over one Thunderbolt 5 cable.
 Each Mac runs one process, identified by its rank (0 or 1). Rank 0 hosts
 the TCP coordinator.
 
+For a mixed group, see [Linux and macOS](linux.md).
+
 ## Enable RDMA
 
 On both Macs, enable RDMA over Thunderbolt as described in Apple's

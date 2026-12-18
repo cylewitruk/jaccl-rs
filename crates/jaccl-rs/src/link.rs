@@ -13,7 +13,10 @@ use bytemuck::Pod;
 use crate::cancel::Failure;
 use crate::element::Element;
 use crate::error::{Error, Result};
-use crate::wire::{Destination, FRAME_SIZE, MAX_POSTED_FRAMES, SizeClasses, WorkId, WorkKind};
+use crate::wire::{
+    BUFFER_SIZES, Destination, FRAME_SIZE, MAX_POSTED_FRAMES, NUM_BUFFERS, SizeClasses, WorkId,
+    WorkKind,
+};
 
 /// One JACCL connection: a UC queue pair whose sends and receives complete
 /// on one completion queue.
@@ -35,11 +38,31 @@ pub trait Link: Send + Sized {
     /// Require at least 13 bytes in the last frame of an incoming channel segment.
     const PAD_FINAL_FRAME: bool = false;
 
+    /// Prefer a single owner even for multi-frame ring sends.
+    const OWN_RING_SENDS: bool = false;
+
     /// An exclusively owned, registered buffer, at least 8-byte aligned when
     /// allocated by [`alloc`](Self::alloc).
     type Buf: DerefMut<Target = [u8]> + Send;
     /// A read-only buffer that may be in several sends at once.
     type Frozen: Clone + Send;
+
+    /// Whether this particular send avoids a provider staging copy.
+    fn direct_send(&self, _buf: &Self::Buf) -> bool {
+        false
+    }
+
+    /// Optional per-connection DMA storage, split into whole frames during
+    /// setup. If RX is supplied, every receive must come from this arena.
+    fn arena(&self, _bytes: usize, _receive: bool) -> Result<Option<Self::Buf>> {
+        Ok(None)
+    }
+
+    /// Optional transmit arena reserved for channel staging slots.
+    /// Providers may leave it available for caller-owned regions instead.
+    fn staging_arena(&self, _bytes: usize) -> Result<Option<Self::Buf>> {
+        Ok(None)
+    }
 
     /// Allocates a zeroed buffer of `len` bytes usable on every link in
     /// `links`.
@@ -281,16 +304,50 @@ impl<L: Link> Conn<L> {
     }
 }
 
-/// Keep the same slot indices in both modes, registering only active classes.
-pub fn alloc_slot<L: Link>(
+/// Setup-only cursor over a link's registered pipeline storage.
+pub struct Slots<L: Link> {
+    send: Option<L::Buf>,
+    recv: Option<L::Buf>,
     classes: SizeClasses,
-    class: usize,
-    links: &[&L],
-) -> Result<Option<L::Buf>> {
-    if class != 0 && classes == SizeClasses::FrameOnly {
-        return Ok(None);
+}
+
+impl<L: Link> Slots<L> {
+    /// Reserve all size classes before arming any queue.
+    pub fn new(link: &L, classes: SizeClasses, sends: usize, receives: usize) -> Result<Self> {
+        let frames = if classes == SizeClasses::FrameOnly {
+            1
+        } else {
+            (1 << BUFFER_SIZES) - 1
+        };
+        let pipeline = NUM_BUFFERS * frames * FRAME_SIZE;
+        Ok(Self {
+            send: link.arena(sends * pipeline, false)?,
+            recv: link.arena(receives * pipeline, true)?,
+            classes,
+        })
     }
-    L::alloc(links, FRAME_SIZE << class).map(Some)
+
+    /// Keep class indices stable even when only the first class is active.
+    pub fn take(&mut self, class: usize, receive: bool, links: &[&L]) -> Result<Option<L::Buf>> {
+        if class != 0 && self.classes == SizeClasses::FrameOnly {
+            return Ok(None);
+        }
+        let bytes = FRAME_SIZE << class;
+        let arena = if receive {
+            &mut self.recv
+        } else {
+            &mut self.send
+        };
+        if arena.as_ref().is_some_and(|buf| buf.len() < bytes) {
+            return Err(Error::Config("transport arena exhausted".into()));
+        }
+        let Some(rest) = arena.take() else {
+            return L::alloc(links, bytes).map(Some);
+        };
+        let (slot, tail) = L::split(rest, bytes);
+        *arena = Some(tail);
+        Ok(Some(slot))
+    }
 }
 
 /// Ownership state of one staging buffer.
@@ -437,10 +494,8 @@ impl<L: Link> Pool<L> {
 
     /// A single destination can take ownership without a shared allocation.
     pub fn send_one(&mut self, id: usize, conn: &mut Conn<L>, work: WorkId) -> Result<()> {
-        conn.failure.check_deadline()?;
-        let buf = self.take(id, WorkKind::Send)?;
-        let result = conn.link.post_send_single(buf, Self::tag(id, work));
-        if let Some(buf) = conn.guard(result)? {
+        let sent = conn.post_send_single(Self::tag(id, work), || self.take(id, WorkKind::Send))?;
+        if let Some(buf) = sent {
             self.slots[id] = Slot::Sent { buf, pending: 1 };
         }
         Ok(())
@@ -515,6 +570,40 @@ mod tests {
 
     use super::*;
     use crate::fake::{Fabric, FakeLink, Stage};
+
+    /// The two mesh pipelines use exactly 1,020 frames in each
+    /// direction and cannot silently fall back to ordinary storage.
+    #[test]
+    fn exact_arena_budget() {
+        let mut fabric = Fabric::default();
+        fabric.mapped = true;
+        let link = Arc::new(fabric).backend().open("mapped").unwrap();
+        for classes in [SizeClasses::Enabled, SizeClasses::FrameOnly] {
+            let mut slots = Slots::new(&link, classes, 2, 2).unwrap();
+            let frames = if classes == SizeClasses::Enabled {
+                1020
+            } else {
+                4
+            };
+            for buf in [&slots.send, &slots.recv] {
+                assert_eq!(buf.as_ref().unwrap().len(), frames * FRAME_SIZE);
+            }
+            for class in 0..BUFFER_SIZES {
+                for _ in 0..2 * NUM_BUFFERS {
+                    for rx in [false, true] {
+                        let slot = slots.take(class, rx, &[&link]).unwrap();
+                        assert_eq!(
+                            slot.is_some(),
+                            class == 0 || classes == SizeClasses::Enabled
+                        );
+                    }
+                }
+            }
+            for rx in [false, true] {
+                assert!(slots.take(0, rx, &[&link]).is_err());
+            }
+        }
+    }
 
     /// Two connected fake links on `fabric`, the first wrapped as a connection.
     fn connected(fabric: &Arc<Fabric>) -> (Conn<FakeLink>, FakeLink) {

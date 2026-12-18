@@ -1,11 +1,11 @@
 //! Unofficial Rust-native port of MLX's JACCL: collective communication
-//! (all-reduce, all-gather, reduce-scatter, send/recv) for Apple silicon
-//! Macs over RDMA on Thunderbolt 5 (macOS 26.2+), wire-compatible with
+//! (all-reduce, all-gather, reduce-scatter, send/recv) for Apple silicon and
+//! Linux over RDMA on Thunderbolt, wire-compatible with
 //! JACCL as shipped in MLX 0.32.5. Not affiliated with Apple or MLX.
 //!
-//! Built on [`librdma_rs`], which provides the verbs bindings and buffer
-//! ownership; this crate adds JACCL's setup protocol, message framing and
-//! collective algorithms.
+//! macOS uses [`librdma_rs`]. Linux uses the experimental `tb_uc` service.
+//! Mixed groups require macOS 26.3 or later for matching size classes.
+//! Both use the same setup, message framing and collective algorithms.
 //!
 //! # Example
 //!
@@ -40,8 +40,9 @@
 //!   thresholds are JACCL's, so both sides post matching sends and
 //!   receives.
 //!
-//! Data is staged through registered buffers, as in JACCL: one copy each
-//! way, no per-call registration.
+//! Collectives stage through reusable registered buffers. On Linux the
+//! service copies for ordinary reads and writes. Registered channels can
+//! opt into mapped DMA buffers on Linux. See the Linux setup guide.
 //!
 //! # Threads
 //!
@@ -60,8 +61,11 @@ mod error;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod group;
+#[cfg(any(target_os = "linux", test, feature = "fake"))]
+mod host;
 mod link;
 mod mesh;
+#[cfg_attr(target_os = "linux", path = "linux.rs")]
 mod rdma;
 mod ring;
 mod side_channel;

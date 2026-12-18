@@ -57,6 +57,18 @@ impl ZeroCopy {
         Self::default()
     }
 
+    /// Use the buffer from [`RdmaLink::map_recv`] as the receive arena.
+    /// Connect the same link with [`ChannelBuilder::connect_opened`](super::ChannelBuilder::connect_opened).
+    #[cfg(target_os = "linux")]
+    #[must_use]
+    pub fn recv_buffer(self, mut buf: <RdmaLink as Link>::Buf) -> Self {
+        let len = buf.len();
+        let base = NonNull::from(&mut buf[..]).cast();
+        // SAFETY: HostBuf owns an exclusive range in a stable allocation.
+        // Moving it into the arena preserves that range until the last lease.
+        unsafe { self.recv_arena(base, len, buf) }
+    }
+
     /// Receives into `len` bytes of caller memory at `base`, such as a
     /// Metal buffer in shared storage: registered with the channel's link
     /// at setup and cut into its receive slots from the start (it must
@@ -326,6 +338,16 @@ impl<L: Link> From<RegionError<L>> for Error {
     /// The error; the buffer is given up (freed once no send holds it).
     fn from(error: RegionError<L>) -> Self {
         error.error
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Channel<RdmaLink> {
+    /// Map one reusable Linux TX arena for this channel. Fails if mapped
+    /// staging already owns the arena. For direct DMA,
+    /// split on 4096-byte boundaries and send regions that fit a peer slot.
+    pub fn map_send(&self, len: usize) -> Result<<RdmaLink as Link>::Buf> {
+        self.lock()?.link().map_send(len)
     }
 }
 

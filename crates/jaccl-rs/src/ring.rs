@@ -201,6 +201,10 @@ impl<L: Link> RingWire<L> {
     /// 1 sends left and receives right, direction 0 the reverse.
     fn allocate(&mut self) -> Result<()> {
         let (left, right) = (self.left.link(), self.right.link());
+        let mut slots = [
+            link::Slots::new(right, self.classes, 1, 1)?,
+            link::Slots::new(left, self.classes, 1, 1)?,
+        ];
         let mut sends = Vec::new();
         let mut recvs = Vec::new();
         for k in 0..BUFFER_SIZES {
@@ -211,8 +215,8 @@ impl<L: Link> RingWire<L> {
                     } else {
                         (right, left)
                     };
-                    sends.push(link::alloc_slot(self.classes, k, &[to])?);
-                    recvs.push(link::alloc_slot(self.classes, k, &[from])?);
+                    sends.push(slots[lr].take(k, false, &[to])?);
+                    recvs.push(slots[1 - lr].take(k, true, &[from])?);
                 }
             }
         }
@@ -232,7 +236,7 @@ impl<L: Link> RingWire<L> {
         let work = WorkId::send(buff, lr);
         // Ownership avoids a shared allocation for one frame. Multi-frame
         // sends can have lower latency on the shared path.
-        if sz == 0 {
+        if sz == 0 || L::OWN_RING_SENDS {
             self.pool.send_one(id, conn, work)
         } else {
             self.pool.send(id, [(conn, work)])
@@ -699,8 +703,14 @@ impl<L: Link> RingGroup<L> {
                 })
                 .collect()
         };
-        let lefts = open(left)?;
-        let rights = open(right)?;
+        // In a two-rank ring both directions can share a physical port.
+        // Reserve matching paths in the same order at both ends.
+        let (lefts, rights) = if size == 2 && rank == 1 {
+            let rights = open(right)?;
+            (open(left)?, rights)
+        } else {
+            (open(left)?, open(right)?)
+        };
         let mut wires: Vec<RingWire<L>> = lefts
             .into_iter()
             .zip(rights)
@@ -996,6 +1006,14 @@ mod tests {
                         SizeClasses::Enabled,
                     )
                     .unwrap();
+                    if size == 2 {
+                        // Fake QPNs increase in open order. Each left connection
+                        // must match its neighbour's right on a shared cable.
+                        let wire = &group.wires[0];
+                        let left = wire.left.link().destination().unwrap().queue_pair_number;
+                        let right = wire.right.link().destination().unwrap().queue_pair_number;
+                        assert_eq!(left < right, rank == 0);
+                    }
                     // The pair receives the empty tail in a different slot on each rank.
                     // The general ring reuses slot 0 for both passes.
                     let buff = if size == 2 { rank } else { 0 };
