@@ -7,6 +7,30 @@ release_always = false
 # Opened as a draft: mark it ready when it is time to release.
 pr_draft = true
 pr_labels = ["release"]
+# Only the last crate generates the changelog, but it covers both crates.
+pr_body = '''
+## Release
+
+| Crate | Previous | New | `cargo-semver-checks` |
+| ---- | ---- | ---- | ---- |
+{% for release in releases -%}
+| `{{ release.package }}` | {{ release.previous_version }} | {{ release.next_version }} | {{ release.semver_check }} |
+{% endfor -%}
+{% for release in releases %}{% if release.breaking_changes %}
+### Breaking changes in `{{ release.package }}`
+
+```text
+{{ release.breaking_changes }}
+```
+{% endif %}{% endfor -%}
+{% for release in releases %}{% if release.changelog %}
+## Shared changelog
+{% if release.title %}
+{{ release.title }}
+{% endif %}
+{{ release.changelog }}
+{% endif %}{% endfor %}
+'''
 git_tag_name = "v{{ version }}"
 
 # The FFI crate publishes last and creates the shared tag and GitHub Release.

@@ -8,15 +8,23 @@ to `main` one at a time. Each run checks for a merged release PR first. Only
 when that check succeeds without publishing does [release-plz](../release-plz.toml)
 look for changes and open or update a draft PR labelled `release`.
 
-1. Review the version proposed from Conventional Commits and
-   `cargo-semver-checks`. Edit the changelog entry for both crates.
-2. To override the version, run `release-plz set-version jaccl-rs@X.Y.Z` on
-   the PR branch with the desired version and push the changes.
-3. For CI runs awaiting approval on a PR created or updated with
-   `GITHUB_TOKEN`, select **Approve workflows to run** on the PR.
-4. Mark the PR ready and merge it. The workflow publishes `jaccl-rs` first,
-   then `jaccl-rs-ffi`, pushes the shared tag and creates the GitHub Release
-   from the changelog entry.
+1. Review the proposed version and API compatibility for each crate. Check
+   public traits and the C header separately. `cargo-semver-checks` can miss
+   changes that affect downstream implementations or C callers.
+2. Review the shared `CHANGELOG.md` diff for both crates. Long entries may
+   be omitted from the PR description. Let release-plz generate the entry.
+   Correct the release configuration on `main` if needed.
+3. To override the shared version, run `release-plz set-version X.Y.Z` at
+   the workspace root on the release PR branch. Verify the workspace's
+   `jaccl-rs` dependency, lockfile and shared changelog before pushing.
+   Recheck the version if release-plz refreshes the draft.
+4. For CI runs awaiting approval on a PR created or updated with
+   `GITHUB_TOKEN`, select **Approve workflows to run** on the PR. CI builds
+   the workspace with default features and verifies both crate archives on
+   macOS and Linux.
+5. Once both CI jobs pass, mark the PR ready and merge it. The workflow
+   publishes `jaccl-rs` first, then `jaccl-rs-ffi`, pushes the shared tag and
+   creates the GitHub Release from the changelog entry.
 
 ## If publishing fails
 
