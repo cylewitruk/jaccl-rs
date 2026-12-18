@@ -206,17 +206,56 @@ pub struct Sizes {
     /// this many at once (unclaimed or leased); later ones are copied.
     pub max_held: Option<usize>,
     /// The peer accepts segments shorter than its slots.
-    pub peer_short: bool,
+    pub peer_padding: protocol::Padding,
+}
+
+/// Storage retained until this send completes.
+enum Source<L: Link> {
+    /// Hold the caller's region and park the unused staging buffer.
+    Region(L::Frozen, L::Buf),
+    /// The provider owns the head unless it returned a frozen handle.
+    /// Keep any unsent tail to reassemble the full staging slot.
+    Staged(Option<L::Frozen>, Option<L::Buf>),
+}
+
+impl<L: Link> Source<L> {
+    /// Recover the full staging slot, including any unsent tail.
+    fn reclaim(self, returned: Option<(L::Buf, usize)>) -> Result<L::Buf> {
+        let (head, tail) = match (self, returned) {
+            (Self::Region(hold, parked), None) => {
+                drop(hold);
+                return Ok(parked);
+            }
+            // Send byte counts are provider-specific. Only receives use them.
+            (Self::Staged(None, tail), Some((head, _))) => (head, tail),
+            (Self::Staged(Some(frozen), tail), None) => {
+                let head = L::try_thaw(frozen).map_err(|_| protocol("send buffer still shared"))?;
+                (head, tail)
+            }
+            _ => return Err(protocol("unexpected send completion buffer")),
+        };
+        match tail {
+            Some(tail) => L::unsplit(head, tail).map_err(|_| protocol("unrelated staging buffers")),
+            None => Ok(head),
+        }
+    }
 }
 
 /// A posted send, by send slot index.
 struct PostedSend<L: Link> {
-    frozen: L::Frozen,
+    source: Source<L>,
     /// The slot's staging buffer's dirty length.
     dirty: usize,
-    /// For a send from a caller's region, the idle staging buffer it took
-    /// the slot of.
-    parked: Option<L::Buf>,
+}
+
+/// Keep the unsent part of a registration out of the work request.
+fn prefix<L: Link>(buf: L::Buf, end: usize) -> (L::Buf, Option<L::Buf>) {
+    if end == buf.len() {
+        (buf, None)
+    } else {
+        let (head, rest) = L::split(buf, end);
+        (head, Some(rest))
+    }
 }
 
 pub struct State<L: Link> {
@@ -307,6 +346,11 @@ impl<L: Link> State<L> {
         self.posted_total
     }
 
+    /// Cumulative receive and inbox grants carried by outgoing data.
+    pub fn credits(&self) -> (u64, u64) {
+        (self.posted_total, self.inbox_total)
+    }
+
     /// Segments posted, and those whose send completed.
     pub fn sends(&self) -> (u64, u64) {
         (self.sent, self.send_done)
@@ -340,7 +384,7 @@ impl<L: Link> State<L> {
     }
 
     fn complete(&mut self, peer: &Peer, tag: u64, received: Option<(L::Buf, usize)>) -> Result<()> {
-        let Some((buf, len)) = received else {
+        if tag & SEND != 0 {
             let index =
                 usize::try_from(tag & !SEND).map_err(|_| self.fault(protocol("bad send tag")))?;
             let posted = self
@@ -348,29 +392,32 @@ impl<L: Link> State<L> {
                 .get_mut(index)
                 .and_then(Option::take)
                 .ok_or_else(|| self.fault(protocol("unknown send completion")))?;
-            let buf = match posted.parked {
-                // The caller's buffer is released with this clone.
-                Some(parked) => parked,
-                None => L::try_thaw(posted.frozen)
-                    .map_err(|_| self.fault(protocol("send buffer still shared")))?,
-            };
+            let buf = posted
+                .source
+                .reclaim(received)
+                .map_err(|error| self.fault(error))?;
             self.idle.push((index, buf, posted.dirty));
             self.send_done += 1;
             return Ok(());
-        };
-        // A segment fills its slot or, from a zero-copy sender, is exactly
-        // its header and payload, padded to span the slot's frames: either
-        // way only the header's length is read.
+        }
+        let (buf, len) = received.ok_or_else(|| self.fault(protocol("missing receive buffer")))?;
+        // Both send paths can trim the last frame to the negotiated length.
         let header = buf
             .get(..len)
             .ok_or_else(|| protocol("a segment longer than its slot"))
             .and_then(Header::decode)
             .map_err(|error| self.fault(error))?;
-        if len != buf.len() && len != protocol::sent_len(header.segment_len, buf.len()) {
+        let padding = if L::PAD_FINAL_FRAME {
+            protocol::Padding::Padded
+        } else {
+            protocol::Padding::Short
+        };
+        if len != buf.len()
+            && Some(len) != protocol::in_place_len(header.segment_len, buf.len(), padding)
+        {
             return Err(self.fault(protocol("a segment of the wrong length")));
         }
-        peer.posted.fetch_max(header.posted_total, Ordering::AcqRel);
-        peer.inbox.fetch_max(header.inbox_total, Ordering::AcqRel);
+        peer.grant(header.posted_total, header.inbox_total);
         self.received += 1;
         // Rejected before any copy: nothing may land after the peer's count.
         if peer.drain().is_some_and(|count| self.received > count) {
@@ -745,7 +792,7 @@ impl<L: Link> State<L> {
         };
         self.admit(peer, len)?;
         let slot = self.sizes.peer_segment + HEADER_BYTES;
-        let Some(end) = protocol::in_place_len(len, slot, self.sizes.peer_short) else {
+        let Some(end) = protocol::in_place_len(len, slot, self.sizes.peer_padding) else {
             return Err(Error::InvalidArgument(format!(
                 "a {len}-byte message takes more than one of the peer's {slot}-byte slots"
             )));
@@ -788,12 +835,7 @@ impl<L: Link> State<L> {
             self.idle.push((index, staging, dirty));
             return Err(Error::TimedOut(DEADLINE_PASSED.into()));
         }
-        let (head, rest) = if end < buf.len() {
-            let (head, rest) = L::split(buf, end);
-            (head, Some(rest))
-        } else {
-            (buf, None)
-        };
+        let (head, rest) = prefix::<L>(buf, end);
         let frozen = L::freeze(head);
         let posted = self.conn.post_send(&frozen, SEND | index as u64);
         *sent = Some((frozen.clone(), rest));
@@ -804,9 +846,8 @@ impl<L: Link> State<L> {
             return Err(error);
         }
         self.posted[index] = Some(PostedSend {
-            frozen,
+            source: Source::Region(frozen, staging),
             dirty,
-            parked: Some(staging),
         });
         self.carried();
         self.commit(kind, id, None, None);
@@ -883,27 +924,23 @@ impl<L: Link> State<L> {
     }
 
     fn post_staged(&mut self, index: usize, buf: L::Buf, end: usize) -> Result<()> {
-        let posted = PostedSend {
-            frozen: L::freeze(buf),
+        let len = protocol::in_place_len(end - HEADER_BYTES, buf.len(), self.sizes.peer_padding)
+            .ok_or_else(|| self.fault(protocol("staged segment exceeds its slot")))?;
+        let (head, tail) = prefix::<L>(buf, len);
+        let frozen = self
+            .conn
+            .post_send_single(SEND | index as u64, || Ok(head))?;
+        self.posted[index] = Some(PostedSend {
+            source: Source::Staged(frozen, tail),
             dirty: end,
-            parked: None,
-        };
-        self.post_slot(index, posted)
-    }
-
-    /// Posts send slot `index`'s buffer.
-    fn post_slot(&mut self, index: usize, posted: PostedSend<L>) -> Result<()> {
-        let result = self.conn.post_send(&posted.frozen, SEND | index as u64);
-        // On failure (latched by `conn`) the buffers stay owned.
-        self.posted[index] = Some(posted);
-        result?;
+        });
         self.carried();
         Ok(())
     }
 
     /// A segment was posted: its header carried the current totals.
     fn carried(&mut self) {
-        self.driver.carried((self.posted_total, self.inbox_total));
+        self.driver.carried(self.credits());
         self.sent += 1;
     }
 
@@ -1131,15 +1168,19 @@ impl<L: Link> State<L> {
         }
     }
 
-    /// Records the credit owed to the peer for the driver (due at once
-    /// when `waiting`).
-    pub fn owe(&self, waiting: bool) {
+    /// Report consumed credits when waiting, so an exhausted peer gets
+    /// an immediate grant even below the usual batch threshold.
+    /// Returns whether the driver needs to send a grant now.
+    pub fn owe(&self, waiting: bool) -> bool {
         let halves = (
             self.sizes.recv_slots.div_ceil(2),
             u64::try_from(self.sizes.inbox.div_ceil(2)).unwrap_or(1),
         );
-        self.driver
-            .owe((self.posted_total, self.inbox_total), waiting, halves);
+        let consumed = waiting.then(|| {
+            let free = self.sizes.inbox - self.inbox.len();
+            (self.received, self.inbox_total - free as u64)
+        });
+        self.driver.owe(self.credits(), consumed, halves)
     }
 
     /// Whether `ticket` is outstanding with its reply not complete.
@@ -1254,7 +1295,7 @@ mod tests {
             send_slots: 4,
             max_outstanding: 4,
             max_held: None,
-            peer_short: true,
+            peer_padding: protocol::Padding::Short,
         };
         let state = State::new(conn, sizes, Vec::new(), Arc::new(Driver::new((8, 4))));
         let peer = Peer::new(&Hello {
@@ -1588,11 +1629,42 @@ mod tests {
         std::assert_matches!(state.drain_step(&peer, false), Err(Error::Protocol(_)));
     }
 
+    /// Reassemble owned and shared sends without losing the tail or the registration.
+    #[test]
+    fn staged_completions_restore_whole_slots() {
+        let (state, _) = state();
+        let mut buf = FakeLink::alloc(&[state.conn.link()], FRAME_SIZE).unwrap();
+        let base = buf.as_ptr();
+        for end in [FRAME_SIZE, HEADER_BYTES, FRAME_SIZE - 1] {
+            let (head, tail) = prefix::<FakeLink>(buf, end);
+            buf = Source::<FakeLink>::Staged(None, tail)
+                .reclaim(Some((head, 0)))
+                .unwrap();
+            assert_eq!((buf.as_ptr(), buf.len()), (base, FRAME_SIZE));
+
+            let (head, tail) = prefix::<FakeLink>(buf, end);
+            buf = Source::<FakeLink>::Staged(Some(FakeLink::freeze(head)), tail)
+                .reclaim(None)
+                .unwrap();
+            assert_eq!((buf.as_ptr(), buf.len()), (base, FRAME_SIZE));
+        }
+        let missing = Source::<FakeLink>::Staged(None, None);
+        std::assert_matches!(missing.reclaim(None), Err(Error::Protocol(_)));
+        // An owned send may return a nonzero completion byte count.
+        let owned = Source::<FakeLink>::Staged(None, None);
+        let buf = owned.reclaim(Some((buf, FRAME_SIZE))).unwrap();
+        assert_eq!((buf.as_ptr(), buf.len()), (base, FRAME_SIZE));
+    }
+
     #[test]
     fn a_region_send_is_cut_to_the_peer_s_frames_or_its_whole_slot() {
         for (short, sent_len) in [(true, HEADER_BYTES + 10), (false, FRAME_SIZE)] {
             let (mut state, peer) = state();
-            state.sizes.peer_short = short;
+            state.sizes.peer_padding = if short {
+                protocol::Padding::Short
+            } else {
+                protocol::Padding::Full
+            };
             let staging = FakeLink::alloc(&[state.conn.link()], FRAME_SIZE).unwrap();
             state.idle.push((0, staging, FRAME_SIZE));
             let len = 2 * FRAME_SIZE;

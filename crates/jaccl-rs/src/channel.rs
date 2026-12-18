@@ -296,6 +296,12 @@ impl Peer {
         }
     }
 
+    /// Grants can arrive out of order over different paths.
+    fn grant(&self, posted: u64, inbox: u64) {
+        self.posted.fetch_max(posted, Ordering::AcqRel);
+        self.inbox.fetch_max(inbox, Ordering::AcqRel);
+    }
+
     /// The peer's announced segment total, once it started closing.
     fn drain(&self) -> Option<u64> {
         let count = self.drain.load(Ordering::Acquire);
@@ -316,8 +322,7 @@ impl Peer {
         let (done, done_driver) = (Arc::clone(peer), Arc::clone(driver));
         ControlHooks {
             credit: Some(Box::new(move |posted, inbox| {
-                credit.posted.fetch_max(posted, Ordering::AcqRel);
-                credit.inbox.fetch_max(inbox, Ordering::AcqRel);
+                credit.grant(posted, inbox);
             })),
             close: Some(Box::new(move || {
                 close.closed.store(true, Ordering::Release);
@@ -498,7 +503,7 @@ pub struct Channel<L: Link = RdmaLink> {
     /// The payload one segment to the peer carries.
     peer_segment: usize,
     /// The peer accepts segments shorter than its slots.
-    peer_short: bool,
+    peer_padding: protocol::Padding,
     /// Zero-copy mode.
     zero_copy: bool,
     /// Its failure domain membership, if any; left after the drain.
@@ -1144,8 +1149,8 @@ impl<L: Link> Channel<L> {
 
     /// Retries `op` until it stops failing with [`Error::WouldBlock`] or
     /// `deadline` passes, checked after each progress step, right before
-    /// `op`. While waiting, owed credit is granted at once, so a peer
-    /// blocked on this rank's credit can proceed. On expiry, `expiry`
+    /// `op`. Grant at once if the peer has used all its
+    /// advertised credit. On expiry, `expiry`
     /// decides between a plain timeout and poisoning.
     fn block<R>(
         &self,
@@ -1184,7 +1189,9 @@ impl<L: Link> Channel<L> {
                     }
                 }
                 match op(&mut state, peer) {
-                    Err(Error::WouldBlock) if !expired => state.owe(true),
+                    Err(Error::WouldBlock) if !expired => {
+                        state.owe(true);
+                    }
                     other => {
                         state.owe(false);
                         return other;
