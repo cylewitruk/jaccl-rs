@@ -15,8 +15,8 @@ use crate::split::{self, Workers};
 #[cfg(all(target_arch = "aarch64", target_vendor = "apple", not(miri)))]
 use crate::wire::FRAME_SIZE;
 use crate::wire::{
-    BUFFER_SIZES, Destination, MAX_BUFFER_SIZE, MESH_MAX_PEERS, MESH_MULTI_WIRE_MIN_BYTES,
-    NUM_BUFFERS, SizeClasses, WorkId, WorkKind,
+    BUFFER_SIZES, Destination, MESH_MAX_PEERS, MESH_MULTI_WIRE_MIN_BYTES, NUM_BUFFERS, SizeClasses,
+    WorkId, WorkKind,
 };
 
 /// Pipelined buffers per peer.
@@ -73,15 +73,26 @@ struct MeshWire<L: Link> {
     /// By peer rank; `None` for this rank.
     conns: Vec<Option<Conn<L>>>,
     pool: Pool<L>,
-    /// One 8-byte aligned buffer per pipeline stage, sized for the largest active class.
+    /// One local chunk for in-place direct reductions on ranks two and up.
     staging: Vec<u64>,
     wcs: Vec<WorkId>,
 }
 
-/// The `buff` staging buffer viewed as `n` elements.
-fn staging<T: Element>(staging: &mut [u64], buff: usize, n: usize) -> &mut [T] {
-    let per = mem::size_of_val(staging) / PIPELINE / mem::size_of::<T>();
-    &mut bytemuck::cast_slice_mut::<u64, T>(staging)[buff * per..][..n]
+/// Start the fold on rank zero or one, keeping rank zero on the left.
+#[inline]
+fn reduce_first_pair<T: Element>(
+    op: ReduceOp,
+    rank: usize,
+    input: Option<&[T]>,
+    out: &mut [T],
+    recv: &[T],
+) {
+    match (rank, input) {
+        (0, Some(local)) => op.reduce_to(out, local, recv),
+        (_, Some(local)) => op.reduce_to(out, recv, local),
+        (0, None) => op.reduce_into(out, recv),
+        (_, None) => element::reduce_rhs(op, recv, out),
+    }
 }
 
 /// Prefetch the final KiB of the first frame before the two-rank reduction.
@@ -287,12 +298,7 @@ impl<L: Link> MeshWire<L> {
                     #[cfg(all(target_arch = "aarch64", target_vendor = "apple", not(miri)))]
                     prefetch_received(bytemuck::cast_slice(recv));
 
-                    match (rank, io.input()) {
-                        (0, Some(local)) => op.reduce_to(io.output(), local, recv),
-                        (_, Some(local)) => op.reduce_to(io.output(), recv, local),
-                        (0, None) => op.reduce_into(io.output(), recv),
-                        (_, None) => element::reduce_rhs(op, recv, io.output()),
-                    }
+                    reduce_first_pair(op, rank, io.input(), io.output(), recv);
                 }
             }
             self.wcs = wcs;
@@ -316,6 +322,9 @@ impl<L: Link> MeshWire<L> {
         let mut read_offset = 0;
         let mut completed_send_count = [0; PIPELINE];
         let mut recv_end = [0; MESH_MAX_PEERS];
+        // The local contribution is ready once its send has been staged
+        // (read_offset). Only remote ranks need receive completions.
+        recv_end[rank] = total_chunks;
         let mut reduce_chunk = 0;
         let mut reduce_rank = 0;
 
@@ -327,8 +336,6 @@ impl<L: Link> MeshWire<L> {
             let src = io.read(read_offset..read_offset + elems);
             self.pool.stage(self.layout.send(sz, buff), src)?;
             self.post_send_all(sz, buff)?;
-            staging::<T>(&mut self.staging, buff, elems).copy_from_slice(src);
-            recv_end[rank] += 1;
             buff += 1;
             in_flight += 2 * num_peers;
             read_offset += n;
@@ -366,28 +373,28 @@ impl<L: Link> MeshWire<L> {
                 let b = reduce_chunk % PIPELINE;
                 let elems = n.min(total - w);
                 let next_chunk = reduce_chunk + PIPELINE;
+                let input = io.input().map(|src| &src[w..w + elems]);
+                let out = io.write(w..w + elems);
                 if reduce_rank == rank {
-                    let local = staging::<T>(&mut self.staging, b, elems);
-                    let out = io.write(w..w + elems);
-                    if reduce_rank == 0 {
-                        out.copy_from_slice(local);
-                    } else {
+                    // Ranks zero and one fold together on the peer's turn.
+                    if rank >= 2 {
+                        let local = input.unwrap_or_else(|| {
+                            &bytemuck::cast_slice::<u64, T>(&self.staging)[..elems]
+                        });
                         op.reduce_into(out, local);
-                    }
-                    // Refill for our next chunk now that this one is reduced.
-                    if next_chunk < total_chunks {
-                        let off = next_chunk * n;
-                        let next_elems = n.min(total - off);
-                        staging::<T>(&mut self.staging, b, next_elems)
-                            .copy_from_slice(io.read(off..off + next_elems));
-                        recv_end[rank] += 1;
                     }
                 } else {
                     let recv = self
                         .pool
                         .view::<T>(self.layout.recv(sz, b, reduce_rank), elems)?;
-                    let out = io.write(w..w + elems);
-                    if reduce_rank == 0 {
+                    if rank < 2 && reduce_rank < 2 {
+                        reduce_first_pair(op, rank, input, out, recv);
+                    } else if reduce_rank == 0 {
+                        // Only the chunk being folded can lose its local input.
+                        if input.is_none() {
+                            bytemuck::cast_slice_mut::<u64, T>(&mut self.staging)[..elems]
+                                .copy_from_slice(out);
+                        }
                         out.copy_from_slice(recv);
                     } else {
                         op.reduce_into(out, recv);
@@ -706,7 +713,7 @@ impl<L: Link> MeshGroup<L> {
         }
         let failure = Arc::new(Failure::default());
         let layout = Layout { rank, size };
-        let (_, max_buffer) = classes.buffer_for(MAX_BUFFER_SIZE);
+        let (_, direct_chunk) = classes.buffer_for(SCATTER_GATHER_MIN_BYTES);
         let mut wires = devices
             .iter()
             .map(|names| {
@@ -732,7 +739,11 @@ impl<L: Link> MeshGroup<L> {
                     classes,
                     conns,
                     pool: Pool::default(),
-                    staging: vec![0; PIPELINE * max_buffer / 8],
+                    staging: if rank >= 2 {
+                        vec![0; direct_chunk / size_of::<u64>()]
+                    } else {
+                        Vec::new()
+                    },
                     wcs: Vec::with_capacity(WC_NUM),
                 })
             })
