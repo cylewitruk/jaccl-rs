@@ -79,7 +79,7 @@ pub unsafe extern "C" fn jaccl_rs_regions_new(
 ///
 /// # Safety
 ///
-/// The region is exclusive and out is writable.
+/// Any non-NULL region is exclusive. A non-NULL output is writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn jaccl_rs_region_data(
     region: Option<&mut Region>,
@@ -92,9 +92,9 @@ pub unsafe extern "C" fn jaccl_rs_region_data(
         let State::Idle(buf) = &mut region.state else {
             return Err(Fail::new(status::BUSY, "reclaim the region first"));
         };
-        // SAFETY: the initialized payload stays exclusive until post/free.
-        unsafe { out.write(buf[HEADER_BYTES..].as_mut_ptr()) };
-        Ok(())
+        // SAFETY: the caller provides a writable output. The payload
+        // stays exclusive until the next operation on the region.
+        unsafe { store(out, buf[HEADER_BYTES..].as_mut_ptr(), "out") }
     })
 }
 

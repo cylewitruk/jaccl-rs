@@ -242,6 +242,21 @@ fn rejects_invalid_arguments() {
     assert!(last_error().contains("options size"), "{}", last_error());
 }
 
+/// Invalid region queries clear a writable result and reject a missing output.
+#[test]
+fn region_data_validates_and_clears_the_output() {
+    // SAFETY: both missing arguments are accepted for validation.
+    let missing = unsafe { region::jaccl_rs_region_data(None, ptr::null_mut()) };
+    assert_eq!(missing, status::INVALID);
+    assert!(last_error().contains("out is NULL"));
+
+    let mut out = ptr::dangling_mut();
+    // SAFETY: the missing region is rejected and out is writable.
+    let invalid = unsafe { region::jaccl_rs_region_data(None, &raw mut out) };
+    assert_eq!(invalid, status::INVALID);
+    assert!(out.is_null());
+}
+
 #[test]
 fn options_read_only_their_size_until_it_matches() {
     /// Just the leading size field, aligned like the struct, as an older,
