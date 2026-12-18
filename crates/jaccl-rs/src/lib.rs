@@ -65,7 +65,6 @@ mod error;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod group;
-#[cfg(any(target_os = "linux", test, feature = "fake"))]
 mod host;
 mod link;
 mod memory;
