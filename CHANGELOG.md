@@ -4,6 +4,27 @@ Changes to `jaccl-rs` and `jaccl-rs-ffi`, which are released together.
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/cylewitruk/jaccl-rs/compare/v0.3.1...v0.4.0) - 2026-12-18
+
+### Added
+
+- receive and gather directly into uninitialized output buffers ([#50](https://github.com/cylewitruk/jaccl-rs/pull/50))
+- route collectives and cooperative transfers over sparse graphs ([#47](https://github.com/cylewitruk/jaccl-rs/pull/47))
+- expose registered channels, streaming gather and typed reductions in C ([#46](https://github.com/cylewitruk/jaccl-rs/pull/46))
+- support Linux Thunderbolt RDMA over the tb_uc service ([#44](https://github.com/cylewitruk/jaccl-rs/pull/44))
+- acknowledge collective shutdown and retry TCP store connections ([#42](https://github.com/cylewitruk/jaccl-rs/pull/42))
+- route asynchronous channels and support local router placement ([#48](https://github.com/cylewitruk/jaccl-rs/pull/48))
+- [**breaking**] stream all-gather through registered slots and support device memory ([#45](https://github.com/cylewitruk/jaccl-rs/pull/45))
+
+### Changed
+
+- reuse channel buffers and bound reply polling ([#43](https://github.com/cylewitruk/jaccl-rs/pull/43))
+- avoid redundant local copies in mesh all-reduce ([#38](https://github.com/cylewitruk/jaccl-rs/pull/38))
+
+### Fixed
+
+- report peer disconnects consistently across channel control threads ([#51](https://github.com/cylewitruk/jaccl-rs/pull/51))
+
 ## [0.3.1](https://github.com/cylewitruk/jaccl-rs/compare/v0.3.0...v0.3.1) - 2026-12-16
 
 ### Changed
