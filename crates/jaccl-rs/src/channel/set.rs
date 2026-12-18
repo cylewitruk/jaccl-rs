@@ -21,6 +21,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 mod edges;
+mod routed;
+
+pub use routed::{RoutedChannels, RoutedLink};
 
 pub use self::edges::{Edge, EdgeTransport, TcpEdges};
 
@@ -341,6 +344,31 @@ impl ConfigSetBuilder {
         self
     }
 
+    /// Join the control network once for all phases of a set.
+    fn join(&self, scope: &str, cx: &SetupContext) -> Result<(TcpStore, Option<TcpStoreHost>)> {
+        let rank = self.config.rank();
+        let roster: Vec<u64> = (0..self.config.size())
+            .map(|rank| u64::try_from(rank).unwrap_or(u64::MAX))
+            .collect();
+        let id = roster[rank];
+        let coordinator = self.config.coordinator().ok_or_else(|| {
+            Error::Config("no coordinator (JACCL_COORDINATOR/MLX_JACCL_COORDINATOR)".into())
+        })?;
+        let addr = parse_address(coordinator)?;
+        let host = if rank == 0 {
+            Some(TcpStoreHost::bind(
+                TcpListener::bind(addr)?,
+                scope,
+                self.generation,
+                &roster,
+            )?)
+        } else {
+            None
+        };
+        let store = TcpStore::join(addr, scope, self.generation, id, cx)?;
+        Ok((store, host))
+    }
+
     /// Joins (rank 0: hosts, then joins) the coordinator's store and
     /// connects; see [`ChannelSetBuilder::connect`]. The coordinator
     /// address must be free: not while a [`Group`](crate::Group) is being
@@ -367,26 +395,9 @@ impl ConfigSetBuilder {
         open: impl FnMut(&str) -> Result<L>,
         cx: &SetupContext,
     ) -> Result<ChannelSet<L>> {
+        let (store, host) = self.join(CONFIG_SCOPE, cx)?;
         let rank = self.config.rank();
-        let roster: Vec<u64> = (0..self.config.size())
-            .map(|rank| u64::try_from(rank).unwrap_or(u64::MAX))
-            .collect();
-        let id = roster[rank];
-        let coordinator = self.config.coordinator().ok_or_else(|| {
-            Error::Config("no coordinator (JACCL_COORDINATOR/MLX_JACCL_COORDINATOR)".into())
-        })?;
-        let addr = parse_address(coordinator)?;
-        let host = if rank == 0 {
-            Some(TcpStoreHost::bind(
-                TcpListener::bind(addr)?,
-                CONFIG_SCOPE,
-                self.generation,
-                &roster,
-            )?)
-        } else {
-            None
-        };
-        let store = TcpStore::join(addr, CONFIG_SCOPE, self.generation, id, cx)?;
+        let id = store.id();
         let mut builder = ChannelSetBuilder::new(id, store.roster(), self.generation)
             .with_leases(self.leases)
             .advertise(self.advertise.unwrap_or_else(|| store.local_ip()));

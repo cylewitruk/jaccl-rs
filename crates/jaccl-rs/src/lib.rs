@@ -82,8 +82,8 @@ pub mod wire;
 pub use crate::cancel::{AbortHandle, CancelRegistration, CancelToken, SetupContext};
 pub use crate::channel::{
     Channel, ChannelBuilder, ChannelOptions, ChannelSet, ChannelSetBuilder, ConfigSetBuilder, Edge,
-    EdgeTransport, Event, Incoming, Lease, Received, RegionError, RequestId, Sent, TcpEdges,
-    Ticket, ZeroCopy,
+    EdgeTransport, Event, Incoming, Lease, Received, RegionError, RequestId, RoutedChannels,
+    RoutedLink, Sent, TcpEdges, Ticket, ZeroCopy,
 };
 pub use crate::config::{Config, Devices};
 pub use crate::control::{

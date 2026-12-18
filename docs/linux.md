@@ -41,6 +41,8 @@ cargo run --locked --release -p jaccl-rs --example conformance -- group
   a ring. `smoke` checks the same operations with smaller inputs.
   `custom` exercises `init_with`.
 - `channels` checks a full channel set with segmented messages and replies.
+  Set `JACCL_RS_ROUTED=1` on all ranks to exercise [asynchronous
+  routing](routing.md#asynchronous-channels) across sparse devices.
 - `regions` checks registered request and reply storage, leases and
   reassembly on two ranks. Set `JACCL_MAP_RECV=1 JACCL_MAP_SEND=1` on
   Linux to exercise both mappings in this example. Set

@@ -41,6 +41,113 @@ order across ranks is sufficient. There are no data headers, routing threads
 or automatic retries. Mismatched lengths or ordering can hang or silently
 misdeliver data. Set timeouts and enable the abort channel to bound failures.
 
+## Asynchronous channels
+
+Use `ChannelSet::from_config(...).connect_routed(...)` in Rust. Each
+rank lists its **logical** peers. The device matrix describes only
+physical links. Every logical pair must list each other. Transit ranks
+can have no logical peers. They still connect and close with the set.
+
+```rust
+use jaccl_rs::{ChannelOptions, ChannelSet, Config, RdmaBackend, SetupContext};
+use std::time::{Duration, Instant};
+
+let config = Config::from_env()?;
+let deadline = || Some(Instant::now() + Duration::from_secs(30));
+let mut builder = ChannelSet::from_config(&config, 1).with_leases(true);
+for rank in 0..config.size() {
+    if rank != config.rank() {
+        builder = builder.peer(rank as u64, ChannelOptions {
+            max_recv_payload: 8192,
+            ..ChannelOptions::default()
+        });
+    }
+}
+let mut backend = RdmaBackend::new()?.with_mapped_buffers(true).with_mapped_staging(true);
+let set = builder.connect_routed(&mut backend, &SetupContext::new(deadline(), None))?;
+if config.rank() == 0 {
+    let peer = set.channel((config.size() - 1) as u64).unwrap();
+    let ticket = peer.try_submit(7, b"ping")?;
+    assert_eq!(&*peer.wait_lease(ticket, deadline())?, b"pong");
+} else if config.rank() == config.size() - 1 {
+    let peer = set.channel(0).unwrap();
+    let msg = peer.serve_lease(deadline())?;
+    peer.reply(msg.request().unwrap(), msg.tag(), b"pong", deadline())?;
+}
+set.close(deadline())?;
+# Ok::<(), jaccl_rs::Error>(())
+```
+
+A worker on each rank continuously polls one queue pair per neighbour.
+It uses one CPU thread even when idle. Relays need no application calls
+to forward data. Each logical channel has its own tickets, tags, receive
+window and inbox. It uses the ordinary nonblocking, polling and blocking
+channel methods. All channels in the set share a failure domain.
+
+The worker sends each logical segment as one physical message. The outer
+tag identifies the directed pair. Each direction sizes its slots for
+the largest segment taking that hop, including both 64-byte headers.
+The effective logical slot is at most 1,022 frames, even if a larger
+slot is requested, to leave room for the outer header.
+
+Size slots for the traffic sharing each direction. All flows there
+share a FIFO and a limit of 1,023 posted frames. A near-4 MiB slot
+reduces the pipeline to one packet, forces relay copies and slows even
+small messages. For example, set `recv_slot_bytes` to 64 KiB with a
+larger `max_recv_payload` to segment large messages. With no wider flow,
+each hop then needs at most 17 frames per packet and can post 32 slots.
+Smaller slots trade extra segments for less padding and deeper queues.
+
+A relay can hold a receive lease while staging the next send. Endpoints
+use host slots, including for registered regions and leases. Mapped Linux
+staging avoids the kernel copy. The routed path still copies between
+logical and physical slots.
+
+Keep the TCP coordinator and pairwise control connections reachable
+until close. A one-way stream can return cumulative credits over RDMA
+while TCP provides fallback grants, cancellation and drain control.
+After all logical pairs drain, the workers stop, physical peers confirm
+delivery and Linux releases its queues first. Dropping a live set aborts
+it. A rank can enter close while forwarding for other ranks, after it has
+finished its own application work. Its close deadline must cover the
+remaining application work on other ranks as well as the final drain.
+
+Ordinary `connect` and the C channel API still open direct connections.
+The examples select `connect_routed` when `JACCL_RS_ROUTED=1` is set.
+With the [device matrix below](#reproduce-the-setup), run the same command
+on every rank. For Linux mapped staging set both `JACCL_MAPPED=1` and
+`JACCL_STAGE_DMA=1`.
+
+```bash
+cargo run --locked --release -p jaccl-rs --example conformance -- channels
+cargo run --locked --release -p jaccl-rs --example routed_channels -- 8192
+```
+
+The first command checks concurrent all-pairs traffic. The second runs
+between rank zero and the last rank. It measures batches of one and
+eight request/reply pairs, then 256 one-way sends through a final
+acknowledgement. Batch GB/s counts application bytes both ways. Stream
+GB/s counts only the one-way payload. For a direct two-rank control,
+unset `JACCL_RS_ROUTED` on both ranks.
+
+### Asynchronous measurements
+
+On the [four-host line](#four-host-qualification), both relay
+applications entered collective close while the endpoints exchanged
+8 KiB messages. Workers continued forwarding until the endpoints
+finished. Linux used mapped receives and transmit staging.
+
+| First link | Request/reply RTT (µs) | Eight pairs in flight, batch time (µs) | One-way GB/s |
+| ---- | ----: | ----: | ----: |
+| 40 Gb/s | 60.16 | 94.72 | 1.819 |
+| 20 Gb/s | 61.01 | 100.69 | 1.358 |
+
+Each value is the median of three runs. Batch times use the per-run
+median of 64 batches after eight warmups. Each reply carries 8 KiB.
+Single-pair medians ranged from 57.28 to 63.49 µs across the six runs.
+These are short tests on one attachment. Both all-pairs conformance
+runs and all six timing sessions closed with zero Linux sends pending.
+
 ## Work per operation
 
 Setup checks both directions of every edge, exchanges destinations and

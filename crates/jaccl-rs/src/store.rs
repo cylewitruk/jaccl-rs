@@ -112,6 +112,8 @@ impl<S: Store + ?Sized> Store for &S {
 pub struct ScopedStore<S> {
     inner: S,
     prefix: String,
+    /// A phase shares membership and loss detection with its parent.
+    phase: bool,
 }
 
 impl<S: Store> ScopedStore<S> {
@@ -120,10 +122,22 @@ impl<S: Store> ScopedStore<S> {
         Self {
             inner,
             prefix: prefix.into(),
+            phase: false,
+        }
+    }
+
+    /// Scope a phase within a membership owned by the caller.
+    pub(crate) fn phase(inner: S, prefix: &str) -> Self {
+        Self {
+            phase: true,
+            ..Self::new(inner, prefix)
         }
     }
 
     fn key(&self, key: &str) -> String {
+        if self.phase && key.starts_with("lost/") {
+            return key.into();
+        }
         format!("{}{key}", self.prefix)
     }
 }
@@ -141,7 +155,9 @@ impl<S: Store> Store for ScopedStore<S> {
         self.inner.wait_any(&keys, cx)
     }
     fn leave(&self, clean: bool) {
-        self.inner.leave(clean);
+        if !self.phase {
+            self.inner.leave(clean);
+        }
     }
 }
 
