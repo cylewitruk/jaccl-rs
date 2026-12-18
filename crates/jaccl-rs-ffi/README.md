@@ -11,6 +11,13 @@ cargo build --release -p jaccl-rs-ffi    # target/release/libjaccl_rs_ffi.dylib
 Linux builds `target/release/libjaccl_rs_ffi.so`. Use the same header and
 [per-rank device names](../../docs/linux.md) as the Rust API.
 
+## Sparse groups
+
+Set `JACCL_RS_ROUTED` on every rank to use [cooperative routing](../../docs/routing.md).
+Collectives use the standard group functions. For point-to-point messages,
+each intermediate calls `jaccl_rs_forward` with the source, destination and
+matching length. See [the four-rank example](examples/routed.c).
+
 ## Registered channels and mapped collectives
 
 Set `JACCL_RS_MAPPED` on group or channel set flags. For a single

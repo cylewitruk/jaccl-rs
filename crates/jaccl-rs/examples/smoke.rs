@@ -9,23 +9,20 @@
 //! Every rank must run the same sequence; set `MLX_JACCL_RING=1` on all of
 //! them for a ring.
 
+#[path = "support/pattern.rs"]
+mod pattern;
+
 use std::error::Error;
 use std::time::Instant;
 
 use jaccl_rs::{Config, Group, ReduceOp};
+use pattern::pattern;
 
 /// All-gather sizes in bytes: below, at and above every framing boundary,
 /// and beyond Thunderbolt's 16,773,120-byte message limit.
 const GATHER_SIZES: [usize; 7] = [1, 4095, 4096, 65_537, 524_288, 16_773_121, 40_000_000];
 const REDUCE_LEN: usize = 1_000_003;
 const P2P_LEN: usize = 3_000_001;
-
-/// Byte `i` of rank `rank`'s pattern (matches `mlx_peer.py`).
-fn pattern(rank: usize, len: usize) -> Vec<u8> {
-    (0..len)
-        .map(|i| u8::try_from((i * 131 + rank * 17 + i / 4096) % 251).expect("below 251"))
-        .collect()
-}
 
 fn values(rank: usize) -> Vec<i64> {
     (0..REDUCE_LEN)

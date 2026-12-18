@@ -33,13 +33,27 @@ Run on both hosts with the same mode, setting `JACCL_RANK=1` on the Mac.
 export JACCL_RANK=0
 export JACCL_IBV_DEVICES="$PWD/devices.json"
 export JACCL_COORDINATOR=192.0.2.1:5000
-cargo run --locked --release -p jaccl-rs --example smoke
+cargo run --locked --release -p jaccl-rs --example conformance -- group
 ```
+
+- `group` checks ordinary and streaming gathers, in-place and out-of-place reductions, sum-scatter,
+  neighbour messages and barriers. Set `JACCL_RING=1` on every rank for
+  a ring. `smoke` checks the same operations with smaller inputs.
+  `custom` exercises `init_with`.
+- `channels` checks a full channel set with segmented messages and replies.
+- `regions` checks registered request and reply storage, leases and
+  reassembly on two ranks. Set `JACCL_MAP_RECV=1 JACCL_MAP_SEND=1` on
+  Linux to exercise both mappings in this example. Set
+  `JACCL_CHANNEL_SLOTS=36864,36864` on both hosts for nine single-slot
+  messages per direction, including a 32,769-byte payload.
+- `relay` explicitly forwards tagged channel messages along consecutive
+  ranks in both directions. Each intermediate rank checks the bytes.
 
 ## Mapped DMA buffers
 
 Use the development module with `UC_POST_RX` and `UC_SEND` on x86-64
-Linux. Each direction is optional. Rust applications select the mappings directly.
+Linux. Each direction is optional. The example flags above affect only
+the conformance binary. Rust applications select the mappings directly.
 
 ```rust
 // Before INIT, using an opened Linux link and a channel rendezvous.
@@ -97,7 +111,7 @@ group.all_gather_with(bytes_per_rank, &mut callbacks)?;
 ```
 
 Set `JACCL_MAPPED=1` on Linux for the environment-driven `bench` example
-for a direct pair. Leave it unset for ordinary I/O. Use
+or `conformance group`. Leave it unset for ordinary I/O. Use
 `JACCL_RS_MAPPED` in the [C API](../crates/jaccl-rs-ffi/README.md).
 See [device memory](device-memory.md) for staging and synchronization.
 See [registration sizing](registered-regions.md#sizing-the-slots).
@@ -120,7 +134,32 @@ This keeps receive queues live through the last transfer, releases Linux
 links before Apple links and confirms release over the setup connection.
 A successful close cannot guarantee that firmware will reopen a tunnel.
 
+In two-host checks, a three-rank mesh and a four-rank
+ring used two physical queues to the Mac and the Linux software controller
+(`/dev/tbuc-loop@127.0.0.1`) for edges between colocated Linux ranks.
+To reproduce, use the same matrix on both sides. For a three-rank mesh,
+run `group 2 0 1` on Linux and `group` at rank 2 on macOS. For a four-rank
+ring, connect neighbours only and use `group 3 2 0 1` on Linux and `group`
+at rank 3 on macOS. The extra arguments name the remote rank and local
+ranks in cable reservation order. Use the same ring setting on both hosts.
+
 Raw Apple sends ending in 1–12 bytes of a final 4 KiB frame have stalled
 on this pair. Collectives send whole slots. Linux channel receivers request
 a 13-byte minimum final frame for in-place sends. Always size these with
 `Channel::region_bytes`. Raw `Link` calls have no padding protocol.
+
+## Three hosts on two cables
+
+A Linux endpoint, an Apple silicon middle host and an Apple silicon
+endpoint passed `relay` on a line with ranks 0, 1, 2. Use null entries
+for non-neighbours and an IP coordinator reachable from all three.
+
+A second check folded a four-rank ring over the line. Assign the
+middle host ranks 1 and 3. Give each endpoint two edges on its own
+cable. Set `JACCL_RING=1` everywhere. Run `smoke` at ranks 0 and 2
+and `smoke right 1 3` on the middle host with `JACCL_RANK=1`. The middle
+host reserves the right edges first to match the endpoints' left edges.
+Every edge crosses a cable. This tests ring collectives across both
+links. A three-host full mesh needs the third cable. For one rank per host, use
+[cooperative routing](routing.md). The routed protocol requires jaccl-rs
+on every rank.

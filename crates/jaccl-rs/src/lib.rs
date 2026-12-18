@@ -71,6 +71,7 @@ mod mesh;
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 mod rdma;
 mod ring;
+mod routed;
 mod side_channel;
 mod split;
 mod store;

@@ -15,12 +15,13 @@ use crate::memory::{Gather, Sink, Source, Transfer};
 use crate::mesh::MeshGroup;
 use crate::rdma::{RdmaBackend, RdmaLink};
 use crate::ring::RingGroup;
+use crate::routed::{Plan, Routed};
 use crate::side_channel::{
     self, AbortChannel, AbortStreams, AllGather, ControlHooks, SideChannel, TcpAllGather,
 };
 use crate::wire::SizeClasses;
 
-/// A JACCL communication group: a [mesh](MeshGroup) or a [ring](RingGroup).
+/// A [mesh](MeshGroup), [ring](RingGroup) or [routed](Config::with_routing) group.
 ///
 /// Collectives must be called in the same order, with matching lengths, on
 /// every rank. Like JACCL, nothing times out by default: a missing peer
@@ -49,6 +50,7 @@ pub struct Group<L: Link = RdmaLink> {
 enum Topology<L: Link> {
     Mesh(MeshGroup<L>),
     Ring(RingGroup<L>),
+    Routed(Box<Routed<L>>),
 }
 
 macro_rules! delegate {
@@ -56,12 +58,14 @@ macro_rules! delegate {
         match $topology {
             Topology::Mesh($group) => $call,
             Topology::Ring($group) => $call,
+            Topology::Routed($group) => $call,
         }
     };
 }
 
 /// The topology a [`Config`] selects, with its connectivity.
 enum Shape {
+    Routed(Plan),
     Mesh(Vec<Vec<String>>),
     Ring {
         left: Vec<String>,
@@ -78,7 +82,9 @@ impl Shape {
                 .ring_connectivity()
                 .map(|(left, right)| Self::Ring { left, right })
         };
-        if config.prefer_ring() && config.is_valid_ring() {
+        if config.routed() {
+            Plan::new(config).map(Self::Routed)
+        } else if config.prefer_ring() && config.is_valid_ring() {
             ring()
         } else if config.is_valid_mesh() {
             config.mesh_connectivity().map(Self::Mesh)
@@ -159,6 +165,13 @@ impl<L: Link> Group<L> {
         classes: SizeClasses,
     ) -> Result<Self> {
         let topology = match shape {
+            Shape::Routed(plan) => Topology::Routed(Box::new(Routed::new(
+                backend,
+                config,
+                plan,
+                side_channel,
+                classes,
+            )?)),
             Shape::Mesh(devices) => {
                 MeshGroup::new(backend, config.rank(), &devices, side_channel, classes)
                     .map(Topology::Mesh)?
@@ -194,9 +207,26 @@ impl<L: Link> Group<L> {
         delegate!(&self.topology, group => group.size())
     }
 
-    /// Whether the group is a ring rather than a mesh.
+    /// Whether the group uses the ring protocol.
     pub fn is_ring(&self) -> bool {
         matches!(self.topology, Topology::Ring(_))
+    }
+
+    /// Whether this group uses cooperative routing.
+    pub fn is_routed(&self) -> bool {
+        matches!(self.topology, Topology::Routed(_))
+    }
+
+    /// Forward one matching send/receive on intermediate ranks. Ranks outside
+    /// the path do nothing. Endpoints call `send` and `recv` instead. Operations
+    /// sharing any link must be issued in the same order at both ends.
+    pub fn forward(&mut self, src: usize, dst: usize, bytes: usize) -> Result<()> {
+        self.run(|topology| match topology {
+            Topology::Routed(group) => group.forward(src, dst, bytes),
+            _ => Err(Error::InvalidArgument(
+                "forward requires a routed group".into(),
+            )),
+        })
     }
 
     /// Bounds each later call: one that has not finished after `timeout`
@@ -325,13 +355,21 @@ impl<L: Link> Group<L> {
             Err(error @ (Error::InvalidArgument(_) | Error::Config(_))) => Err(error),
             // An abort or timeout recorded meanwhile caused or outranks the
             // operation's own error; otherwise that error is the original.
-            Err(error) => Err(self.failure.interruption().unwrap_or(error)),
+            Err(error) => {
+                // A routed schedule can fail between posts, before the next
+                // provider call gets a chance to latch the group's failure.
+                if self.is_routed() && self.failure.check().is_ok() {
+                    return Err(self.failure.record(error));
+                }
+                Err(self.failure.interruption().unwrap_or(error))
+            }
             // Still armed: a late finish is a timeout.
             Ok(value) => self.failure.check_deadline().map(|()| value),
         }
     }
 
     /// Reduces `input` across ranks into `output` (same length).
+    /// Routed ranks use a fixed tree order for each topology.
     /// For floating-point reproducibility on a mesh, see [`MeshGroup::all_reduce`].
     pub fn all_reduce<T: Element>(
         &mut self,
@@ -387,24 +425,26 @@ impl<L: Link> Group<L> {
     /// Reduce-scatter with a sum: `input` holds `size` chunks of
     /// `output.len()` elements; rank `r` receives the sum of every rank's
     /// chunk `r`.
+    /// Routed ranks use a fixed tree order for each topology.
     /// For floating-point reproducibility on a mesh, see [`MeshGroup::sum_scatter`].
     pub fn sum_scatter<T: Element>(&mut self, input: &[T], output: &mut [T]) -> Result<()> {
         self.run(|topology| delegate!(topology, group => group.sum_scatter(input, output)))
     }
 
     /// Fails unless [`send`](Self::send) and [`recv`](Self::recv) can reach
-    /// `peer`: any other rank in a mesh, a neighbour in a ring.
+    /// `peer`: any other rank in a mesh or routed group, a neighbour in a ring.
     pub fn check_peer(&self, peer: usize) -> Result<()> {
         delegate!(&self.topology, group => group.check_peer(peer))
     }
 
     /// Sends `data` to rank `dst` (a neighbour, in a ring), which must
-    /// receive the same length.
+    /// receive the same length. Routed intermediates call [`forward`](Self::forward).
     pub fn send(&mut self, data: &[u8], dst: usize) -> Result<()> {
         self.run(|topology| delegate!(topology, group => group.send(data, dst)))
     }
 
     /// Receives `out.len()` bytes from rank `src` (a neighbour, in a ring).
+    /// Routed intermediates call [`forward`](Self::forward).
     pub fn recv(&mut self, out: &mut [u8], src: usize) -> Result<()> {
         self.run(|topology| delegate!(topology, group => group.recv(out, src)))
     }
@@ -421,6 +461,7 @@ impl<L: Link> fmt::Debug for Group<L> {
             .field("rank", &self.rank())
             .field("size", &self.size())
             .field("ring", &self.is_ring())
+            .field("routed", &self.is_routed())
             .field("timeout", &self.timeout)
             .field("deadline", &self.deadline)
             .field("abort_channel", &self.abort_channel.is_some())

@@ -68,6 +68,9 @@ extern "C" {
 #define JACCL_RS_ERR_OUTCOME_UNKNOWN (-11) /* a channel set member couldn't learn the outcome */
 
 /* jaccl_rs_init flags. */
+/* Cooperative routing, one device per edge. All ranks must opt in.
+ * Overrides PREFER_RING. Requires a symmetric connected graph. */
+#define JACCL_RS_ROUTED (1u << 4)
 /* Prefer a ring to a mesh when the devices form both. */
 #define JACCL_RS_PREFER_RING (1u << 0)
 /*
@@ -164,6 +167,11 @@ int32_t jaccl_rs_send(jaccl_rs_group *group, const void *data, size_t n_bytes, i
 /* Receives exactly `n_bytes` from rank `src` into `output`. */
 int32_t jaccl_rs_recv(jaccl_rs_group *group, void *output, size_t n_bytes, int32_t src,
                       int64_t timeout_ns);
+
+/* On routed groups every intermediate calls this in matching link order.
+ * Off-path ranks may call it too. Endpoints use send and recv. */
+int32_t jaccl_rs_forward(jaccl_rs_group *group, int32_t src, int32_t dst, size_t n_bytes,
+                         int64_t timeout_ns);
 
 /* Waits for every rank. */
 int32_t jaccl_rs_barrier(jaccl_rs_group *group, int64_t timeout_ns);

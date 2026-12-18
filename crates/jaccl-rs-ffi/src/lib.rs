@@ -60,6 +60,8 @@ pub const ABORT_CHANNEL: u32 = 1 << 1;
 pub const MAPPED: u32 = 1 << 2;
 /// Channel flag reserving the Linux TX arena for staging.
 pub const MAPPED_STAGING: u32 = 1 << 3;
+/// Select cooperative, shortest-path group routing.
+pub const ROUTED: u32 = 1 << 4;
 
 /// Configure one provider for a group or channel.
 fn provider(flags: u32) -> Outcome<RdmaBackend> {
@@ -351,7 +353,7 @@ pub unsafe extern "C" fn jaccl_rs_init(
         }
         // SAFETY: `out` is valid for writes (caller).
         unsafe { out.write(ptr::null_mut()) };
-        if flags & !(PREFER_RING | ABORT_CHANNEL | MAPPED) != 0 {
+        if flags & !(PREFER_RING | ABORT_CHANNEL | MAPPED | ROUTED) != 0 {
             return Err(Fail::invalid(format!("unknown flags {flags:#x}")));
         }
         let rank = index(rank, "rank")?;
@@ -362,6 +364,7 @@ pub unsafe extern "C" fn jaccl_rs_init(
         let config = Config::new(rank, Config::parse_devices(devices)?)?
             .with_coordinator(coordinator)
             .with_prefer_ring(flags & PREFER_RING != 0)
+            .with_routing(flags & ROUTED != 0)
             .with_abort_channel(flags & ABORT_CHANNEL != 0)
             .with_setup_timeout(timeout(setup_timeout_ns));
         let mut backend = provider(flags)?;
@@ -606,6 +609,32 @@ pub unsafe extern "C" fn jaccl_rs_recv(
 ) -> i32 {
     // SAFETY: forwarded from the caller.
     unsafe { recv(group, output, n_bytes, src, timeout_ns) }
+}
+
+/// Relay one routed transfer on an intermediate rank.
+///
+/// # Safety
+///
+/// `group` is NULL or a live group.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jaccl_rs_forward(
+    group: *mut jaccl_rs_group,
+    src: i32,
+    dst: i32,
+    n_bytes: usize,
+    timeout_ns: i64,
+) -> i32 {
+    guard(|| {
+        // SAFETY: forwarded from the caller.
+        let handle = unsafe { handle(group) }?;
+        let src = index(src, "src")?;
+        let dst = index(dst, "dst")?;
+        handle.call(
+            timeout(timeout_ns),
+            |_| Ok(()),
+            |group, ()| group.forward(src, dst, n_bytes),
+        )
+    })
 }
 
 /// # Safety

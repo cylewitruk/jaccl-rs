@@ -53,6 +53,8 @@ fn main() -> jaccl_rs::Result<()> {
 - **[Mesh and ring collectives](docs/hardware-setup.md#topology-and-queue-pairs)**
   support all-reduce (sum, min and max), all-gather, sum-scatter, barriers
   and point-to-point sends and receives.
+- **[Cooperative routing](docs/routing.md)** supports point-to-point forwarding
+  and collectives on sparse graphs between jaccl-rs ranks.
 - **[MLX interoperability](docs/hardware-setup.md#mlx-interoperability)**
   lets Rust and MLX ranks participate in the same group. The Rust API
   excludes MLX's array adapter and group `split`.
