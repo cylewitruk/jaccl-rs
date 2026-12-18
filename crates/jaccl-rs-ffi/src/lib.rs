@@ -271,10 +271,17 @@ unsafe fn zeroed<'a>(ptr: *mut c_void, len: usize) -> &'a mut [u8] {
         return &mut [];
     }
     let ptr = ptr.cast::<u8>();
+    #[cfg(test)]
+    let start = tests::INIT_TIME.get().map(|_| Instant::now());
+
     // SAFETY: non-NULL, in bounds and exclusive per the caller; zeroing
     // initializes every byte before the slice exists.
     unsafe {
         ptr.write_bytes(0, len);
+        #[cfg(test)]
+        if let Some(start) = start {
+            tests::INIT_TIME.set(Some(start.elapsed()));
+        }
         slice::from_raw_parts_mut(ptr, len)
     }
 }

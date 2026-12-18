@@ -1,18 +1,23 @@
 name: Release-plz
 
-# On every push to main: keep a release PR open with the next version and changelog. When that
-# PR is merged: publish both crates to crates.io, push the `v*` tag and create the GitHub
-# Release.
-
+# Publish merged release PRs. Refresh the draft only if nothing was published.
 on:
   push:
     branches: [main]
 
 permissions: {}
 
+# Keep draft generation from racing publication across pushes. The default
+# queue can replace a pending release merge when another push arrives.
+concurrency:
+  group: release-plz-${{ github.ref }}
+  queue: max
+
 jobs:
   release:
     name: Release
+    outputs:
+      releases_created: ${{ steps.publish.outputs.releases_created }}
     if: github.repository_owner == 'cylewitruk'
     runs-on: ubuntu-latest
     permissions:
@@ -37,6 +42,7 @@ jobs:
             echo "CARGO_REGISTRY_TOKEN=$TOKEN" >> "$GITHUB_ENV"
           fi
       - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        id: publish
         with:
           command: release
           version: 0.4.3
@@ -45,14 +51,12 @@ jobs:
 
   release-pr:
     name: Release PR
-    if: github.repository_owner == 'cylewitruk'
+    needs: release
+    if: needs.release.outputs.releases_created == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       pull-requests: write
-    concurrency:
-      group: release-plz-${{ github.ref }}
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (SHA-256 repository support since v6.0.3)
         with:
