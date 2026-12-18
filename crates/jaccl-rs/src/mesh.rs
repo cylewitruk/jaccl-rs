@@ -10,13 +10,14 @@ use crate::data::{Io, check_len};
 use crate::element::{self, Element, ReduceOp};
 use crate::error::{Error, Result};
 use crate::link::{self, Backend, Conn, Link, Pool};
+use crate::memory::Gather;
 use crate::side_channel::SideChannel;
 use crate::split::{self, Workers};
 #[cfg(all(target_arch = "aarch64", target_vendor = "apple", not(miri)))]
 use crate::wire::FRAME_SIZE;
 use crate::wire::{
-    BUFFER_SIZES, Destination, MESH_MAX_PEERS, MESH_MULTI_WIRE_MIN_BYTES, NUM_BUFFERS, SizeClasses,
-    WorkId, WorkKind,
+    BUFFER_SIZES, Destination, MAX_BUFFER_SIZE, MESH_MAX_PEERS, MESH_MULTI_WIRE_MIN_BYTES,
+    NUM_BUFFERS, SizeClasses, WorkId, WorkKind,
 };
 
 /// Pipelined buffers per peer.
@@ -435,6 +436,54 @@ impl<L: Link> MeshWire<L> {
         while in_flight > 0 {
             self.wcs = self.poll_all()?;
             in_flight -= self.wcs.len();
+        }
+        Ok(())
+    }
+
+    /// One send at a time bounds peer skew. Lookahead receives may
+    /// finish during the current round, so retain their completions.
+    fn stream_gather(&mut self, bytes: usize, io: &mut impl Gather) -> Result<()> {
+        let Layout { rank, size } = self.layout;
+        let (sz, n) = self
+            .classes
+            .buffer_for(bytes.min(MAX_BUFFER_SIZE).next_power_of_two());
+        let chunks = bytes.div_ceil(n);
+        let mut received = [0; PIPELINE];
+        for buff in 0..chunks.min(PIPELINE) {
+            self.post_recv_all(sz, buff)?;
+        }
+
+        for chunk in 0..chunks {
+            let buff = chunk % PIPELINE;
+            let offset = chunk * n;
+            let len = n.min(bytes - offset);
+            let tx = self.layout.send(sz, buff);
+            self.pool.produce(tx, offset, len, io)?;
+            self.fanout(sz, buff)?;
+            io.consume(rank, offset, &self.pool.sending(tx)?[..len])?;
+
+            let mut sent = 0;
+            while sent < size - 1 || received[buff] < size - 1 {
+                let wcs = self.poll_all()?;
+                for work in &wcs {
+                    match work.kind {
+                        WorkKind::Recv => received[work.buff] += 1,
+                        WorkKind::Send => sent += 1,
+                    }
+                }
+                self.wcs = wcs;
+            }
+
+            for peer in 0..size {
+                if peer != rank {
+                    let rx = self.layout.recv(sz, buff, peer);
+                    io.consume(peer, offset, &self.pool.bytes(rx)?[..len])?;
+                }
+            }
+            received[buff] = 0;
+            if chunk + PIPELINE < chunks {
+                self.post_recv_all(sz, buff)?;
+            }
         }
         Ok(())
     }
@@ -880,6 +929,13 @@ impl<L: Link> MeshGroup<L> {
         let split = split::even(io.len(), wires);
         let jobs = io.split(split.iter().map(|&(_, len)| len));
         self.run(jobs, reduce)
+    }
+
+    /// Run a streaming gather on the first wire. See [`crate::Group::all_gather_with`].
+    pub fn all_gather_with(&mut self, bytes: usize, io: &mut impl Gather) -> Result<()> {
+        split::stream(&self.failure, bytes, self.size, || {
+            self.wires[0].stream_gather(bytes, io).and(io.finish())
+        })
     }
 
     /// Gathers every rank's `input` into `output`, rank `r`'s at

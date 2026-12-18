@@ -54,6 +54,8 @@ mod cancel;
 pub mod channel;
 mod config;
 mod control;
+#[cfg(target_os = "linux")]
+mod cuda;
 mod data;
 mod domain;
 mod element;
@@ -64,6 +66,7 @@ mod group;
 #[cfg(any(target_os = "linux", test, feature = "fake"))]
 mod host;
 mod link;
+mod memory;
 mod mesh;
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 mod rdma;
@@ -86,11 +89,14 @@ pub use crate::control::{
     ControlParts, ControlRead, ControlShutdown, ControlStream, ControlWrite, Ready, Rendezvous,
     TcpAccept, TcpDial,
 };
+#[cfg(target_os = "linux")]
+pub use crate::cuda::CudaBuffer;
 pub use crate::domain::FailureDomain;
 pub use crate::element::{Bool, Dtype, Element, ReduceOp};
 pub use crate::error::{Error, Result};
 pub use crate::group::{Group, init, init_with, is_available};
 pub use crate::link::{Backend, Link};
+pub use crate::memory::{Gather, Sink, Source};
 pub use crate::mesh::MeshGroup;
 pub use crate::rdma::{RdmaBackend, RdmaLink};
 pub use crate::ring::RingGroup;

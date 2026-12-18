@@ -168,6 +168,10 @@ impl Link for RdmaLink {
         (self.frames.0.is_none(), self.frames.1.is_none())
     }
 
+    fn frozen_bytes(buf: &FrozenBuf) -> &[u8] {
+        &buf[..]
+    }
+
     fn freeze(buf: RegisteredBuf) -> FrozenBuf {
         buf.freeze()
     }

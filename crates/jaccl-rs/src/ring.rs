@@ -9,8 +9,10 @@ use crate::data::{Pieces, WireSlice, check_len};
 use crate::element::{Element, ReduceOp};
 use crate::error::{Error, Result};
 use crate::link::{self, Backend, Conn, Link, Pool};
+use crate::memory::Gather;
 use crate::side_channel::SideChannel;
 use crate::split::{self, Workers};
+use crate::wire::MAX_BUFFER_SIZE;
 use crate::wire::{BUFFER_SIZES, NUM_BUFFERS, RING_MAX_CONNS, SizeClasses, WorkId, WorkKind};
 
 /// Pipelined buffers per direction.
@@ -474,6 +476,87 @@ impl<L: Link> RingWire<L> {
         self.ring_pass(out, RecvOp::Copy, &mut pass)
     }
 
+    /// Grant one send to the left neighbour only after posting its RX.
+    fn grant(&mut self, sz: usize, buff: usize) -> Result<()> {
+        self.recv_from(sz, buff, RIGHTWARD)?;
+        self.pool.stage::<u8>(send_id(0, buff, LEFTWARD), &[])?;
+        self.send_to(0, buff, LEFTWARD)
+    }
+
+    /// Data travels right and credits left. A slot has four completions,
+    /// two in each direction. The next slot can complete out of order.
+    fn stream_gather(&mut self, bytes: usize, io: &mut impl Gather) -> Result<()> {
+        let (sz, n) = self
+            .classes
+            .buffer_for(bytes.min(MAX_BUFFER_SIZE).next_power_of_two());
+        let hops = self.size - 1;
+        // The entry point checked bytes × size before any posts.
+        let steps = bytes.div_ceil(n) * hops;
+        let mut completed = [0; PIPELINE];
+        let mut credit = [false; PIPELINE];
+        for buff in 0..steps.min(PIPELINE) {
+            self.recv_from(0, buff, LEFTWARD)?;
+        }
+        for buff in 0..steps.min(PIPELINE) {
+            self.grant(sz, buff)?;
+        }
+
+        for step in 0..steps {
+            let buff = step % PIPELINE;
+            let hop = step % hops;
+            let offset = step / hops * n;
+            let len = n.min(bytes - offset);
+            let refill = step + PIPELINE < steps;
+            if hop == 0 {
+                let tx = send_id(sz, buff, RIGHTWARD);
+                self.pool.produce(tx, offset, len, io)?;
+            }
+
+            let mut posted = false;
+            while completed[buff] < 3 {
+                if !posted && credit[buff] {
+                    // The peer can grant another credit as soon as it
+                    // sees this send, so make room first.
+                    if refill {
+                        self.recv_from(0, buff, LEFTWARD)?;
+                    }
+                    credit[buff] = false;
+                    posted = true;
+                    if hop == 0 {
+                        let tx = send_id(sz, buff, RIGHTWARD);
+                        let work = WorkId::send(buff, RIGHTWARD);
+                        self.pool.send(tx, [(&mut self.right, work)])?;
+                        io.consume(self.rank, offset, &self.pool.sending(tx)?[..len])?;
+                    } else {
+                        self.send_to(sz, buff, RIGHTWARD)?;
+                    }
+                }
+                let wcs = self.poll_wire(4 * PIPELINE)?;
+                for work in &wcs {
+                    if work.peer == LEFTWARD && work.kind == WorkKind::Recv {
+                        credit[work.buff] = true;
+                    } else {
+                        completed[work.buff] += 1;
+                    }
+                }
+                self.wcs = wcs;
+            }
+
+            completed[buff] = 0;
+            let rx = recv_id(sz, buff, RIGHTWARD);
+            let owner = (self.rank + self.size - hop - 1) % self.size;
+            io.consume(owner, offset, &self.pool.bytes(rx)?[..len])?;
+            if hop + 1 < hops {
+                let tx = send_id(sz, (step + 1) % PIPELINE, RIGHTWARD);
+                self.pool.forward(rx, tx, len)?;
+            }
+            if refill {
+                self.grant(sz, buff)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Ring all-gather of this wire's slices of every rank's `stride`
     /// bytes, in both directions.
     fn all_gather(
@@ -873,6 +956,13 @@ impl<L: Link> RingGroup<L> {
             wires,
             |wire, geometry, out| wire.all_reduce(op, input, out, geometry),
         )
+    }
+
+    /// Run a streaming gather on the first wire. See [`crate::Group::all_gather_with`].
+    pub fn all_gather_with(&mut self, bytes: usize, io: &mut impl Gather) -> Result<()> {
+        split::stream(&self.failure, bytes, self.size, || {
+            self.wires[0].stream_gather(bytes, io).and(io.finish())
+        })
     }
 
     /// Gathers every rank's `input` into `output`, rank `r`'s at

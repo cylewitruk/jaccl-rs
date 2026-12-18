@@ -61,6 +61,8 @@ fn main() -> jaccl_rs::Result<()> {
 - **[Zero-copy channels](docs/registered-regions.md)** can send from registered
   memory and lease received payloads in place, including in
   [shared Metal buffers](docs/registered-regions.md#shared-metal-buffers).
+- **[Device memory and direct transport](docs/device-memory.md)** support
+  mapped Linux slots, streaming gather callbacks and a staged CUDA adapter.
 - **Timeouts and cancellation** let you bound setup and transfer times and
   cancel transfers from another thread. An optional abort channel propagates
   peer failures when every rank enables it.

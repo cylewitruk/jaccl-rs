@@ -272,6 +272,69 @@ on both hosts with one device per direction. Run the same command on both ranks.
 See [zero-copy channels](registered-regions.md) for transfer paths, slot sizing
 and buffer lifetimes.
 
+### Channel round trips
+
+Run [slot_latency](../crates/jaccl-rs/examples/slot_latency.rs) with the
+two-rank environment above. Rank 0 requests and rank 1 replies. For
+example, run the following on each host.
+
+```bash
+export JACCL_PAYLOADS=8192,32768 JACCL_TRIALS=64,2048
+export JACCL_MAPPED=1
+cargo run --locked --release --example slot_latency
+```
+
+- `JACCL_PAYLOADS` gives request and reply bytes. The default slots
+  round each payload plus its header up to whole frames. Override with
+  `JACCL_CHANNEL_SLOTS` in **reply,request** order.
+- `JACCL_TRIALS` gives warm-up and measured counts. For 512 KiB each
+  way, use `JACCL_CHANNEL_DEPTH=4` to fit the receive frame budget.
+- Registered sends are the default. Set `JACCL_STAGED=1` for ordinary
+  slice sends. Add `JACCL_STAGE_DMA=1` on Linux to give staging the TX
+  mapping. Unset the flags to disable them. Compare [allocation policies](linux.md#choosing-the-channel-tx-mapping).
+
+The first output line reports the slot sizes, whether the caller's
+region can send directly and the number of in-slot deliveries. Staged
+sends report `direct_tx=false` even with mapped staging. Check the
+Linux driver's `mapped_tx` counter for physical DMA frames.
+
+A comment gives the column names. Each data line gives two durations in nanoseconds. Rank 0 reports elapsed
+time from submission through acquiring the reply lease, then submission
+time alone. Rank 1 reports elapsed time from waiting through posting a
+reply, then reply posting time alone. Its wait includes idle time. Each
+rank fills the outgoing buffer before its timer and verifies the tag,
+length and payload after it stops. Remote preparation and scheduling
+can still affect the requester's time. Report rank 0 percentiles across
+repeated runs with alternating build order. For effective round-trip
+payload throughput divide the sum of both payloads by elapsed time.
+
+### Channel latency under CPU contention
+
+When waiting for a specific reply, a blocking caller polls for up to
+1 ms from the first miss. It checks for progress once more before
+yielding, in case the reply arrived while the caller was descheduled.
+The channel lock is released between attempts. Operation deadlines and
+cancellation still apply on every pass.
+
+During that window the caller does not voluntarily yield its CPU to
+other runnable threads. An urgent credit grant ends the window early
+so the channel driver can unblock a segmented reply. All other blocking
+waits keep their shorter spin count. In production, leave CPU capacity
+for the polling thread. The scheduler can still preempt it.
+
+Repeat the `slot_latency` comparison on an idle requester and with one
+additional runnable CPU worker per logical processor on that host. Keep
+the workers running through warm-up and measurement. Use the same
+responder CPU placement and driver in both cases. Record p99 and the
+count of exchanges over 500 µs for the 8 KiB / 32 KiB case. Report the
+two workloads separately.
+
+A short reply post followed by a long wait on rank 1 can mean rank 0
+was delayed before starting its next request. To distinguish scheduling
+from transport time, measure time spent yielding on the requester in a
+separate diagnostic build. The two ranks' elapsed times alone cannot
+identify the cause.
+
 ### Reassembly allocations
 
 To check locally that ordered four-segment reassembly and delivery allocate
