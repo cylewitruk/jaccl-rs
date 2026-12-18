@@ -1,12 +1,14 @@
 //! Forming a group from a [`Config`] and running collectives on it.
 
 use core::fmt;
+use std::io;
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use librdma_rs::sys::LibRdma;
 
-use crate::cancel::{AbortHandle, Cancellable as _, Failure};
+use crate::cancel::{AbortHandle, CancelToken, Cancellable as _, Failure, SetupContext};
 use crate::config::Config;
 use crate::element::{Element, ReduceOp};
 use crate::error::{Error, Result, during_setup};
@@ -15,7 +17,7 @@ use crate::mesh::MeshGroup;
 use crate::rdma::{RdmaBackend, RdmaLink};
 use crate::ring::RingGroup;
 use crate::side_channel::{
-    AbortChannel, AbortStreams, AllGather, ControlHooks, SideChannel, TcpAllGather,
+    self, AbortChannel, AbortStreams, AllGather, ControlHooks, SideChannel, TcpAllGather,
 };
 use crate::wire::SizeClasses;
 
@@ -42,7 +44,7 @@ pub struct Group<L: Link = RdmaLink> {
     timeout: Option<Duration>,
     deadline: Option<Instant>,
     /// Closed, without aborting the peers, when the group drops.
-    abort_channel: Option<AbortChannel>,
+    abort_channel: Option<(AbortChannel, Vec<Receiver<u8>>)>,
 }
 
 enum Topology<L: Link> {
@@ -234,18 +236,91 @@ impl<L: Link> Group<L> {
         self.failure.check()
     }
 
+    /// The earlier of the relative and absolute limits for one call.
+    fn call_deadline(&self) -> Option<Instant> {
+        let after_timeout = self
+            .timeout
+            .and_then(|timeout| Instant::now().checked_add(timeout));
+        match (after_timeout, self.deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Collectively release the group after every rank has finished its
+    /// matching operations. Call once on every rank, including idle ranks. All ranks must support close.
+    /// This is a jaccl-rs extension. With MLX peers use ordinary drop.
+    ///
+    /// The timeout and deadline cover the control handshake. Provider
+    /// destructors and custom all-gather callbacks cannot be preempted.
+    /// Errors consume the group too. Success confirms peer participation,
+    /// not the status of platform-specific destructors.
+    pub fn close(self) -> Result<()> {
+        self.close_in_order(L::CLOSE_FIRST)
+    }
+
+    /// Run the negotiated shutdown phases using the local provider's release order.
+    pub(crate) fn close_in_order(mut self, release_first: bool) -> Result<()> {
+        self.check()?;
+        let deadline = self.call_deadline();
+        let failure = &self.failure;
+        let _armed = failure.arm(deadline);
+        let rank = self.rank();
+        let mut side = delegate!(&mut self.topology, group => group.control.take())
+            .expect("the group owns the setup connection until close");
+
+        // The abort channel already owns the readers when enabled. Otherwise
+        // use the setup all-gather with the current call's cancellation state.
+        let _wake = if self.abort_channel.is_none() {
+            let cancel = CancelToken::new();
+            let context = SetupContext::new(deadline, Some(cancel.clone()));
+            failure.on_fault(Box::new(move |_| cancel.cancel()));
+            side.prepare_close(&context)?
+        } else {
+            None
+        };
+        let mut rendezvous = |phase: u8| -> Result<()> {
+            failure.check_deadline()?;
+            let result = if let Some((channel, receivers)) = &self.abort_channel {
+                channel.rendezvous(rank, receivers, phase, deadline)
+            } else {
+                side.all_gather_i32(i32::from(phase)).and_then(|values| {
+                    if values.iter().all(|&value| value == i32::from(phase)) {
+                        Ok(())
+                    } else {
+                        Err(Error::Protocol("out-of-order group close".into()))
+                    }
+                })
+            };
+            failure.check_deadline()?;
+            match result {
+                Err(Error::SideChannel(e)) if e.kind() == io::ErrorKind::TimedOut => {
+                    Err(Error::TimedOut("group close".into()))
+                }
+                other => other,
+            }
+        };
+
+        // First protect the last receive, then retire firmware paths while
+        // their peers are live. Do not allow reopen until both have released.
+        let mut links = Some(self.topology);
+        let result = (|| {
+            rendezvous(side_channel::FINISHED)?;
+            if release_first {
+                drop(links.take());
+            }
+            rendezvous(side_channel::RELEASED)?;
+            drop(links.take());
+            rendezvous(side_channel::CLOSED)
+        })();
+        result.map_err(|error| failure.record(error))
+    }
+
     /// Runs `op` with the per-call deadline, failing if the group stopped
     /// before or during it, or `op` finished after the deadline.
     fn run<R>(&mut self, op: impl FnOnce(&mut Topology<L>) -> Result<R>) -> Result<R> {
         self.failure.check()?;
-        let after_timeout = self
-            .timeout
-            .and_then(|timeout| Instant::now().checked_add(timeout));
-        let deadline = match (after_timeout, self.deadline) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let _armed = self.failure.arm(deadline);
+        let _armed = self.failure.arm(self.call_deadline());
         match op(&mut self.topology) {
             // Rejected before anything was posted; the group is unchanged.
             Err(error @ (Error::InvalidArgument(_) | Error::Config(_))) => Err(error),

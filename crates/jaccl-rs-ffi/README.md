@@ -12,7 +12,13 @@ cargo build --release -p jaccl-rs-ffi    # target/release/libjaccl_rs_ffi.dylib
 
 - **One call at a time per group.** A second data call on a group while one runs returns
   `JACCL_RS_ERR_BUSY`. `jaccl_rs_rank`, `jaccl_rs_size`, `jaccl_rs_check` and the abort-handle
-  functions work from any thread at any time.
+  functions can run concurrently with data calls.
+- **Collective shutdown.** After matching all transfers, call
+  `jaccl_rs_close(group, timeout_ns)` on every jaccl-rs rank. Stop all concurrent
+  use first. The call consumes the group even on error. Use `jaccl_rs_free`
+  instead for local cleanup or with MLX peers. Never call both on one handle.
+  The timeout applies to the handshake. A blocked provider destructor can
+  still delay return.
 - **Group recovery.** `JACCL_RS_ERR_INVALID` and `JACCL_RS_ERR_BUSY` leave the group
   unchanged. A transfer failure, timeout or abort stops the group. A caught panic
   returns `JACCL_RS_ERR_INTERNAL` and aborts the group. Use `jaccl_rs_check` to

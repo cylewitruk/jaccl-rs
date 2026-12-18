@@ -630,6 +630,37 @@ pub unsafe extern "C" fn jaccl_rs_abort_handle_free(handle: *mut jaccl_rs_abort_
 
 /// # Safety
 ///
+/// As [`jaccl_rs_close`].
+unsafe fn close<L: Link>(group: *mut Handle<L>, timeout_ns: i64) -> i32 {
+    guard(|| {
+        if group.is_null() {
+            return Err(Fail::invalid("group is NULL"));
+        }
+        // SAFETY: sole owner, originally returned by Box::into_raw.
+        let Handle { group, .. } = *unsafe { Box::from_raw(group) };
+        let mut group = group
+            .into_inner()
+            .map_err(|_| Fail::new(status::INTERNAL, "an earlier call panicked"))?;
+        group.set_deadline(None);
+        group.set_timeout(timeout(timeout_ns));
+        Ok(group.close()?)
+    })
+}
+
+/// Acknowledges group shutdown and consumes the handle, even on failure.
+///
+/// # Safety
+///
+/// `group` is NULL or a live group with no concurrent use. Never use or
+/// free it after this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jaccl_rs_close(group: *mut jaccl_rs_group, timeout_ns: i64) -> i32 {
+    // SAFETY: forwarded from the caller.
+    unsafe { close(group, timeout_ns) }
+}
+
+/// # Safety
+///
 /// As [`jaccl_rs_free`].
 unsafe fn free<L: Link>(group: *mut Handle<L>) {
     if !group.is_null() {

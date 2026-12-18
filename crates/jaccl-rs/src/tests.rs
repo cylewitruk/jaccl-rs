@@ -2,19 +2,20 @@
 
 use std::net::TcpListener;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Barrier, mpsc};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 
+use crate::Result as TransportResult;
 use crate::config::Config;
 use crate::element::{Bool, Element, ReduceOp};
 use crate::error::Error;
 use crate::fake::{Fabric, FakeLink, NEXT_RECV, Stage, local_all_gathers};
 use crate::group::Group;
 use crate::link::{Backend, Link as _, Pool};
-use crate::side_channel::{AllGather, SideChannel, TcpAllGather};
+use crate::side_channel::{self, AllGather, SideChannel, TcpAllGather};
 use crate::wire::SizeClasses;
 
 #[derive(Clone, Copy, Debug)]
@@ -853,4 +854,180 @@ fn the_abort_channel_needs_every_rank() {
         |_, group| group.map(drop),
     );
     assert!(results[0].is_err(), "{results:?}");
+}
+/// The same shutdown protocol works with independent control sockets or
+/// framed abort watchers, including several ranks connected to a coordinator.
+#[test]
+fn close_after_collectives() {
+    for abort in [false, true] {
+        for topology in [mesh(2, 1), mesh(3, 1), ring(3, 2)] {
+            let results = connect_ranks(
+                topology,
+                move |_, config| {
+                    config
+                        .with_abort_channel(abort)
+                        .with_setup_timeout(Some(Duration::from_secs(5)))
+                },
+                |rank, group| -> TransportResult<_> {
+                    let mut group = group?;
+                    group.set_timeout(Some(Duration::from_secs(5)));
+                    let handle = group.abort_handle();
+                    group.barrier()?;
+
+                    let data = pattern(0, 65_537);
+                    if rank == 0 {
+                        group.send(&data, 1)?;
+                    } else if rank == 1 {
+                        let mut out = vec![0; data.len()];
+                        group.recv(&mut out, 0)?;
+                        assert_eq!(out, data);
+                    }
+                    group.close()?;
+                    Ok(handle)
+                },
+            );
+            for result in results {
+                result.unwrap().check().unwrap();
+            }
+        }
+    }
+}
+
+/// A normal drop never serves as a remote completion acknowledgement.
+#[test]
+fn close_rejects_missing_peer() {
+    for abort in [false, true] {
+        for missing in 0..3 {
+            let results = connect_ranks(
+                mesh(3, 1),
+                move |_, config| config.with_abort_channel(abort),
+                move |rank, group| {
+                    let mut group = group?;
+                    group.set_timeout(Some(Duration::from_secs(3)));
+                    group.barrier()?;
+                    if rank == missing {
+                        return Ok(());
+                    }
+                    group.close()
+                },
+            );
+            for (rank, result) in results.into_iter().enumerate() {
+                assert_eq!(result.is_ok(), rank == missing, "{rank}: {result:?}");
+            }
+        }
+    }
+}
+
+/// Hold a live peer outside close until the other rank's deadline expires.
+#[test]
+fn close_obeys_deadline() {
+    for abort in [false, true] {
+        let (finished, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let results = connect_ranks(
+            mesh(2, 1),
+            move |_, config| config.with_abort_channel(abort),
+            move |rank, group| {
+                let mut group = group.unwrap();
+                if rank == 0 {
+                    group.set_timeout(Some(Duration::from_secs(10)));
+                    group.set_deadline(Some(Instant::now() + Duration::from_millis(100)));
+                    let result = group.close();
+                    finished.send(()).unwrap();
+                    result
+                } else {
+                    wait.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                    drop(group);
+                    Ok(())
+                }
+            },
+        );
+        std::assert_matches!(&results[0], Err(Error::TimedOut(_)));
+    }
+}
+
+/// An abort handle must wake an outstanding control read even with no
+/// deadline. Keep the peer alive until the call has returned.
+#[test]
+fn abort_wakes_group_close() {
+    for abort in [false, true] {
+        let (finished, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let results = connect_ranks(
+            mesh(2, 1),
+            move |_, config| config.with_abort_channel(abort),
+            move |rank, group| {
+                let group = group.unwrap();
+                if rank == 1 {
+                    wait.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                    drop(group);
+                    return Ok(());
+                }
+                let handle = group.abort_handle();
+                let watchdog = thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(150));
+                    handle.abort("cancel close");
+                });
+                let result = group.close();
+                finished.send(()).unwrap();
+                watchdog.join().unwrap();
+                result
+            },
+        );
+        std::assert_matches!(&results[0], Err(Error::Aborted(_)));
+    }
+}
+
+/// Check both release orders with the same fake transport. Rank zero
+/// retires its endpoint first, while rank one keeps its endpoint live.
+#[test]
+fn close_orders_release_around_peer_acknowledgements() {
+    let fabric = Arc::new(Fabric::default());
+    let handles: Vec<_> = local_all_gathers(2)
+        .into_iter()
+        .enumerate()
+        .map(|(rank, mut gather)| {
+            let fabric = Arc::clone(&fabric);
+            thread::spawn(move || {
+                let view = Arc::clone(&fabric);
+                let (trace, observed) = mpsc::channel();
+                let after_release = if rank == 0 {
+                    side_channel::RELEASED
+                } else {
+                    side_channel::CLOSED
+                };
+                let channel = SideChannel::new(2, move |src: &[u8], dst: &mut [u8]| {
+                    if src == i32::from(side_channel::FINISHED).to_le_bytes()
+                        || src == i32::from(after_release).to_le_bytes()
+                    {
+                        trace.send(view.live_links()).unwrap();
+                    }
+                    gather.all_gather(src, dst)
+                });
+
+                let topology = mesh(2, 1);
+                let group = Group::new(
+                    &mut fabric.backend(),
+                    &topology.config(rank),
+                    channel,
+                    topology.classes,
+                )
+                .unwrap();
+
+                group.close_in_order(rank == 0).unwrap();
+
+                assert_eq!(fabric.live_links(), 0);
+                assert_eq!(observed.try_iter().collect::<Vec<_>>(), [2, 1 - rank]);
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
 }

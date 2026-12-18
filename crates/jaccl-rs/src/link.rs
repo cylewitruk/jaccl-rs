@@ -28,7 +28,11 @@ use crate::wire::{Destination, FRAME_SIZE, MAX_POSTED_FRAMES, SizeClasses, WorkI
 /// Caller-owned memory joins in through [`register`](Self::register): its
 /// parts are buffers like any other.
 pub trait Link: Send + Sized {
-    /// An exclusively owned, registered buffer; at least 8-byte aligned when
+    /// Release links after all ranks finish their calls, before other providers
+    /// release theirs. Used only by explicit collective shutdown.
+    const CLOSE_FIRST: bool = false;
+
+    /// An exclusively owned, registered buffer, at least 8-byte aligned when
     /// allocated by [`alloc`](Self::alloc).
     type Buf: DerefMut<Target = [u8]> + Send;
     /// A read-only buffer that may be in several sends at once.

@@ -51,6 +51,7 @@ int main(int argc, char **argv) {
     CHECK(jaccl_rs_abort_handle_new(NULL) == NULL);
     CHECK(jaccl_rs_abort(NULL, "reason") == JACCL_RS_ERR_INVALID);
     jaccl_rs_abort_handle_free(NULL);
+    CHECK(jaccl_rs_close(NULL, 0) == JACCL_RS_ERR_INVALID);
     jaccl_rs_free(NULL);
 
     /* Channels. */
