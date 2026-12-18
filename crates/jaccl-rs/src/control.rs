@@ -514,14 +514,25 @@ impl Origin {
     }
 }
 
+/// Errors indicating the control connection is gone, whether first
+/// observed by the reader or the writer.
+pub fn disconnected(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+    )
+}
+
 /// Reports loss of an established setup stream as a peer abort.
 pub fn setup_error(error: io::Error) -> Error {
-    match error.kind() {
-        io::ErrorKind::UnexpectedEof
-        | io::ErrorKind::BrokenPipe
-        | io::ErrorKind::ConnectionReset
-        | io::ErrorKind::NotConnected => Error::Aborted("the peer stopped during setup".into()),
-        _ => crate::error::during_setup(Error::SideChannel(error)),
+    if disconnected(&error) {
+        Error::Aborted("the peer stopped during setup".into())
+    } else {
+        crate::error::during_setup(Error::SideChannel(error))
     }
 }
 

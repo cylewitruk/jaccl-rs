@@ -321,6 +321,34 @@ fn an_idle_serve_times_out_without_poisoning() {
     assert_eq!(pro.serve(&mut [0; 8], soon()).unwrap().len, 5);
 }
 
+/// A peer disconnect is distinct from a local write fault. Neither can
+/// displace a more specific cause already recorded by the watcher.
+#[test]
+fn control_write_errors_preserve_the_first_cause() {
+    for kind in [
+        io::ErrorKind::BrokenPipe,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::NotConnected,
+        io::ErrorKind::UnexpectedEof,
+    ] {
+        std::assert_matches!(control::setup_error(kind.into()), Error::Aborted(_));
+
+        let failure = Failure::default();
+        report_write_error(&failure, "rank 1", kind.into());
+        std::assert_matches!(failure.check(), Err(Error::Aborted(reason)) if reason.contains("rank 1"));
+    }
+
+    let failure = Failure::default();
+    report_write_error(&failure, "the peer", io::ErrorKind::TimedOut.into());
+    std::assert_matches!(failure.check(), Err(Error::Failed(_)));
+
+    let failure = Failure::default();
+    failure.abort("peer 0 aborted: watchdog");
+    report_write_error(&failure, "peer 0", io::ErrorKind::BrokenPipe.into());
+    std::assert_matches!(failure.check(), Err(Error::Aborted(reason)) if reason == "peer 0 aborted: watchdog");
+}
+
 #[test]
 fn a_timed_out_wait_poisons_and_aborts_the_peer() {
     let (max, pro) = pair([ChannelOptions::default(); 2]);

@@ -594,17 +594,24 @@ pub struct Watcher(Parked<(Box<dyn ControlRead>, Arc<Peers>)>);
 impl Watcher {
     /// Parks a watcher for the peer `label` names ("rank 1", say).
     pub fn spawn(
-        label: String,
+        label: impl AsRef<str> + Send + 'static,
         failure: &Arc<Failure>,
         hooks: &Arc<ControlHooks>,
         phases: Option<SyncSender<u8>>,
     ) -> io::Result<Self> {
         let (failure, hooks) = (Arc::clone(failure), Arc::clone(hooks));
-        let name = format!("jaccl-rs-abort-{label}");
+        let name = format!("jaccl-rs-abort-{}", label.as_ref());
         Parked::spawn(
             &name,
             move |(reader, peers): (Box<dyn ControlRead>, Arc<Peers>)| {
-                watch(reader, &label, &peers, &failure, &hooks, phases.as_ref());
+                watch(
+                    reader,
+                    label.as_ref(),
+                    &peers,
+                    &failure,
+                    &hooks,
+                    phases.as_ref(),
+                );
             },
         )
         .map(Self)

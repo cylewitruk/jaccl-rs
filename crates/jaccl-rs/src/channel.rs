@@ -88,6 +88,7 @@ use self::driver::Driver;
 use self::protocol::{Hello, Kind, MAX_POSTED_FRAMES};
 use self::state::{Dest, Out, State};
 use crate::cancel::{AbortHandle, Failure};
+use crate::control;
 use crate::domain::{self, FailureDomain, Membership};
 use crate::error::{Error, Result};
 use crate::link::Link;
@@ -353,9 +354,22 @@ struct Shared<L: Link> {
     driver: Arc<Driver>,
 }
 
+/// The writer can observe a disconnect before the watcher reads the
+/// abort frame. Whichever wins must identify the same peer. Local
+/// shutdown can also produce `NotConnected` after a fault, but the
+/// first recorded cause still wins.
+#[cold]
+fn report_write_error(failure: &Failure, label: &str, error: io::Error) {
+    if control::disconnected(&error) {
+        failure.abort(&format!("lost the connection to {label}: {error}"));
+    } else {
+        failure.record(Error::SideChannel(error));
+    }
+}
+
 /// The driver thread: grants owed credit, sends NUDGEs, serves the peer's
 /// NUDGEs and runs the closing drain, until stopped.
-fn drive<L: Link>(shared: &Shared<L>, control: &AbortChannel) {
+fn drive<L: Link>(shared: &Shared<L>, control: &AbortChannel, label: &str) {
     let Shared {
         peer,
         failure,
@@ -366,7 +380,7 @@ fn drive<L: Link>(shared: &Shared<L>, control: &AbortChannel) {
         if let Err(error) = sent
             && !peer.closed.load(Ordering::Acquire)
         {
-            failure.record(Error::SideChannel(error));
+            report_write_error(failure, label, error);
         }
     };
     let mut announced = false;
@@ -454,7 +468,7 @@ fn drive<L: Link>(shared: &Shared<L>, control: &AbortChannel) {
                         // Latched even if the peer closed: without its DONE
                         // the drain can't finish, so close must fail, not
                         // wait.
-                        Err(error) => drop(failure.record(Error::SideChannel(error))),
+                        Err(error) => report_write_error(failure, label, error),
                     }
                 }
                 if done_written && peer.done.load(Ordering::Acquire) && failure.check().is_ok() {
@@ -633,7 +647,9 @@ impl<L: Link> Channel<L> {
 
     /// Fails if the channel stopped: a fault, an abort or a timed-out wait,
     /// or the peer closing ([`Error::Closed`]; messages that already arrived
-    /// can still be claimed).
+    /// can still be claimed). Loss of the control connection reports
+    /// [`Error::Aborted`] with the peer label. The peer's own reason is
+    /// available only if the watcher records it before the writer detects the disconnect.
     pub fn check(&self) -> Result<()> {
         self.shared.failure.check()?;
         if self.shared.peer.drain().is_some() {
