@@ -5,6 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::affinity;
 use crate::channel::set::tests::cx;
 use crate::fake::{Fabric, FakeLink, Stage, TestMemory};
 use crate::{ChannelSet, Config};
@@ -418,4 +420,105 @@ fn invalid_options_abort_physical_setup() {
     });
     assert!(sets.iter().all(Result::is_err));
     assert_eq!(fabric.live_links(), 0);
+}
+
+/// A rank without logical peers can place its router independently.
+#[test]
+fn initialize_only_the_relay() {
+    let fabric = Arc::new(Fabric::default());
+    let (tx, rx) = mpsc::channel();
+    let sets = connect_using(
+        3,
+        &[(0, 1), (1, 2)],
+        |r, p| (r.abs_diff(p) == 2).then_some(ChannelOptions::default()),
+        |rank, builder| {
+            let mut backend = fabric.backend();
+            if rank != 1 {
+                return builder.connect_routed(&mut backend, &cx());
+            }
+            let tx = tx.clone();
+            builder.connect_routed_with_init(&mut backend, &cx(), move || {
+                #[cfg(target_os = "linux")]
+                {
+                    let cpu = affinity::allowed_cpus()?[0];
+                    affinity::pin_current(cpu)?;
+                    assert_eq!(affinity::allowed_cpus()?, [cpu]);
+                }
+                tx.send(thread::current().id()).unwrap();
+                Ok(())
+            })
+        },
+    );
+    let mut sets = sets.into_iter().map(Result::unwrap);
+    let (first, relay, last) = (
+        sets.next().unwrap(),
+        sets.next().unwrap(),
+        sets.next().unwrap(),
+    );
+    let worker = relay.worker.as_ref().unwrap().thread().id();
+    assert_eq!(rx.try_recv().unwrap(), worker);
+    assert!(rx.try_recv().is_err());
+
+    let deadline = cx().deadline();
+    first
+        .channel(2)
+        .unwrap()
+        .send(3, b"ready", deadline)
+        .unwrap();
+    let msg = last.channel(0).unwrap().serve_lease(deadline).unwrap();
+    assert_eq!(&*msg, b"ready");
+    drop(msg);
+    thread::scope(|scope| {
+        for set in [first, relay, last] {
+            scope.spawn(move || set.close(deadline).unwrap());
+        }
+    });
+    assert_eq!(fabric.live_links(), 0);
+}
+
+/// No rank can pass the ready barrier when a router fails to initialize.
+#[test]
+fn router_setup_failure_reaches_every_rank() {
+    for failed in 0..3 {
+        let fabric = Arc::new(Fabric::default());
+        let domain = FailureDomain::new();
+        let sets = connect_using(
+            3,
+            &[(0, 1), (1, 2)],
+            |r, p| (r.abs_diff(p) == 2).then_some(ChannelOptions::default()),
+            |rank, builder| {
+                let builder = if rank == failed {
+                    builder.failure_domain(&domain)
+                } else {
+                    builder
+                };
+                builder.connect_routed_with_init(&mut fabric.backend(), &cx(), move || {
+                    if rank != failed {
+                        return Ok(());
+                    }
+                    assert_ne!(rank, 2, "injected initializer panic");
+                    Err(Error::Config("placement rejected".into()))
+                })
+            },
+        );
+        for (rank, set) in sets.into_iter().enumerate() {
+            let error = set.err().expect("rank passed ready after router failure");
+            assert!(!matches!(error, Error::TimedOut(_)), "{error}");
+            if rank == failed {
+                if failed == 2 {
+                    std::assert_matches!(error, Error::Transfer(_));
+                } else {
+                    std::assert_matches!(error, Error::Config(reason) if reason == "placement rejected");
+                }
+            }
+        }
+        // The domain must fault before the worker drops its physical channels.
+        let reason = if failed == 2 {
+            "router panicked"
+        } else {
+            "placement rejected"
+        };
+        std::assert_matches!(domain.check(), Err(Error::Aborted(message)) if message.contains(reason));
+        assert_eq!(fabric.live_links(), 0);
+    }
 }

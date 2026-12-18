@@ -62,6 +62,8 @@ fn main() -> jaccl_rs::Result<()> {
   correlated replies and credit-based flow control between jaccl-rs peers.
   [Routed channel sets](docs/routing.md#asynchronous-channels) forward
   traffic across sparse graphs without application polling on relays.
+  [Choose a CPU for the router](docs/routing.md#router-placement) outside
+  the application's compute pool.
 - **[Zero-copy channels](docs/registered-regions.md)** can send from registered
   memory and lease received payloads in place, including in
   [shared Metal buffers](docs/registered-regions.md#shared-metal-buffers).

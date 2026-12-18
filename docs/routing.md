@@ -130,6 +130,50 @@ acknowledgement. Batch GB/s counts application bytes both ways. Stream
 GB/s counts only the one-way payload. For a direct two-rank control,
 unset `JACCL_RS_ROUTED` on both ranks.
 
+### Router placement
+
+Budget one continuously polling thread per routed set, including on
+relay-only ranks. `connect_routed` keeps the scheduler's default placement.
+To apply a local policy, use `connect_routed_with_init`. Each rank may
+choose independently. The callback runs on the router once before the set
+reports ready. Return an error to reject setup across the set. Keep the
+callback short and independent of peer progress. A blocked callback can
+outlast the setup deadline.
+
+On Linux, choose a logical CPU from `affinity::allowed_cpus()?` using the
+application's local topology. Pass the chosen ID to the router and leave
+it out of the application's compute pool.
+
+```rust
+use jaccl_rs::affinity;
+
+let set = builder.connect_routed_with_init(backend, cx, move || {
+    affinity::pin_current(router_cpu)
+})?;
+```
+
+CPU IDs can be sparse. The router inherits the setup thread's affinity,
+so connect before restricting that thread to its own compute CPU. Pinning
+the router leaves other threads free to run there. Check which logical
+CPUs share physical cores. Two busy siblings can still contend.
+
+For a placement comparison, set `JACCL_ROUTER_CPU` to a permitted logical
+CPU ID on the Linux ranks of the `routed_channels` example. The variable
+is local to that example. The Rust startup hook also accepts a scheduler
+callback on other platforms. Direct channels and cooperative collectives
+do not start this router.
+
+For an application with a CPU pool, measure under simultaneous load.
+
+1. Compare compute alone, an echo, and a request that does the same
+   computation. Hold the compute mask fixed while varying router placement.
+2. Compare one fewer worker with a full pool. Try a short spin before
+   parking idle compute workers, then continuous spin for bursts. Check
+   p99 as well as median latency. Keep the router polling in both cases.
+3. Start with one outstanding request for latency. Try two for throughput,
+   measuring wall time per completion separately from request latency.
+   Keep the same slot sizes, power policy and warmup across runs.
+
 ### Asynchronous measurements
 
 On the [four-host line](#four-host-qualification), both relay

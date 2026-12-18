@@ -7,8 +7,8 @@ mod tests;
 mod worker;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -26,6 +26,9 @@ use crate::{
 use endpoint::Endpoint;
 pub use endpoint::RoutedLink;
 use worker::Worker;
+
+/// Runs once on the router, before the set publishes readiness.
+type Initializer = Box<dyn FnOnce() -> Result<()> + Send>;
 
 /// A set of logical channels with a shared forwarding worker. Keep the
 /// set alive on every rank, including ranks that only forward. Call
@@ -59,6 +62,42 @@ impl ConfigSetBuilder {
         self,
         backend: &mut B,
         cx: &SetupContext,
+    ) -> Result<RoutedChannels<B::Link>>
+    where
+        B::Link: 'static,
+    {
+        self.connect_routed_inner(backend, cx, None)
+    }
+
+    /// Like [`connect_routed`](Self::connect_routed), with local thread setup.
+    ///
+    /// The initializer runs once on this rank's forwarding thread, before
+    /// it polls or any rank can finish connecting. Other ranks can use
+    /// different initializers or the default. An error fails setup for
+    /// the entire set. Keep the initializer short and nonblocking. Like a
+    /// backend call, it cannot be interrupted by the setup deadline.
+    ///
+    /// Use this to apply your scheduler's placement policy. On Linux,
+    /// `move || jaccl_rs::affinity::pin_current(cpu)` pins just the router.
+    /// No application thread or per-edge driver changes affinity.
+    pub fn connect_routed_with_init<B: Backend>(
+        self,
+        backend: &mut B,
+        cx: &SetupContext,
+        init: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> Result<RoutedChannels<B::Link>>
+    where
+        B::Link: 'static,
+    {
+        self.connect_routed_inner(backend, cx, Some(Box::new(init)))
+    }
+
+    /// Keep a single copy of setup per backend regardless of the initializer.
+    fn connect_routed_inner<B: Backend>(
+        self,
+        backend: &mut B,
+        cx: &SetupContext,
+        init: Option<Initializer>,
     ) -> Result<RoutedChannels<B::Link>>
     where
         B::Link: 'static,
@@ -125,11 +164,25 @@ impl ConfigSetBuilder {
         let channels = links.into_channels();
         let worker = Worker::new(rank, plan, peers, edges.into_channels(), &channels);
         let stop = Arc::new(AtomicBool::new(false));
+        let (startup, ready) = init
+            .map(|init| {
+                let (started, ready) = mpsc::sync_channel(1);
+                ((init, started), ready)
+            })
+            .unzip();
         let handle = {
             let stop = Arc::clone(&stop);
             let domain = domain.clone();
-            thread_builder("jaccl-rs-router")?.spawn(move || worker.run(&domain, &stop))?
+            thread_builder("jaccl-rs-router")?.spawn(move || worker.run(&domain, &stop, startup))?
         };
+        // A failed rank never publishes ready. Dropping its store wakes
+        // peers waiting for it, including relay-only ranks.
+        if ready.is_some_and(|rx| rx.recv().is_err()) {
+            return Err(match handle.join() {
+                Ok(Err(error)) => error,
+                _ => Error::Transfer("router initializer panicked".into()),
+            });
+        }
         let set = RoutedChannels {
             channels,
             domain,

@@ -13,6 +13,8 @@ use std::env;
 use std::time::{Duration, Instant};
 
 use jaccl_rs::{Channel, ChannelOptions, ChannelSet, Config, Link, SetupContext, ZeroCopy};
+#[cfg(target_os = "linux")]
+use jaccl_rs::{Error, affinity};
 
 /// Bound both endpoint work and the time a relay spends waiting for it.
 const LIMIT: Duration = Duration::from_secs(30);
@@ -125,6 +127,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             builder = builder.peer(peer, options);
         }
         let cx = SetupContext::new(Some(Instant::now() + LIMIT), None);
+        #[cfg(target_os = "linux")]
+        let set = if let Some(value) = env::var_os("JACCL_ROUTER_CPU") {
+            builder.connect_routed_with_init(&mut backend, &cx, move || {
+                let cpu = value.to_str().and_then(|s| s.parse().ok()).ok_or_else(|| {
+                    Error::Config("expected a logical CPU ID in JACCL_ROUTER_CPU".into())
+                })?;
+                affinity::pin_current(cpu)
+            })?
+        } else {
+            builder.connect_routed(&mut backend, &cx)?
+        };
+        #[cfg(not(target_os = "linux"))]
         let set = builder.connect_routed(&mut backend, &cx)?;
         if let Some(channel) = set.channel(peer) {
             exchange(channel, rank, len)?;

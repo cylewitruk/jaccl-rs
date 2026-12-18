@@ -50,6 +50,8 @@
 //! runs each extra wire on a thread the group keeps for its lifetime, as
 //! JACCL's thread pool does.
 
+#[cfg(target_os = "linux")]
+pub mod affinity;
 mod cancel;
 pub mod channel;
 mod config;

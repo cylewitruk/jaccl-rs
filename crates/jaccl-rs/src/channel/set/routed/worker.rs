@@ -3,9 +3,10 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, PoisonError, mpsc};
 use std::{hint, thread};
 
+use super::Initializer;
 use super::endpoint::{Endpoint, RoutedLink, SendBuffer};
 use crate::channel::Shared;
 use crate::routed::Plan;
@@ -141,8 +142,18 @@ impl<L: Link> Worker<L> {
     }
 
     /// Drive local work and relay traffic until all logical channels are drained.
-    pub fn run(mut self, domain: &FailureDomain, stop: &AtomicBool) -> Result<Vec<Channel<L>>> {
+    pub fn run(
+        mut self,
+        domain: &FailureDomain,
+        stop: &AtomicBool,
+        startup: Option<(Initializer, mpsc::SyncSender<()>)>,
+    ) -> Result<Vec<Channel<L>>> {
         let _guard = AbortOnPanic(domain);
+        if let Some((init, started)) = startup {
+            init().inspect_err(|error| domain.abort(&error.to_string()))?;
+            // The caller holds the receiver until this notification or our exit.
+            let _ = started.send(());
+        }
 
         while !stop.load(Ordering::Acquire) {
             if let Err(error) = self.step() {
