@@ -41,10 +41,13 @@ impl Driver {
     }
 }
 
-/// A borrowed device address and stream, with one owned pinned staging
-/// allocation. No GPU address is ever converted to a host reference.
-/// Construct once and reuse on the CUDA context thread. This is a staged
-/// transfer, with no requirement for `PCIe` peer access.
+/// Experimental CUDA adapter for a borrowed device address and stream.
+///
+/// Construct once and reuse on the CUDA context thread. Transfers use
+/// pinned host memory and require no `PCIe` peer access. The adapter
+/// never converts a GPU address to a host reference.
+///
+/// Tests use a CPU stand-in for the CUDA driver. GPU validation is pending.
 pub struct CudaBuffer {
     driver: &'static Driver,
     device: u64,

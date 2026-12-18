@@ -41,6 +41,11 @@ It must quiesce in-flight descriptors before detaching, including on link
 loss. Both directions need explicit [CUDA ordering](https://docs.nvidia.com/cuda/gpudirect-rdma/index.html#synchronization-and-memory-ordering).
 Never pass a device pointer to a host registration function.
 
+### Experimental CUDA adapter
+
+Tests exercise the transfer protocol with a CPU stand-in for the CUDA
+driver. GPU validation is still pending.
+
 On Linux, wrap live allocations with `CudaBuffer::from_raw` on their
 context thread. Use `Group::all_gather_memory`, `Channel::fill_region`
 and `Lease::copy_to`. The caller retains the device allocation and
@@ -48,9 +53,8 @@ stream. Each wrapper owns up to 1 MiB of page-locked scratch.
 Downloads fence before host access. Gather uploads can overlap network
 work. Two private chunks share one fence before reuse or return.
 A failed fence quarantines the wrapper and leaks its scratch because
-completion is unknown. The borrowed
-transport slot is never the target of an outstanding CUDA operation.
-The CPU driver double tests the protocol. Real GPU validation remains open.
+completion is unknown. Outstanding CUDA operations never target the
+borrowed transport slot.
 
 ## Choosing a path
 

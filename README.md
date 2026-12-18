@@ -68,7 +68,9 @@ fn main() -> jaccl_rs::Result<()> {
   memory and lease received payloads in place, including in
   [shared Metal buffers](docs/registered-regions.md#shared-metal-buffers).
 - **[Device memory and direct transport](docs/device-memory.md)** support
-  mapped Linux slots, streaming gather callbacks and a staged CUDA adapter.
+  mapped Linux slots and streaming gather callbacks. On Linux, the
+  experimental CUDA adapter stages transfers through pinned host memory.
+  Tests use a CPU stand-in for the CUDA driver. GPU validation is pending.
 - **Timeouts and cancellation** let you bound setup and transfer times and
   cancel transfers from another thread. An optional abort channel propagates
   peer failures when every rank enables it.
@@ -112,6 +114,12 @@ counts both messages.
 - [Zero-copy channels and shared Metal buffers](docs/registered-regions.md)
 - [Benchmarking and native MLX comparisons](docs/benchmarking.md)
 - [Releasing both crates](docs/releasing.md)
+
+## Upgrading custom providers from 0.3 to 0.4
+
+If you implement `Link`, add `fn frozen_bytes(buf: &Self::Frozen) -> &[u8]`.
+Return a read-only view of the entire frozen buffer, even while a send is
+in flight. The built-in providers already implement this method.
 
 ## Building
 

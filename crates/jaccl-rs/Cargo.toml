@@ -49,7 +49,7 @@ name = "metal"
 test = true
 
 [package.metadata.docs.rs]
-targets = ["aarch64-apple-darwin"]
+targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
 
 [lints]
 workspace = true
