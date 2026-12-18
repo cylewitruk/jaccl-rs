@@ -8,11 +8,44 @@ to `main` one at a time. Each run checks for a merged release PR first. Only
 when that check succeeds without publishing does [release-plz](../release-plz.toml)
 look for changes and open or update a draft PR labelled `release`.
 
+## Writing upgrade instructions
+
+Add either section to the description of the PR that changes the API.
+Use these exact headings at the top level. Omit empty sections. The next
+H1 or H2 ends the section.
+
+```markdown
+## Breaking changes
+
+Custom transports must implement `Link::frozen_bytes`.
+
+## Upgrade notes
+
+Return a read-only view of the entire frozen buffer during sends.
+
+## Verification
+
+This stays on the PR.
+```
+
+Keep using Conventional Commit titles, including `!` for breaking changes.
+The sections add prose only. A `docs:` follow-up with notes also appears
+under Documentation if it affects a released package.
+
+The draft job uses [release-plz-pr-notes](https://github.com/cylewitruk/release-plz-pr-notes)
+to capture sections from merged PRs since the last version tag. It saves
+`notes.json` in the run's `release-notes` artifact. Retries reuse it while
+available. A new push takes a fresh snapshot, so edits to merged PRs can
+change the next draft. Review the generated diff before merging.
+
+## Reviewing the draft
+
 1. Review the proposed version and API compatibility for each crate. Check
    public traits and the C header separately. `cargo-semver-checks` can miss
    changes that affect downstream implementations or C callers.
-2. Review the shared `CHANGELOG.md` diff for both crates. Long entries may
-   be omitted from the PR description. Let release-plz generate the entry.
+2. Review the shared `CHANGELOG.md` diff for both crates. If the entry is
+   too long, the PR description may omit the entire changelog. Check that
+   the draft job verified the notes against the generated diff.
    Correct the release configuration on `main` if needed.
 3. To override the shared version, run `release-plz set-version X.Y.Z` at
    the workspace root on the release PR branch. Verify the workspace's

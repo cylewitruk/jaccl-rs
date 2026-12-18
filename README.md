@@ -3,8 +3,9 @@
 Rust implementation of MLX's JACCL collective communication library for
 Apple silicon and Linux over Thunderbolt RDMA. The Mac uses
 [librdma-rs](https://github.com/cylewitruk/librdma-rs) and Linux uses the
-[experimental UC service](docs/linux.md). Standard collectives are
-wire-compatible with MLX 0.32.5. Streaming gather requires jaccl-rs peers.
+[experimental UC driver](https://github.com/cylewitruk/linux-thunderbolt-rdma/tree/726369b51582ef615c213479f34f714142706536).
+Standard collectives are wire-compatible with MLX 0.32.5.
+Streaming gather requires jaccl-rs peers.
 
 > **Unofficial.** This project is independent of Apple and the MLX project.
 
@@ -22,11 +23,8 @@ wire-compatible with MLX 0.32.5. Streaming gather requires jaccl-rs peers.
 
 ## Quick start
 
-For a group with Linux peers, follow the [Linux setup guide](docs/linux.md)
-and build all ranks from the same checkout. Releases through 0.3.1
-support macOS only.
-
-For macOS groups using the published crate, run
+Use the same jaccl-rs version on every rank. Groups with Linux peers
+require 0.4.0 or later and the [Linux driver setup](docs/linux.md).
 
 ```bash
 cargo add jaccl-rs
@@ -115,11 +113,15 @@ counts both messages.
 - [Benchmarking and native MLX comparisons](docs/benchmarking.md)
 - [Releasing both crates](docs/releasing.md)
 
-## Upgrading custom providers from 0.3 to 0.4
+## Upgrading from 0.3 to 0.4
 
 If you implement `Link`, add `fn frozen_bytes(buf: &Self::Frozen) -> &[u8]`.
 Return a read-only view of the entire frozen buffer, even while a send is
 in flight. The built-in providers already implement this method.
+
+On Linux, `RdmaLink` no longer implements `UnwindSafe` or `RefUnwindSafe`.
+With the `fake` feature, `fake::FakeBuf` is now a type alias at the same
+import path.
 
 ## Building
 
