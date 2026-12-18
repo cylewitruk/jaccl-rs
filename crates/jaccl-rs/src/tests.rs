@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 
-use crate::Result as TransportResult;
 use crate::config::Config;
 use crate::element::{Bool, Element, ReduceOp};
 use crate::error::Error;
@@ -17,6 +16,7 @@ use crate::group::Group;
 use crate::link::{Backend, Link as _, Pool};
 use crate::side_channel::{self, AllGather, SideChannel, TcpAllGather};
 use crate::wire::SizeClasses;
+use crate::{Gather, Result as TransportResult};
 
 #[derive(Clone, Copy, Debug)]
 struct Topology {
@@ -121,6 +121,94 @@ fn values(rank: usize, len: usize) -> Vec<i64> {
     (0..len)
         .map(|i| i64::try_from((i * 7919 + rank * 104_729) % 1_000_003).unwrap() - 500_000)
         .collect()
+}
+
+/// Opaque application consumer that holds its first slot while peers progress.
+struct Skew {
+    rank: usize,
+    seen: Vec<usize>,
+    fail: bool,
+}
+
+impl Gather for Skew {
+    fn produce(&mut self, offset: usize, slot: &mut [u8]) -> TransportResult<()> {
+        if self.fail {
+            return Err(Error::InvalidArgument("producer failed".into()));
+        }
+        slot.fill((self.rank + offset / 4096).to_le_bytes()[0]);
+        Ok(())
+    }
+
+    fn consume(&mut self, rank: usize, offset: usize, bytes: &[u8]) -> TransportResult<()> {
+        if self.rank == 1 && rank == 0 && offset == 0 {
+            thread::sleep(Duration::from_millis(3));
+        }
+        assert_eq!(offset, self.seen[rank]);
+        assert!(
+            bytes
+                .iter()
+                .all(|&b| b == (rank + offset / 4096).to_le_bytes()[0])
+        );
+        self.seen[rank] += bytes.len();
+        Ok(())
+    }
+}
+
+/// Wrap credit slots repeatedly and reject further calls after a producer failure.
+#[test]
+fn streaming_skew_and_failure() {
+    for mut topology in [ring(4, 1), mesh(3, 1)] {
+        topology.classes = SizeClasses::FrameOnly;
+        topology.run(move |rank, group| {
+            group.set_timeout(Some(Duration::from_secs(5)));
+            let mut io = Skew {
+                rank,
+                seen: vec![0; group.size()],
+                fail: false,
+            };
+            for len in [0, 4096 * 15 + 1, 1, 4096] {
+                io.seen.fill(0);
+                group.all_gather_with(len, &mut io).unwrap();
+                assert_eq!(io.seen, vec![len; group.size()]);
+            }
+            std::assert_matches!(
+                group.all_gather_with(usize::MAX, &mut io),
+                Err(Error::InvalidArgument(_))
+            );
+            group.check().unwrap();
+            io.fail = true;
+            std::assert_matches!(group.all_gather_with(1, &mut io), Err(Error::Transfer(_)));
+            assert!(group.check().is_err());
+        });
+    }
+}
+
+/// Slow rank, multiple wraps and a partial final slot followed by an
+/// ordinary collective on the same connections.
+#[test]
+fn streaming_gather() {
+    for topology in [mesh(2, 1), mesh(4, 2), ring(2, 1), ring(5, 2)] {
+        topology.run(move |rank, group| {
+            let len = 3 * 524_288 + 11;
+            let mut input = pattern(rank, len);
+            let mut output = vec![0; len * group.size()];
+            assert!(
+                group
+                    .all_gather_memory(&mut input[..], &mut output[..len])
+                    .is_err()
+            );
+            if rank == 1 {
+                thread::sleep(Duration::from_millis(2));
+            }
+            group
+                .all_gather_memory(&mut input[..], &mut output[..])
+                .unwrap();
+            for (peer, bytes) in output.chunks_exact(len).enumerate() {
+                assert_eq!(bytes, pattern(peer, len));
+            }
+            group.barrier().unwrap();
+        });
+    }
 }
 
 fn check_all_gather(topology: Topology, len: usize) {

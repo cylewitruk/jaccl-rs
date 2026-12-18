@@ -16,6 +16,9 @@ ranges until completion. Only a CPU-accessible range provides a Rust slice.
 - Linux maps RX before activation, submits explicit receives and recycles
   only completed slots. TX slots stay frozen until every reader finishes.
   Check direct eligibility per link.
+- Collective pools keep the existing JACCL wire schedule and reduction order.
+  Applications can produce and consume chunks directly in the registered
+  slots with a separate streaming gather. The ring still needs forwarding.
 
 ## Discrete GPUs
 
@@ -36,11 +39,76 @@ loss. Both directions need explicit [CUDA ordering](https://docs.nvidia.com/cuda
 Never pass a device pointer to a host registration function.
 
 On Linux, wrap live allocations with `CudaBuffer::from_raw` on their
-context thread. Use `Channel::fill_region`
+context thread. Use `Group::all_gather_memory`, `Channel::fill_region`
 and `Lease::copy_to`. The caller retains the device allocation and
 stream. Each wrapper owns up to 1 MiB of page-locked scratch.
-Downloads fence before host access. Two private chunks share one fence before reuse or return.
+Downloads fence before host access. Gather uploads can overlap network
+work. Two private chunks share one fence before reuse or return.
 A failed fence quarantines the wrapper and leaks its scratch because
 completion is unknown. The borrowed
 transport slot is never the target of an outstanding CUDA operation.
 The CPU driver double tests the protocol. Real GPU validation remains open.
+
+## Choosing a path
+
+| API | Application access | Transport work |
+| ---- | ---- | ---- |
+| Standard collectives | Host slices | Stage input and output, optionally in mapped slots |
+| `all_gather_with` | Produce and consume inside slots | One wire, ring forwarding copies to the outgoing link |
+| `all_gather_memory` | `Source` and `Sink` | Same streaming protocol, adapter moves the bytes |
+| `allocate_region`, `submit_region`, `wait_lease` | Reusable host ranges | Direct when eligible and within one peer slot |
+
+On Linux, select `RdmaBackend::with_mapped_buffers(true)` before opening
+links. Use `Channel::connect_zero_copy` or `ChannelBuilder::zero_copy`
+for receive leases. Allocate
+the TX arena once. Check `Channel::direct_send` for its registration and
+`region_bytes` for the requested payload. Reclaim before reuse, including
+when a post returns a region error. Drop a lease only after the consumer
+has finished reading. The producer and consumer of a streaming gather
+run on the calling thread. All ranks must choose the same protocol and
+byte count. Mismatches may silently desynchronize later collectives.
+Use bounded timeouts and the abort channel for peer failures.
+
+## Allocation and scheduling
+
+1. Permit TX mapping before INIT in the driver. Carve each direction's
+   arena in slot order before INIT. One pipeline uses 2 × 255 frames per
+   link with all size classes. Mesh needs two pipelines (1,020 frames),
+   ring one. Both the kernel and provider limit an arena to 1,023 frames
+   on the target. An explicit mapped request fails setup if it cannot fit.
+   Ordinary mode stays available. Never mix mapped and ordinary RX slots.
+2. Keep can_post separate from direct-send eligibility. Mesh fanout freezes
+   one slot for all peers. Its owning link uses direct DMA, other Linux
+   links can post that slot by write. Per-peer scatter and all RX slots
+   are local to their links. No cross-controller address assumptions.
+3. Streaming gather is a jaccl-rs operation on one wire. Every rank opts in.
+   It consumes slots synchronously with rank and offset before reuse, and
+   forwards via a local TX slot on a ring. Errors after entry abort the
+   group. Existing MLX-compatible collectives retain their scheduling.
+4. Only host-visible transport buffers implement the link buffer contract.
+   Device inputs and outputs use Source and Sink with a synchronous borrow,
+   on the calling thread. No asynchronous user of a slot may survive its
+   callback. Async CUDA operations use separate owned pinned scratch and
+   finish before host access. Deadlines cannot preempt callbacks. Device
+   adapters cover registered messages and single-wire streaming gather.
+   Reductions stay on the host.
+   Compare ordinary and mapped CPU timings before changing defaults.
+### Posting and credit
+
+- Mesh preposts two receives per source. Send one chunk per peer, then
+  drain every completion before advancing. Repost the next lookahead
+  before sending the next chunk. A peer can get at most one chunk ahead.
+- Ring forwards right. After posting a data receive, send a one-frame
+  credit left. Use two data and two credit slots, with the reverse
+  direction's two existing 4 KiB receive slots for credits. Refill
+  credit receives before data sends. This trades bidirectional bandwidth
+  for bounded skew and in-place application access. Wait for the credit from the right before
+  sending data.
+  Prepost the following credit receive before releasing this send, so
+  the receiver can acknowledge once it consumes the slot. The initial
+  control frame uses the same UC startup semantics as a regular group.
+- Collective and channel links are distinct. Only collective links map
+  both pools during setup. In channels, Linux staging uses ordinary TX
+  writes. One library-owned arena can use the entire TX mapping after
+  setup, independently of staging storage. Split it into disjoint regions
+  for concurrent sends. Oversize or duplicate mappings return an error.

@@ -39,6 +39,28 @@ fn guarded(failure: &Failure, run: impl FnOnce() -> Result<()>) -> Outcome {
         .inspect_err(|_| failure.abort("a wire's thread panicked"))
 }
 
+/// Validate before posting. Once the protocol starts even a callback's
+/// argument error leaves the group unusable.
+pub fn stream(
+    failure: &Failure,
+    bytes: usize,
+    size: usize,
+    run: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    bytes
+        .checked_mul(size)
+        .ok_or_else(|| Error::InvalidArgument("gather size overflow".into()))?;
+    single(failure, || {
+        run().map_err(|error| {
+            let error = match error {
+                Error::Transfer(_) | Error::Aborted(_) | Error::TimedOut(_) => error,
+                _ => Error::Transfer(error.to_string()),
+            };
+            failure.record(error)
+        })
+    })
+}
+
 /// Dispatch directly on the first wire without constructing a job list.
 pub fn single(failure: &Failure, run: impl FnOnce() -> Result<()>) -> Result<()> {
     failure.check()?;

@@ -370,6 +370,10 @@ impl Link for FakeLink {
         buf.domain().contains(&self.qpn)
     }
 
+    fn frozen_bytes(buf: &Self::Frozen) -> &[u8] {
+        &buf[..]
+    }
+
     fn freeze(buf: FakeBuf) -> Arc<FakeBuf> {
         Arc::new(buf)
     }

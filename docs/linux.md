@@ -90,6 +90,12 @@ for two segmented messages. Reassembly, exhausted lease budgets and
 multi-peer fanout can still copy. For mapped collective pools use the
 development driver supporting TX mapping before connection.
 
+```rust
+let mut backend = RdmaBackend::new()?.with_mapped_buffers(true);
+let mut group = Group::connect(&mut backend, &config, SizeClasses::detect())?;
+group.all_gather_with(bytes_per_rank, &mut callbacks)?;
+```
+
 Set `JACCL_MAPPED=1` on Linux to enable mapping in the `bench` example.
 See [registration sizing](registered-regions.md#sizing-the-slots).
 

@@ -13,6 +13,7 @@ use bytemuck::Pod;
 use crate::cancel::Failure;
 use crate::element::Element;
 use crate::error::{Error, Result};
+use crate::memory::Gather;
 use crate::wire::{
     BUFFER_SIZES, Destination, FRAME_SIZE, MAX_POSTED_FRAMES, NUM_BUFFERS, SizeClasses, WorkId,
     WorkKind,
@@ -103,6 +104,8 @@ pub trait Link: Send + Sized {
     /// Whether `buf` can be posted on this link: it is registered with the
     /// link's protection domain.
     fn can_post(&self, buf: &Self::Buf) -> bool;
+    /// Read the immutable payload while the link also holds a send reference.
+    fn frozen_bytes(buf: &Self::Frozen) -> &[u8];
     /// Makes `buf` shareable for sending.
     fn freeze(buf: Self::Buf) -> Self::Frozen;
     /// Recovers the buffer once no send holds it.
@@ -405,6 +408,14 @@ impl<L: Link> Pool<L> {
         }
     }
 
+    /// Only shared sends retain an immutable view during DMA.
+    pub fn sending(&self, id: usize) -> Result<&[u8]> {
+        match &self.slots[id] {
+            Slot::Sent { buf, .. } => Ok(L::frozen_bytes(buf)),
+            _ => Err(Self::busy(id)),
+        }
+    }
+
     /// Buffer `id`'s bytes, for staging. Fails while a send or receive of
     /// it is outstanding.
     fn bytes_mut(&mut self, id: usize) -> Result<&mut [u8]> {
@@ -427,6 +438,42 @@ impl<L: Link> Pool<L> {
 
     fn tag(id: usize, work: WorkId) -> u64 {
         (id as u64) << 32 | u64::from(work.encode())
+    }
+
+    /// Fill a transport slot directly, clearing any previous longer payload.
+    pub fn produce(
+        &mut self,
+        id: usize,
+        offset: usize,
+        len: usize,
+        io: &mut impl Gather,
+    ) -> Result<()> {
+        let dirty = self.dirty[id];
+        let bytes = self.bytes_mut(id)?;
+        io.produce(offset, &mut bytes[..len])?;
+        if dirty > len {
+            bytes[len..dirty].fill(0);
+        }
+        self.dirty[id] = len;
+        Ok(())
+    }
+
+    /// Forward between different connections' registered ranges.
+    pub fn forward(&mut self, from: usize, to: usize, len: usize) -> Result<()> {
+        self.thaw(to)?;
+        let [Slot::Idle(src), Slot::Idle(dst)] = self
+            .slots
+            .get_disjoint_mut([from, to])
+            .map_err(|_| Self::busy(to))?
+        else {
+            return Err(Self::busy(to));
+        };
+        dst[..len].copy_from_slice(&src[..len]);
+        if self.dirty[to] > len {
+            dst[len..self.dirty[to]].fill(0);
+        }
+        self.dirty[to] = len;
+        Ok(())
     }
 
     /// Copies `src` to the start of buffer `id`, in the representation

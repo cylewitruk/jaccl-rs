@@ -96,7 +96,7 @@ pub use crate::element::{Bool, Dtype, Element, ReduceOp};
 pub use crate::error::{Error, Result};
 pub use crate::group::{Group, init, init_with, is_available};
 pub use crate::link::{Backend, Link};
-pub use crate::memory::{Sink, Source};
+pub use crate::memory::{Gather, Sink, Source};
 pub use crate::mesh::MeshGroup;
 pub use crate::rdma::{RdmaBackend, RdmaLink};
 pub use crate::ring::RingGroup;

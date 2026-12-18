@@ -84,6 +84,47 @@ impl Sink for [u8] {
     }
 }
 
+/// Access a registered slot directly. The producer fills only the logical
+/// bytes. The consumer sees each source rank's bytes at its rank-local
+/// offset. Calls on one rank are serialized, without a global rank order.
+pub trait Gather {
+    /// Produce the next chunk before the link takes ownership.
+    fn produce(&mut self, offset: usize, slot: &mut [u8]) -> Result<()>;
+
+    /// Consume a completed chunk before the slot is recycled.
+    fn consume(&mut self, rank: usize, offset: usize, slot: &[u8]) -> Result<()>;
+
+    /// Drain private work before returning from an entered gather.
+    fn finish(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Bind an opaque source and destination for a rank-major gather.
+pub struct Transfer<'a, S: ?Sized, D: ?Sized> {
+    /// Local input.
+    pub source: &'a mut S,
+    /// Output in rank order.
+    pub destination: &'a mut D,
+    /// Number of bytes per rank, fixed for this call.
+    pub stride: usize,
+}
+
+impl<S: Source + ?Sized, D: Sink + ?Sized> Gather for Transfer<'_, S, D> {
+    fn produce(&mut self, offset: usize, slot: &mut [u8]) -> Result<()> {
+        self.source.read_into(offset, slot)
+    }
+
+    fn consume(&mut self, rank: usize, offset: usize, slot: &[u8]) -> Result<()> {
+        self.destination
+            .enqueue_from(rank * self.stride + offset, slot)
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        self.destination.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,6 +11,7 @@ use crate::config::Config;
 use crate::element::{Element, ReduceOp};
 use crate::error::{Error, Result, during_setup};
 use crate::link::{Backend, Link};
+use crate::memory::{Gather, Sink, Source, Transfer};
 use crate::mesh::MeshGroup;
 use crate::rdma::{RdmaBackend, RdmaLink};
 use crate::ring::RingGroup;
@@ -344,6 +345,37 @@ impl<L: Link> Group<L> {
     /// Reduces `data` in place with the same ordering as [`all_reduce`](Self::all_reduce).
     pub fn all_reduce_in_place<T: Element>(&mut self, op: ReduceOp, data: &mut [T]) -> Result<()> {
         self.run(|topology| delegate!(topology, group => group.all_reduce_in_place(op, data)))
+    }
+
+    /// Produce and consume transport slots directly on the first wire.
+    /// All ranks must call this protocol with the same byte count. Returning
+    /// an error from a callback terminates the group. Timeouts cannot
+    /// preempt a callback.
+    pub fn all_gather_with(&mut self, bytes: usize, io: &mut impl Gather) -> Result<()> {
+        self.run(|topology| delegate!(topology, group => group.all_gather_with(bytes, io)))
+    }
+
+    /// Stream a source into a rank-major destination, including opaque
+    /// device allocations. Uses the same protocol as [`Self::all_gather_with`].
+    pub fn all_gather_memory<S: Source + ?Sized, D: Sink + ?Sized>(
+        &mut self,
+        source: &mut S,
+        destination: &mut D,
+    ) -> Result<()> {
+        let stride = source.byte_len();
+        if stride > destination.capacity_bytes() / self.size() {
+            return Err(Error::InvalidArgument(
+                "gather destination too small".into(),
+            ));
+        }
+        self.all_gather_with(
+            stride,
+            &mut Transfer {
+                source,
+                destination,
+                stride,
+            },
+        )
     }
 
     /// Gathers every rank's `input` into `output`, rank `r`'s at

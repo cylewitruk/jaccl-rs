@@ -541,6 +541,10 @@ impl Link for RdmaLink {
         true
     }
 
+    fn frozen_bytes(buf: &Self::Frozen) -> &[u8] {
+        &buf[..]
+    }
+
     fn freeze(buf: Self::Buf) -> Self::Frozen {
         Arc::new(buf)
     }
