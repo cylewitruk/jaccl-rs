@@ -1,6 +1,7 @@
 //! Forming a group from a [`Config`] and running collectives on it.
 
 use core::fmt;
+use core::mem::MaybeUninit;
 use std::io;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::cancel::{AbortHandle, CancelToken, Cancellable as _, Failure, SetupContext};
 use crate::config::Config;
+use crate::data::check_len;
 use crate::element::{Element, ReduceOp};
 use crate::error::{Error, Result, during_setup};
 use crate::link::{Backend, Link};
@@ -422,6 +424,31 @@ impl<L: Link> Group<L> {
         self.run(|topology| delegate!(topology, group => group.all_gather(input, output)))
     }
 
+    /// Like [`Self::all_gather`], accepting uninitialized storage. Only
+    /// success guarantees that every output byte has been initialized.
+    pub fn all_gather_uninit(
+        &mut self,
+        input: &[u8],
+        output: &mut [MaybeUninit<u8>],
+    ) -> Result<()> {
+        self.run(|topology| match topology {
+            Topology::Mesh(group) => group.gather_into(input, output),
+            Topology::Routed(group) => group.all_gather(input, output),
+            Topology::Ring(group) => {
+                let expected = input
+                    .len()
+                    .checked_mul(group.size())
+                    .ok_or_else(|| Error::InvalidArgument("gather size overflow".into()))?;
+                check_len(output.len(), expected)?;
+
+                // Ring forwards received pieces out of the destination.
+                output.fill(MaybeUninit::new(0));
+                // SAFETY: the fill initialized every byte before the borrow.
+                group.all_gather(input, unsafe { output.assume_init_mut() })
+            }
+        })
+    }
+
     /// Reduce-scatter with a sum: `input` holds `size` chunks of
     /// `output.len()` elements; rank `r` receives the sum of every rank's
     /// chunk `r`.
@@ -446,7 +473,13 @@ impl<L: Link> Group<L> {
     /// Receives `out.len()` bytes from rank `src` (a neighbour, in a ring).
     /// Routed intermediates call [`forward`](Self::forward).
     pub fn recv(&mut self, out: &mut [u8], src: usize) -> Result<()> {
-        self.run(|topology| delegate!(topology, group => group.recv(out, src)))
+        self.run(|topology| delegate!(topology, group => group.recv_into(out, src)))
+    }
+
+    /// Like [`Self::recv`], accepting uninitialized storage. On failure
+    /// the destination may be only partially initialized.
+    pub fn recv_uninit(&mut self, out: &mut [MaybeUninit<u8>], src: usize) -> Result<()> {
+        self.run(|topology| delegate!(topology, group => group.recv_into(out, src)))
     }
 
     /// Waits for every rank.

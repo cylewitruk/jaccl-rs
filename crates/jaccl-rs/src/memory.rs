@@ -6,6 +6,8 @@
 //! wait for the producer before reading, and finish using the borrowed slot
 //! before returning, even on error.
 
+use core::mem::MaybeUninit;
+
 use crate::{Error, Result};
 
 /// Read a logical byte range into an exclusive transport slot.
@@ -80,6 +82,22 @@ impl Sink for [u8] {
             .and_then(|tail| tail.get_mut(..src.len()))
             .ok_or_else(range_error)?;
         bytes.copy_from_slice(src);
+        Ok(())
+    }
+}
+
+/// Only successfully written ranges are initialized. Spare capacity is untouched.
+impl Sink for [MaybeUninit<u8>] {
+    fn capacity_bytes(&self) -> usize {
+        self.len()
+    }
+
+    fn write_from(&mut self, offset: usize, src: &[u8]) -> Result<()> {
+        let bytes = self
+            .get_mut(offset..)
+            .and_then(|tail| tail.get_mut(..src.len()))
+            .ok_or_else(range_error)?;
+        bytes.write_copy_of_slice(src);
         Ok(())
     }
 }

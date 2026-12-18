@@ -1,6 +1,5 @@
 //! ABI checks on fake groups and an opt-in two-host benchmark.
 
-use std::cell::Cell;
 use std::ffi::CStr;
 use std::mem::MaybeUninit;
 use std::net::TcpListener;
@@ -9,18 +8,14 @@ use std::thread;
 use std::time::Duration;
 
 use jaccl_rs::fake::{Fabric, FakeLink, local_all_gathers};
+use jaccl_rs::wire::FRAME_SIZE;
 use jaccl_rs::{SideChannel, SizeClasses};
 
 use super::*;
 
 const DEVICES: &CStr = c"[[null, \"rdma_en0\"], [\"rdma_en0\", null]]";
 
-thread_local! {
-    /// Only the hardware benchmark enables timing on its calling thread.
-    pub static INIT_TIME: Cell<Option<Duration>> = const { Cell::new(None) };
-}
-
-/// Measure the output initialization inside each complete C ABI call.
+/// Measure complete C ABI calls, including any destination initialization.
 #[test]
 #[ignore = "requires two RDMA hosts"]
 fn output_initialization() {
@@ -34,7 +29,7 @@ fn output_initialization() {
     let mut group = Handle::new(jaccl_rs::init(&config).unwrap()).unwrap();
     let rank = group.rank;
 
-    println!("rank,operation,output_bytes,trial,init_ns,call_ns,init_percent");
+    println!("rank,operation,output_bytes,trial,call_ns");
     for len in [64 * 1024, 4 * 1024 * 1024, 32 * 1024 * 1024] {
         // Compare equal output sizes. Each rank receives in turn.
         for receiver in [None, Some(0), Some(1)] {
@@ -58,8 +53,6 @@ fn output_initialization() {
                 }
 
                 let dst = output.as_mut_ptr().cast();
-                // A missing measurement must fail the interval check.
-                INIT_TIME.set(Some(Duration::MAX));
                 let start = Instant::now();
                 // SAFETY: input and output are disjoint, live and sized for
                 // this operation. Only the call accesses output.
@@ -71,34 +64,27 @@ fn output_initialization() {
                     }
                 };
                 let elapsed = start.elapsed();
-                let init = INIT_TIME.take().unwrap();
                 assert_eq!(result, status::OK, "{}", last_error());
-                assert!(init <= elapsed);
                 for (i, chunk) in output.chunks_exact(n).enumerate() {
                     let from_zero = if gather { i == 0 } else { rank == 1 };
                     let expected = if from_zero { 0x55 } else { 0xaa };
                     assert!(chunk.iter().all(|&byte| byte == expected));
                 }
                 if trial >= WARMUP {
-                    samples.push((init, elapsed));
+                    samples.push(elapsed);
                 }
             }
 
             let op = if gather { "all_gather" } else { "recv" };
-            for (trial, (init, call)) in samples.into_iter().enumerate() {
-                let share = 100.0 * init.as_secs_f64() / call.as_secs_f64();
-                println!(
-                    "{rank},{op},{len},{trial},{},{},{share:.3}",
-                    init.as_nanos(),
-                    call.as_nanos()
-                );
+            for (trial, call) in samples.into_iter().enumerate() {
+                println!("{rank},{op},{len},{trial},{}", call.as_nanos());
             }
         }
     }
 }
 
 /// A two-rank mesh of fake handles, in rank order.
-fn pair() -> Vec<Arc<Handle<FakeLink>>> {
+fn pair(classes: SizeClasses) -> Vec<Arc<Handle<FakeLink>>> {
     let fabric = Arc::new(Fabric::default());
     let devices = Config::parse_devices(DEVICES.to_str().unwrap()).unwrap();
     let ranks: Vec<_> = local_all_gathers(2)
@@ -109,13 +95,7 @@ fn pair() -> Vec<Arc<Handle<FakeLink>>> {
             thread::spawn(move || {
                 let config = Config::new(rank, devices).unwrap();
                 let channel = SideChannel::new(2, gather);
-                let group = Group::new(
-                    &mut fabric.backend(),
-                    &config,
-                    channel,
-                    SizeClasses::Enabled,
-                )
-                .unwrap();
+                let group = Group::new(&mut fabric.backend(), &config, channel, classes).unwrap();
                 Arc::new(Handle::new(group).unwrap())
             })
         })
@@ -157,41 +137,56 @@ fn reports_the_abi_version() {
 
 #[test]
 fn all_gather_and_recv_initialize_c_output() {
-    let handles = pair();
+    let handles = pair(SizeClasses::FrameOnly);
     let threads: Vec<_> = handles
         .iter()
         .map(|handle| {
             let raw = Raw::of(handle);
             thread::spawn(move || {
                 let rank = u8::try_from(raw.recv_rank()).unwrap();
-                let input = [rank + 1; 4];
-                let mut output = MaybeUninit::<[u8; 8]>::uninit();
-                // SAFETY: a live handle and buffers of the given lengths.
-                let status = unsafe {
-                    all_gather(
-                        raw.0,
-                        input.as_ptr().cast(),
-                        4,
-                        output.as_mut_ptr().cast(),
-                        8,
-                        -1,
-                    )
-                };
-                assert_eq!(status, status::OK);
-                // SAFETY: the successful gather wrote both four-byte inputs.
-                assert_eq!(unsafe { output.assume_init() }, [1, 1, 1, 1, 2, 2, 2, 2]);
+                // Reuse both pipeline slots before a short final frame.
+                for len in [4, 3 * FRAME_SIZE + 7] {
+                    let input: Vec<_> = (0..len)
+                        .map(|i| rank + 1 + u8::try_from(i / FRAME_SIZE).unwrap())
+                        .collect();
+                    let mut output = vec![MaybeUninit::<u8>::uninit(); 2 * len];
 
-                if rank == 0 {
-                    // SAFETY: the handle and input stay live for the send.
-                    let sent = unsafe { send(raw.0, input.as_ptr().cast(), 4, 1, -1) };
-                    assert_eq!(sent, status::OK);
-                } else {
-                    let mut received = MaybeUninit::<[u8; 4]>::uninit();
-                    // SAFETY: the handle is live and four bytes are writable.
-                    let got = unsafe { recv(raw.0, received.as_mut_ptr().cast(), 4, 0, -1) };
-                    assert_eq!(got, status::OK);
-                    // SAFETY: the successful receive wrote all four bytes.
-                    assert_eq!(unsafe { received.assume_init() }, [1; 4]);
+                    // SAFETY: a live handle and disjoint buffers of the given lengths.
+                    let status = unsafe {
+                        all_gather(
+                            raw.0,
+                            input.as_ptr().cast(),
+                            len,
+                            output.as_mut_ptr().cast(),
+                            output.len(),
+                            -1,
+                        )
+                    };
+                    assert_eq!(status, status::OK);
+
+                    // SAFETY: a successful gather wrote both rank ranges.
+                    let bytes = unsafe { output.assume_init_ref() };
+                    for (peer, part) in bytes.chunks_exact(len).enumerate() {
+                        for (frame, chunk) in part.chunks(FRAME_SIZE).enumerate() {
+                            let expected = u8::try_from(peer + frame + 1).unwrap();
+                            assert!(chunk.iter().all(|&b| b == expected));
+                        }
+                    }
+
+                    if rank == 0 {
+                        // SAFETY: the handle and input stay live for the send.
+                        let sent = unsafe { send(raw.0, input.as_ptr().cast(), len, 1, -1) };
+                        assert_eq!(sent, status::OK);
+                    } else {
+                        let mut received = vec![MaybeUninit::<u8>::uninit(); len];
+                        // SAFETY: the handle is live and len bytes are writable.
+                        let got = unsafe { recv(raw.0, received.as_mut_ptr().cast(), len, 0, -1) };
+                        assert_eq!(got, status::OK);
+
+                        // SAFETY: a successful receive wrote the entire payload.
+                        let bytes = unsafe { received.assume_init_ref() };
+                        assert!(bytes.iter().zip(&input).all(|(&a, &b)| a + 1 == b));
+                    }
                 }
             })
         })
@@ -210,7 +205,7 @@ impl Raw {
 
 #[test]
 fn a_second_call_is_busy_and_an_abort_ends_the_first() {
-    let handles = pair();
+    let handles = pair(SizeClasses::Enabled);
     let raw = Raw::of(&handles[0]);
     let first = thread::spawn(move || raw.recv(64, 1, -1));
     thread::sleep(Duration::from_millis(50));
@@ -253,7 +248,7 @@ fn a_second_call_is_busy_and_an_abort_ends_the_first() {
 /// A zero deadline persists as the group's first failure.
 #[test]
 fn zero_timeout_barrier_stops_the_group() {
-    let handles = pair();
+    let handles = pair(SizeClasses::Enabled);
     let raw = Raw::of(&handles[0]);
     // SAFETY: the handles outlive both calls.
     unsafe {
@@ -264,7 +259,7 @@ fn zero_timeout_barrier_stops_the_group() {
 
 #[test]
 fn a_timeout_poisons_the_group() {
-    let handles = pair();
+    let handles = pair(SizeClasses::Enabled);
     let raw = Raw::of(&handles[0]);
     assert_eq!(raw.recv(64, 1, 100_000_000), status::TIMEOUT);
     // SAFETY: a live handle.
@@ -275,7 +270,7 @@ fn a_timeout_poisons_the_group() {
 
 #[test]
 fn a_panic_aborts_the_group() {
-    let handles = pair();
+    let handles = pair(SizeClasses::Enabled);
     let outcome = handles[0].call(
         None,
         |_| Ok(()),
@@ -295,7 +290,7 @@ fn a_panic_aborts_the_group() {
 
 #[test]
 fn rejects_invalid_arguments_without_poisoning() {
-    let handles = pair();
+    let handles = pair(SizeClasses::Enabled);
     let raw = Raw::of(&handles[0]).0;
     let input = [0_u8; 8];
     let mut storage = [0xaa_u8; 16];
@@ -345,7 +340,7 @@ fn rejects_invalid_arguments_without_poisoning() {
 
 #[test]
 fn an_abort_handle_may_outlive_its_group() {
-    let handles = pair();
+    let handles = pair(SizeClasses::Enabled);
     // SAFETY: a live handle.
     let abort = unsafe { abort_handle_new(Raw::of(&handles[0]).0) };
     drop(handles);
@@ -472,7 +467,7 @@ fn a_setup_step_reports_what_failed_in_it() {
 /// Exercise ownership transfer through the C ABI with a custom all-gather.
 #[test]
 fn close_consumes_both_handles() {
-    let ranks: Vec<_> = pair()
+    let ranks: Vec<_> = pair(SizeClasses::Enabled)
         .into_iter()
         .map(|rank| {
             thread::spawn(move || {
@@ -492,7 +487,7 @@ fn close_consumes_both_handles() {
 /// handle can be queried afterwards.
 #[test]
 fn close_consumes_a_timed_out_handle() {
-    let mut handles = pair();
+    let mut handles = pair(SizeClasses::Enabled);
     let first = handles.pop().unwrap();
     let handle = Arc::into_inner(first).unwrap();
     let abort = handle.abort.clone();

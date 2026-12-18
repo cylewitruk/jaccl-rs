@@ -1,5 +1,6 @@
 //! Collectives across in-process ranks on fake links.
 
+use std::mem::MaybeUninit;
 use std::net::TcpListener;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier, Mutex, mpsc};
@@ -304,6 +305,43 @@ const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
 /// Thunderbolt's message limit; larger collectives must be chunked.
 const MAX_MESSAGE: usize = 16_773_120;
+
+/// Mix initialized and uninitialized callers on the same wires. An odd
+/// length exercises both pipeline reuse and a partial final frame.
+#[test]
+fn uninitialized_multi_wire_output() {
+    for topology in [mesh(2, 2), ring(3, 2)] {
+        topology.run(move |rank, group| {
+            let len = 3 * MIB + 7;
+            let input = pattern(rank, len);
+
+            if rank == 0 {
+                let mut out = vec![MaybeUninit::uninit(); len * topology.size];
+                group.all_gather_uninit(&input, &mut out).unwrap();
+
+                // SAFETY: successful all-gather initialized every rank's range.
+                let bytes = unsafe { out.assume_init_ref() };
+                for (peer, part) in bytes.chunks_exact(len).enumerate() {
+                    assert_eq!(part, pattern(peer, len));
+                }
+
+                let mut reply = vec![MaybeUninit::uninit(); len];
+                group.recv_uninit(&mut reply, 1).unwrap();
+                // SAFETY: successful receive initialized the whole reply.
+                assert_eq!(unsafe { reply.assume_init_ref() }, pattern(1, len));
+            } else {
+                let mut out = vec![0; len * topology.size];
+                group.all_gather(&input, &mut out).unwrap();
+                assert_eq!(&out[..len], pattern(0, len));
+
+                if rank == 1 {
+                    group.send(&input, 0).unwrap();
+                }
+            }
+            group.barrier().unwrap();
+        });
+    }
+}
 
 #[test]
 fn mesh_all_gather() {
@@ -983,6 +1021,12 @@ fn routed_case(size: usize, edges: &[(usize, usize)], classes: SizeClasses, len:
                 for peer in 0..size {
                     assert_eq!(&output[peer * len..][..len], pattern(peer, len));
                 }
+
+                let mut storage = vec![MaybeUninit::uninit(); output.len()];
+                group.all_gather_uninit(&input, &mut storage).unwrap();
+                // SAFETY: the routed gather initialized each rank's range.
+                assert_eq!(unsafe { storage.assume_init_ref() }, output);
+
                 let mut io = Skew {
                     rank,
                     seen: vec![0; size],
@@ -995,9 +1039,10 @@ fn routed_case(size: usize, edges: &[(usize, usize)], classes: SizeClasses, len:
                     if rank == src {
                         group.send(&input, dst).unwrap();
                     } else if rank == dst {
-                        let mut received = vec![0; len];
-                        group.recv(&mut received, src).unwrap();
-                        assert_eq!(received, pattern(src, len));
+                        let mut received = vec![MaybeUninit::uninit(); len];
+                        group.recv_uninit(&mut received, src).unwrap();
+                        // SAFETY: the final hop wrote the complete payload.
+                        assert_eq!(unsafe { received.assume_init_ref() }, pattern(src, len));
                     } else {
                         group.forward(src, dst, len).unwrap();
                     }

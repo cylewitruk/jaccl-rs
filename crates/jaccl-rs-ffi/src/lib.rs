@@ -7,6 +7,7 @@
 use std::any::Any;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::mem::MaybeUninit;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
@@ -290,31 +291,19 @@ unsafe fn bytes<'a>(ptr: *const c_void, len: usize) -> &'a [u8] {
     unsafe { slice::from_raw_parts(ptr.cast(), len) }
 }
 
-/// Zeroes `len` bytes at `ptr` and returns them as a slice. The caller's
-/// memory may be uninitialized, which a `&mut [u8]` must not be.
+/// Borrows storage without reading or initializing the caller's bytes.
 ///
 /// # Safety
 ///
-/// `ptr` is valid for writes of `len` bytes, unaliased for the returned
+/// `ptr` is valid for writes of `len` bytes and exclusive for the returned
 /// lifetime ([`check_buffer`] passed).
-unsafe fn zeroed<'a>(ptr: *mut c_void, len: usize) -> &'a mut [u8] {
+unsafe fn output_bytes<'a>(ptr: *mut c_void, len: usize) -> &'a mut [MaybeUninit<u8>] {
     if len == 0 {
         return &mut [];
     }
-    let ptr = ptr.cast::<u8>();
-    #[cfg(test)]
-    let start = tests::INIT_TIME.get().map(|_| Instant::now());
 
-    // SAFETY: non-NULL, in bounds and exclusive per the caller; zeroing
-    // initializes every byte before the slice exists.
-    unsafe {
-        ptr.write_bytes(0, len);
-        #[cfg(test)]
-        if let Some(start) = start {
-            tests::INIT_TIME.set(Some(start.elapsed()));
-        }
-        slice::from_raw_parts_mut(ptr, len)
-    }
+    // SAFETY: the caller guarantees a non-null, exclusive byte range.
+    unsafe { slice::from_raw_parts_mut(ptr.cast(), len) }
 }
 
 /// Fails if two non-empty buffers overlap.
@@ -433,8 +422,8 @@ unsafe fn all_gather<L: Link>(
             // SAFETY: checked above. Formed only once this call holds the
             // group; the caller keeps both valid, and the output exclusive,
             // until it returns.
-            |_| Ok(unsafe { (bytes(input, n_bytes), zeroed(output, total)) }),
-            |group, (input, output)| group.all_gather(input, output),
+            |_| Ok(unsafe { (bytes(input, n_bytes), output_bytes(output, total)) }),
+            |group, (input, output)| group.all_gather_uninit(input, output),
         )
     })
 }
@@ -581,14 +570,14 @@ unsafe fn recv<L: Link>(
         handle.call(
             timeout(timeout_ns),
             |group| {
-                // Before zeroing: an invalid peer leaves the output untouched.
+                // An invalid peer leaves the output untouched.
                 group.check_peer(src)?;
                 // SAFETY: checked above. Formed only once this call holds
                 // the group; the caller keeps it valid and exclusive until
                 // it returns.
-                Ok(unsafe { zeroed(output, n_bytes) })
+                Ok(unsafe { output_bytes(output, n_bytes) })
             },
-            |group, output| group.recv(output, src),
+            |group, output| group.recv_uninit(output, src),
         )
     })
 }
