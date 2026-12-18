@@ -10,7 +10,7 @@ use crate::cancel::Failure;
 use crate::data::check_len;
 use crate::element;
 use crate::link::{self, Conn, Pool, Slots};
-use crate::memory::Transfer;
+use crate::memory::{Sink, Transfer};
 use crate::split;
 use crate::wire::{BUFFER_SIZES, FRAME_SIZE, MAX_BUFFER_SIZE, NUM_BUFFERS, WorkId};
 use crate::{
@@ -438,7 +438,10 @@ impl<L: Link> Routed<L> {
     }
 
     /// Receive from the last hop on the source's tree.
-    pub fn recv(&mut self, out: &mut [u8], src: usize) -> Result<()> {
+    pub fn recv_into<T>(&mut self, out: &mut [T], src: usize) -> Result<()>
+    where
+        [T]: Sink,
+    {
         self.check_peer(src)?;
         let peer = self.plan.trees[src].parent.expect("reachable source");
         split::single(&self.failure, || {
@@ -448,7 +451,7 @@ impl<L: Link> Routed<L> {
                 }
                 self.wire.drain(window.count())?;
                 for (step, start, len) in window.parts() {
-                    out[start..][..len].copy_from_slice(self.wire.pool.view(step.rx(peer), len)?);
+                    out.write_from(start, self.wire.pool.view(step.rx(peer), len)?)?;
                 }
             }
             Ok(())
@@ -568,7 +571,10 @@ impl<L: Link> Routed<L> {
     }
 
     /// Gather into consecutive rank-major ranges.
-    pub fn all_gather(&mut self, mut input: &[u8], output: &mut [u8]) -> Result<()> {
+    pub fn all_gather<T>(&mut self, mut input: &[u8], output: &mut [T]) -> Result<()>
+    where
+        [T]: Sink,
+    {
         check_len(
             output.len(),
             input

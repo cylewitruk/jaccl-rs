@@ -10,7 +10,7 @@ use crate::data::{Io, check_len};
 use crate::element::{self, Element, ReduceOp};
 use crate::error::{Error, Result};
 use crate::link::{self, Backend, Conn, Link, Pool};
-use crate::memory::Gather;
+use crate::memory::{Gather, Sink};
 use crate::side_channel::SideChannel;
 use crate::split::{self, Workers};
 #[cfg(all(target_arch = "aarch64", target_vendor = "apple", not(miri)))]
@@ -489,10 +489,14 @@ impl<L: Link> MeshWire<L> {
     }
 
     /// Fully connected all-gather of this wire's slice of every rank's
-    /// data. An in-place gather already has our slice in `regions[rank]`.
-    fn all_gather(&mut self, input: Option<&[u8]>, regions: &mut [&mut [u8]]) -> Result<()> {
+    /// data. For an in-place gather the local region is the input and
+    /// its destination is empty. Never stage a send from unwritten output.
+    fn all_gather<T>(&mut self, input: &[u8], regions: &mut [&mut [T]]) -> Result<()>
+    where
+        [T]: Sink,
+    {
         let Layout { rank, size } = self.layout;
-        let total = regions[rank].len();
+        let total = input.len();
         let (sz, n) = self.classes.buffer_for(total);
         let num_peers = size - 1;
 
@@ -505,10 +509,8 @@ impl<L: Link> MeshWire<L> {
         while read_offset < total && buff < PIPELINE {
             self.post_recv_all(sz, buff)?;
             let end = total.min(read_offset + n);
-            self.pool.stage(
-                self.layout.send(sz, buff),
-                &input.unwrap_or(regions[rank])[read_offset..end],
-            )?;
+            self.pool
+                .stage(self.layout.send(sz, buff), &input[read_offset..end])?;
             self.post_send_all(sz, buff)?;
             buff += 1;
             in_flight += 2 * num_peers;
@@ -516,8 +518,8 @@ impl<L: Link> MeshWire<L> {
         }
 
         // The initial sends can progress while we fill our own output.
-        if let Some(input) = input {
-            regions[rank].copy_from_slice(input);
+        if !regions[rank].is_empty() {
+            regions[rank].write_from(0, input)?;
         }
 
         while in_flight > 0 {
@@ -528,10 +530,8 @@ impl<L: Link> MeshWire<L> {
                     completed_send_count[work.buff] += 1;
                     if completed_send_count[work.buff] == num_peers {
                         let end = total.min(read_offset + n);
-                        self.pool.stage(
-                            self.layout.send(sz, work.buff),
-                            &regions[rank][read_offset..end],
-                        )?;
+                        self.pool
+                            .stage(self.layout.send(sz, work.buff), &input[read_offset..end])?;
                         self.post_send_all(sz, work.buff)?;
                         completed_send_count[work.buff] = 0;
                         in_flight += num_peers;
@@ -544,7 +544,7 @@ impl<L: Link> MeshWire<L> {
                     let recv = self
                         .pool
                         .view::<u8>(self.layout.recv(sz, work.buff, peer), len)?;
-                    regions[peer][offset..offset + len].copy_from_slice(recv);
+                    regions[peer].write_from(offset, recv)?;
                     write_offset[peer] += n;
                     if write_offset[peer] + n * (PIPELINE - 1) < total {
                         self.recv_from(sz, peer, work.buff)?;
@@ -665,7 +665,8 @@ impl<L: Link> MeshWire<L> {
             }
             let mut bytes: Vec<&mut [u8]> =
                 regions.into_iter().map(bytemuck::cast_slice_mut).collect();
-            self.all_gather(None, &mut bytes)?;
+            let input = mem::take(&mut bytes[rank]);
+            self.all_gather(input, &mut bytes)?;
         }
         if tail.len() > 0 {
             self.all_reduce(op, &mut tail)?;
@@ -707,7 +708,10 @@ impl<L: Link> MeshWire<L> {
     }
 
     /// Receives `out.len()` bytes from `src`, two buffers in flight.
-    fn recv(&mut self, out: &mut [u8], src: usize) -> Result<()> {
+    fn recv<T>(&mut self, out: &mut [T], src: usize) -> Result<()>
+    where
+        [T]: Sink,
+    {
         let total = out.len();
         let (sz, n) = self.classes.buffer_for(total);
         let mut in_flight = 0;
@@ -726,7 +730,7 @@ impl<L: Link> MeshWire<L> {
                 let recv = self
                     .pool
                     .view::<u8>(self.layout.recv(sz, work.buff, src), len)?;
-                out[write_offset..write_offset + len].copy_from_slice(recv);
+                out.write_from(write_offset, recv)?;
                 write_offset += n;
                 if write_offset + (PIPELINE - 1) * n < total {
                     self.recv_from(sz, src, work.buff)?;
@@ -941,6 +945,14 @@ impl<L: Link> MeshGroup<L> {
     /// Gathers every rank's `input` into `output`, rank `r`'s at
     /// `output[r * input.len()..]`.
     pub fn all_gather(&mut self, input: &[u8], output: &mut [u8]) -> Result<()> {
+        self.gather_into(input, output)
+    }
+
+    /// Gather without reading the destination, including on later pipeline rounds.
+    pub(crate) fn gather_into<T: Send>(&mut self, input: &[u8], output: &mut [T]) -> Result<()>
+    where
+        [T]: Sink,
+    {
         let n = input.len();
         check_len(output.len(), n * self.size)?;
         if n == 0 {
@@ -949,16 +961,16 @@ impl<L: Link> MeshGroup<L> {
         let rank = self.rank;
         let wires = self.wires_for(n);
         if wires == 1 {
-            let mut regions: [&mut [u8]; MESH_MAX_PEERS] = array::from_fn(|_| &mut [][..]);
+            let mut regions: [&mut [T]; MESH_MAX_PEERS] = array::from_fn(|_| &mut [][..]);
             for (dst, part) in regions.iter_mut().zip(output.chunks_mut(n)) {
                 *dst = part;
             }
             return split::single(&self.failure, || {
-                self.wires[0].all_gather(Some(input), &mut regions[..self.size])
+                self.wires[0].all_gather(input, &mut regions[..self.size])
             });
         }
         let split = split::even(n, wires);
-        let mut jobs: Vec<(usize, Vec<&mut [u8]>)> = split
+        let mut jobs: Vec<(usize, Vec<&mut [T]>)> = split
             .iter()
             .map(|&(offset, _)| (offset, Vec::with_capacity(self.size)))
             .collect();
@@ -972,7 +984,7 @@ impl<L: Link> MeshGroup<L> {
         }
         self.run(jobs, |wire, (offset, mut regions)| {
             let part = &input[offset..][..regions[rank].len()];
-            wire.all_gather(Some(part), &mut regions)
+            wire.all_gather(part, &mut regions)
         })
     }
 
@@ -1036,6 +1048,14 @@ impl<L: Link> MeshGroup<L> {
 
     /// Receives `out.len()` bytes from rank `src`.
     pub fn recv(&mut self, out: &mut [u8], src: usize) -> Result<()> {
+        self.recv_into(out, src)
+    }
+
+    /// Receive into initialized bytes or caller-provided uninitialized storage.
+    pub(crate) fn recv_into<T: Send>(&mut self, out: &mut [T], src: usize) -> Result<()>
+    where
+        [T]: Sink,
+    {
         self.check_peer(src)?;
         let wires = self.wires_for(out.len());
         if wires == 1 {

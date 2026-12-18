@@ -9,7 +9,7 @@ use crate::data::{Pieces, WireSlice, check_len};
 use crate::element::{Element, ReduceOp};
 use crate::error::{Error, Result};
 use crate::link::{self, Backend, Conn, Link, Pool};
-use crate::memory::Gather;
+use crate::memory::{Gather, Sink};
 use crate::side_channel::SideChannel;
 use crate::split::{self, Workers};
 use crate::wire::MAX_BUFFER_SIZE;
@@ -691,7 +691,10 @@ impl<L: Link> RingWire<L> {
     }
 
     /// Receives this wire's slice into `out` from direction `dir`.
-    fn recv(&mut self, out: &mut [u8], dir: usize, bytes_per_wire: usize) -> Result<()> {
+    fn recv<T>(&mut self, out: &mut [T], dir: usize, bytes_per_wire: usize) -> Result<()>
+    where
+        [T]: Sink,
+    {
         let (sz, n) = self.classes.buffer_for(bytes_per_wire);
         let limit = out.len();
         let mut in_flight = 0;
@@ -708,7 +711,7 @@ impl<L: Link> RingWire<L> {
                 in_flight -= 1;
                 let len = limit.saturating_sub(write_offset).min(n);
                 let recv = self.pool.view::<u8>(recv_id(sz, work.buff, dir), len)?;
-                out[write_offset..write_offset + len].copy_from_slice(recv);
+                out.write_from(write_offset, recv)?;
                 write_offset += n;
                 if write_offset + (PIPELINE - 1) * n < limit {
                     self.recv_from(sz, work.buff, dir)?;
@@ -1044,6 +1047,14 @@ impl<L: Link> RingGroup<L> {
 
     /// Receives `out.len()` bytes from neighbour `src`.
     pub fn recv(&mut self, out: &mut [u8], src: usize) -> Result<()> {
+        self.recv_into(out, src)
+    }
+
+    /// Receive into initialized bytes or caller-provided uninitialized storage.
+    pub(crate) fn recv_into<T: Send>(&mut self, out: &mut [T], src: usize) -> Result<()>
+    where
+        [T]: Sink,
+    {
         let dir = usize::from(self.neighbour_dir(src, "recv")?);
         if self.wires.len() == 1 {
             return split::single(&self.failure, || self.wires[0].recv(out, dir, out.len()));
