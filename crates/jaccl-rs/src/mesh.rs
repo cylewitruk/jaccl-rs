@@ -134,23 +134,37 @@ impl<L: Link> MeshWire<L> {
             .map(|conn| conn.as_ref().map(Conn::link))
             .collect();
         let all: Vec<&L> = links.iter().flatten().copied().collect();
+        // The first link supplies the common fanout slot. Other links
+        // either share its registration or submit through their own staging.
+        let primary = usize::from(rank == 0);
+        let mut slots: Vec<_> = links
+            .iter()
+            .enumerate()
+            .map(|(peer, link)| {
+                link.map(|link| {
+                    link::Slots::new(link, self.classes, 1 + usize::from(peer == primary), 2)
+                })
+                .transpose()
+            })
+            .collect::<Result<_>>()?;
         let mut mesh = Vec::new();
         let mut scatter = Vec::new();
         for k in 0..BUFFER_SIZES {
-            let alloc = |links: &[&L]| link::alloc_slot(self.classes, k, links);
             for _ in 0..NUM_BUFFERS {
                 for (j, link) in links.iter().enumerate() {
+                    let owner = if j == rank { primary } else { j };
+                    let pipeline = slots[owner]
+                        .as_mut()
+                        .ok_or_else(|| Error::Config("missing mesh peer".into()))?;
                     mesh.push(match link {
-                        _ if j == rank => alloc(&all)?,
-                        Some(link) => alloc(&[link])?,
-                        None => return Err(Error::Config(format!("no connection to rank {j}"))),
+                        None => pipeline.take(k, false, &all)?,
+                        Some(link) => pipeline.take(k, true, &[link])?,
                     });
                 }
-                // Send slots, then receive slots; both with the peer's link.
-                for _ in 0..2 {
-                    for (j, link) in links.iter().enumerate() {
-                        scatter.push(match link {
-                            Some(link) if j != rank => alloc(&[link])?,
+                for receive in [false, true] {
+                    for (pipeline, link) in slots.iter_mut().zip(&links) {
+                        scatter.push(match (pipeline, link) {
+                            (Some(pool), Some(link)) => pool.take(k, receive, &[link])?,
                             _ => None,
                         });
                     }
@@ -183,6 +197,11 @@ impl<L: Link> MeshWire<L> {
         if self.layout.size == 2 {
             return self.send_to(sz, 1 - self.layout.rank, buff);
         }
+        self.fanout(sz, buff)
+    }
+
+    /// Freeze a single shared slot, keeping local read access during sends.
+    fn fanout(&mut self, sz: usize, buff: usize) -> Result<()> {
         let id = self.layout.send(sz, buff);
         let Self { conns, pool, .. } = self;
         let targets = conns

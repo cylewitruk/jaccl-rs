@@ -562,9 +562,16 @@ fn recv_slots<L: Link>(
     cx: &SetupContext,
 ) -> Result<Vec<L::Buf>> {
     let slot = options.slot_bytes();
-    let Some(arena) = zero_copy.map(zero_copy::take_arena).transpose()?.flatten() else {
-        // The context is checked between provider calls, which can't be
-        // interrupted.
+    cx.remaining()?;
+    let supplied = zero_copy.map(zero_copy::take_arena).transpose()?.flatten();
+    let mut rest = if let Some(arena) = supplied {
+        // SAFETY: the contract of ZeroCopy::recv_arena.
+        steps.at("register", unsafe {
+            L::register(&[link], arena.base, arena.len, arena.owner)
+        })?
+    } else if let Some(mapped) = steps.at("arena", link.arena(slot * options.recv_slots, true))? {
+        mapped
+    } else {
         return (0..options.recv_slots)
             .map(|_| {
                 cx.remaining()?;
@@ -572,11 +579,6 @@ fn recv_slots<L: Link>(
             })
             .collect();
     };
-    cx.remaining()?;
-    // SAFETY: the contract of `ZeroCopy::recv_arena`.
-    let mut rest = steps.at("register", unsafe {
-        L::register(&[link], arena.base, arena.len, arena.owner)
-    })?;
     let mut slots = Vec::with_capacity(options.recv_slots);
     for _ in 0..options.recv_slots {
         let (head, tail) = L::split(rest, slot);
@@ -594,10 +596,19 @@ fn send_slots_of<L: Link>(
     steps: &Steps<'_>,
     cx: &SetupContext,
 ) -> Result<Vec<(usize, L::Buf, usize)>> {
+    cx.remaining()?;
+    let mut arena = steps.at("staging", link.staging_arena(count * slot))?;
     (0..count)
         .map(|index| {
             cx.remaining()?;
-            Ok((index, steps.at("alloc", L::alloc(&[link], slot))?, slot))
+            let buf = if let Some(rest) = arena.take() {
+                let (head, tail) = L::split(rest, slot);
+                arena = Some(tail);
+                head
+            } else {
+                steps.at("alloc", L::alloc(&[link], slot))?
+            };
+            Ok((index, buf, slot))
         })
         .collect()
 }

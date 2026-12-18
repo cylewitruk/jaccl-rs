@@ -130,6 +130,10 @@ impl Link for RdmaLink {
         head.unsplit(tail)
     }
 
+    fn direct_send(&self, buf: &Self::Buf) -> bool {
+        self.can_post(buf)
+    }
+
     fn can_post(&self, buf: &RegisteredBuf) -> bool {
         buf.region_for(&self.pd).is_some()
     }

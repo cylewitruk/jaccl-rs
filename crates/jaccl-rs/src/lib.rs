@@ -60,6 +60,8 @@ mod error;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 mod group;
+#[cfg(any(test, feature = "fake"))]
+mod host;
 mod link;
 mod mesh;
 mod rdma;

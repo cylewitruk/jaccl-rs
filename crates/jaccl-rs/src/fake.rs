@@ -12,13 +12,13 @@
     reason = "test double; poisoned locks are test failures"
 )]
 
+use crate::host::HostBuf;
 use core::ptr::NonNull;
-use core::{fmt, slice};
 #[cfg(test)]
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::ops::{Deref, DerefMut};
+
 #[cfg(test)]
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -38,73 +38,8 @@ thread_local! {
     pub static NEXT_RECV: Cell<Option<Arc<Barrier>>> = const { Cell::new(None) };
 }
 
-/// Memory registered with some fake links: allocated (8-byte aligned) or
-/// the caller's.
-struct FakeMem {
-    base: NonNull<u8>,
-    links: Vec<u32>,
-    backing: Backing,
-}
-
-enum Backing {
-    /// Leaked from a `Box<[u64]>`.
-    Words(NonNull<[u64]>),
-    /// The caller's, released by dropping its owner.
-    External(#[allow(dead_code, reason = "dropped for its effect")] Box<dyn Send>),
-}
-
-// SAFETY: the memory is only reached through `FakeBuf`s, which own
-// disjoint ranges; the rest is immutable metadata.
-unsafe impl Send for FakeMem {}
-// SAFETY: as for `Send`.
-unsafe impl Sync for FakeMem {}
-
-impl Drop for FakeMem {
-    fn drop(&mut self) {
-        if let Backing::Words(words) = self.backing {
-            // SAFETY: leaked from a box, freed once.
-            drop(unsafe { Box::from_raw(words.as_ptr()) });
-        }
-    }
-}
-
-/// An exclusively owned range of fake registered memory.
-pub struct FakeBuf {
-    mem: Arc<FakeMem>,
-    offset: usize,
-    len: usize,
-}
-
-impl FakeBuf {
-    fn as_ptr(&self) -> *mut u8 {
-        // SAFETY: `offset` is within the memory (`split` checks).
-        unsafe { self.mem.base.as_ptr().add(self.offset) }
-    }
-}
-
-impl fmt::Debug for FakeBuf {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FakeBuf")
-            .field("offset", &self.offset)
-            .field("len", &self.len)
-            .finish_non_exhaustive()
-    }
-}
-
-impl Deref for FakeBuf {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        // SAFETY: in bounds, initialised, and owned exclusively by `self`.
-        unsafe { slice::from_raw_parts(self.as_ptr(), self.len) }
-    }
-}
-
-impl DerefMut for FakeBuf {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        // SAFETY: as for `deref`, with `&mut self` making it unique.
-        unsafe { slice::from_raw_parts_mut(self.as_ptr(), self.len) }
-    }
-}
+/// An exclusive range registered with a set of simulated queue pairs.
+pub type FakeBuf = HostBuf<Vec<u32>>;
 
 enum Done {
     Send(u64),
@@ -176,6 +111,9 @@ pub struct Fabric {
     held: AtomicBool,
     fail: Mutex<Option<(Stage, Injected)>>,
     counts: Mutex<HashMap<Stage, usize>>,
+    /// Allocate an arena per direction for slot-carving tests.
+    #[cfg(test)]
+    pub mapped: bool,
     /// Protection domains included in buffer allocations, counted per buffer.
     #[cfg(test)]
     pub alloc_registrations: AtomicUsize,
@@ -367,6 +305,14 @@ impl Link for FakeLink {
     type Buf = FakeBuf;
     type Frozen = Arc<FakeBuf>;
 
+    #[cfg(test)]
+    fn arena(&self, bytes: usize, _receive: bool) -> Result<Option<FakeBuf>> {
+        self.fabric
+            .mapped
+            .then(|| Self::alloc(&[self], bytes))
+            .transpose()
+    }
+
     fn alloc(links: &[&Self], len: usize) -> Result<FakeBuf> {
         if let Some(link) = links.first() {
             link.fabric.inject(Stage::Alloc)?;
@@ -375,16 +321,7 @@ impl Link for FakeLink {
                 .alloc_registrations
                 .fetch_add(links.len(), Ordering::Relaxed);
         }
-        let words = NonNull::from(Box::leak(vec![0_u64; len.div_ceil(8)].into_boxed_slice()));
-        Ok(FakeBuf {
-            mem: Arc::new(FakeMem {
-                base: words.cast(),
-                links: links.iter().map(|link| link.qpn).collect(),
-                backing: Backing::Words(words),
-            }),
-            offset: 0,
-            len,
-        })
+        FakeBuf::alloc(len, links.iter().map(|link| link.qpn).collect())
     }
 
     unsafe fn register<O: Send + 'static>(
@@ -397,39 +334,23 @@ impl Link for FakeLink {
             return Err(Error::InvalidArgument("no link to register with".into()));
         };
         first.fabric.inject(Stage::Register)?;
-        if len == 0 {
-            return Err(Error::InvalidArgument("an empty registration".into()));
-        }
-        Ok(FakeBuf {
-            mem: Arc::new(FakeMem {
+        // SAFETY: the link caller transfers exclusive ownership through owner.
+        unsafe {
+            FakeBuf::register(
                 base,
-                links: links.iter().map(|link| link.qpn).collect(),
-                backing: Backing::External(Box::new(owner)),
-            }),
-            offset: 0,
-            len,
-        })
+                len,
+                owner,
+                links.iter().map(|link| link.qpn).collect(),
+            )
+        }
     }
 
     fn split(buf: FakeBuf, mid: usize) -> (FakeBuf, FakeBuf) {
-        assert!(mid <= buf.len, "split at {mid} beyond {}", buf.len);
-        let tail = FakeBuf {
-            mem: Arc::clone(&buf.mem),
-            offset: buf.offset + mid,
-            len: buf.len - mid,
-        };
-        (FakeBuf { len: mid, ..buf }, tail)
+        FakeBuf::split(buf, mid)
     }
 
     fn unsplit(head: FakeBuf, tail: FakeBuf) -> Result<FakeBuf, (FakeBuf, FakeBuf)> {
-        if Arc::ptr_eq(&head.mem, &tail.mem) && head.offset + head.len == tail.offset {
-            Ok(FakeBuf {
-                len: head.len + tail.len,
-                ..head
-            })
-        } else {
-            Err((head, tail))
-        }
+        FakeBuf::unsplit(head, tail)
     }
 
     #[cfg(test)]
@@ -446,7 +367,7 @@ impl Link for FakeLink {
     }
 
     fn can_post(&self, buf: &FakeBuf) -> bool {
-        buf.mem.links.contains(&self.qpn)
+        buf.domain().contains(&self.qpn)
     }
 
     fn freeze(buf: FakeBuf) -> Arc<FakeBuf> {
