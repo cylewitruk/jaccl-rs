@@ -3,7 +3,8 @@
 //! Linux over RDMA on Thunderbolt, wire-compatible with
 //! JACCL as shipped in MLX 0.32.5. Not affiliated with Apple or MLX.
 //!
-//! macOS uses [`librdma_rs`]. Linux uses the experimental `tb_uc` service.
+//! macOS uses [`librdma_rs`]. Linux uses the experimental
+//! [`tb_uc` driver](https://github.com/cylewitruk/linux-thunderbolt-rdma/tree/726369b51582ef615c213479f34f714142706536).
 //! Mixed groups require macOS 26.3 or later for matching size classes.
 //! Both use the same setup, message framing and collective algorithms.
 //!
