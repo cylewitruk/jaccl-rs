@@ -1,11 +1,13 @@
 # Zero-copy channels
 
-On macOS a registered send lets the RDMA device read the payload from the producer's
-buffer. A receive lease lets the consumer read the payload where it arrived.
-These are independent choices. They apply to Rust `Channel` operations.
-Collectives use their own staging buffers. On Linux the same ownership and
-lease API avoids extra user-space staging. [Mapped buffers](linux.md#mapped-dma-buffers)
-also avoid the kernel copy. Ordinary Linux registrations use copying I/O.
+Register a send buffer to let a producer write the payload in place.
+Lease a receive slot to let a consumer read the payload before the
+channel reposts the slot. Either choice works independently.
+
+On macOS the device accesses registered memory directly. On Linux use
+[mapped buffers](linux.md#mapped-dma-buffers) for direct DMA.
+Ordinary Linux registrations still copy through the kernel. For
+collectives, see [device memory](device-memory.md).
 
 ## Choosing a transfer path
 
@@ -23,10 +25,18 @@ matter more than the choice of API.
 
 ## Receiving in place
 
-For two ranks, use `Channel::connect_zero_copy`. For a custom control stream
-use `ChannelBuilder::zero_copy`. The peer must support short segments
-(jaccl-rs 0.3 or later). Enable zero-copy mode on each rank that needs to
-retain received slots. `ChannelSet` and the C ABI do not expose this mode.
+Enable receive leases on each rank that needs to hold a slot.
+
+| Connection | Enable receive leases |
+| ---- | ---- |
+| Two ranks with a coordinator | `Channel::connect_zero_copy` |
+| Custom control stream | `ChannelBuilder::zero_copy` |
+| Direct or routed channel set | `with_leases(true)` on the set builder |
+| [C API](../crates/jaccl-rs-ffi/README.md#registered-channels-and-mapped-collectives) | `JACCL_RS_MAPPED` in the channel options or set flags |
+
+On a [routed channel](routing.md#asynchronous-channels), the lease
+borrows a logical receive slot. A router can copy data between that
+slot and a physical link.
 
 This configuration fits a 4 KiB request and a 16 KiB reply in one slot
 each. Rank 0 requests and rank 1 replies.
@@ -126,10 +136,10 @@ or during drain. A waiting receiver expedites a grant when it has seen
 the peer use the last advertised receive or inbox entry.
 
 On Apple senders, round the backing registration up to whole 4 KiB
-frames. A 32,769-byte payload plus its 64-byte header failed with a
-local protection error at an exact 32,833-byte registration. Registering
-36,864 bytes passed with the same wire length. This was observed on a
-mixed link with both copied and mapped Linux receives.
+frames to avoid local protection errors on partial final frames.
+For example, reserve 36,864 bytes for a 32,769-byte payload plus its
+64-byte header. Use `region_bytes` to account for the peer's slot size
+and padding before rounding.
 
 See the [channel benchmarks](benchmarking.md#channel-benchmarks) for
 transfer path comparisons, [Metal receive latency](benchmarking.md#metal-receive-latency)

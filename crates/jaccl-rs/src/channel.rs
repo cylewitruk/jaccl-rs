@@ -1,64 +1,49 @@
-//! A point-to-point message channel between two processes: requests with
-//! correlated replies, one-way messages, and non-blocking submission, for
-//! callers interleaving several streams. A jaccl-rs extension: both ends
-//! must run jaccl-rs.
+//! Point-to-point messages between jaccl-rs processes. Use one-way sends
+//! or submit requests and claim replies by ticket. Multiple requests can
+//! be in flight on a channel.
 //!
-//! [`Channel::connect`] pairs the two ranks of a two-rank [`Config`](crate::Config)
-//! through its coordinator. [`ChannelBuilder`] connects any two processes,
-//! in a job of any size or topology, over a [`ControlStream`](crate::ControlStream)
-//! the caller provides or a [`Rendezvous`](crate::Rendezvous) establishes,
+//! [`Channel::connect`] uses a two-rank [`Config`](crate::Config) and its
+//! coordinator. [`ChannelBuilder`] accepts a caller-provided
+//! [`ControlStream`](crate::ControlStream) or a [`Rendezvous`](crate::Rendezvous)
 //! with optional identities and a cancellable [`SetupContext`](crate::SetupContext).
-//! By default each channel has its own failure domain: a fault on one
-//! doesn't touch another. Channels that join a [`FailureDomain`] share
-//! their fate. Each channel uses one queue pair. Channels and groups share
-//! the provider's queue-pair limit.
+//! Join channels to a [`FailureDomain`] to propagate faults between them.
+//! By default a fault stops only the affected channel.
 //!
-//! Each rank posts a ring of equal receive slots and announces their size
-//! and its largest message at setup. A message travels as one or more
-//! segments, each spanning one slot of the receiver's size (Thunderbolt
-//! requires a receive to span the send's frame count): a whole slot, or
-//! from registered memory its header and payload, padded to the slot's
-//! frames ([below](#without-copies)). It is delivered
-//! once every segment arrived. Credits keep sends within the peer's posted
-//! receives (per segment) and its inbox (per message): both are cumulative
-//! totals, carried in every segment's header and, when no traffic flows,
-//! over the control connection (which also carries aborts) by a driver
-//! thread per channel. The driver also asks an idle peer for credit
-//! (NUDGE), serves such requests, and runs the closing drain, in which both
-//! sides announce what they sent and confirm what they received.
+//! # Flow control
 //!
-//! A reply can be written straight into memory the requester chooses as its
-//! segments arrive ([`Channel::submit_into`]; [`Channel::exchange`] does so
-//! with its buffer), such as an MLX array's shared Metal buffer, with no
-//! copy at the claim.
+//! Each direct channel uses one queue pair and a driver thread. Groups
+//! and channels share the provider's queue-pair limit. Each rank posts
+//! equal receive slots and advertises its slot and message limits.
+//! Each segment spans the frame count of one peer slot. The receiver
+//! delivers the message after all segments arrive.
+//!
+//! Cumulative credits limit outstanding segments to posted receives
+//! and messages to inbox capacity. Segment headers carry credit updates.
+//! The driver uses the control connection for idle credits, aborts and
+//! the final exchange of send counts and delivery acknowledgements.
+//!
+//! [`Channel::submit_into`] and [`Channel::exchange`] copy reply segments
+//! into the caller's destination as they arrive. A blocking caller waiting
+//! for a specific reply polls for up to 1 ms before yielding. The lock
+//! is released between attempts. Urgent credit grants can end polling early.
 //!
 //! # Without copies
 //!
-//! Memory the caller owns, registered once with [`Channel::register`]
-//! (such as a Metal buffer in shared storage), is sent from in place:
-//! [`Channel::send_region`], [`submit_region`](Channel::submit_region) and
-//! [`reply_region`](Channel::reply_region) take a part of it holding
-//! [`HEADER_BYTES`] for the header, then the payload, and hand it back as a
-//! [`Sent`] once the NIC is done ([`Channel::reclaim`]). A message larger
-//! than one of the peer's slots is copied through staging buffers instead.
+//! Use [`Channel::allocate_region`] or register caller-owned memory with
+//! [`Channel::register`]. Reserve [`HEADER_BYTES`] before the payload.
+//! [`Channel::send_region`], [`Channel::submit_region`] and
+//! [`Channel::reply_region`] can send in place when the message fits one
+//! peer slot and [`Channel::direct_send`] confirms DMA support. Multi-slot
+//! messages use staging. Recover the buffer from its [`Sent`] handle with
+//! [`Channel::reclaim`].
 //!
-//! In [zero-copy mode](ZeroCopy), a message that fits one receive slot
-//! stays in it, to be claimed as a [`Lease`] ([`Channel::serve_lease`],
-//! [`Channel::wait_lease`]): the slot is posted again when the lease is
-//! dropped. The slots can be the caller's memory
-//! ([`ZeroCopy::recv_arena`]), so a GPU reads a message where it landed.
-//! A slot fits a message only if a send and its receive span the same
-//! number of 4 KiB frames, as Thunderbolt requires: size each direction's
-//! slots for its messages ([`ChannelOptions::recv_slot_bytes`]). A send
-//! from registered memory is its header and payload, padded with zeros to
-//! the peer's slot frames, rather than a whole slot.
-//!
-//! Sends land in the receives a rank posted, in posting order: the receiver,
-//! not the sender, decides where a message lands. A held slot isn't posted,
-//! so the peer has one receive fewer until it is released; at most
-//! [`ZeroCopy::max_held`] slots are held at once (by default all but one),
-//! and messages beyond that are copied out, so the peer can always make
-//! progress.
+//! In [zero-copy mode](ZeroCopy), [`Channel::serve_lease`] and
+//! [`Channel::wait_lease`] return a [`Lease`]. A single-segment message
+//! can stay in its receive slot until the lease drops. For shared storage,
+//! supply [`ZeroCopy::recv_arena`] and retain the lease through device use.
+//! Each held slot reduces receive capacity by one. Once [`ZeroCopy::max_held`]
+//! slots are held (all but one by default), the receiver copies subsequent
+//! messages out to keep the peer moving.
 
 mod driver;
 mod protocol;

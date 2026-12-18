@@ -1,8 +1,9 @@
-//! C ABI for [`jaccl_rs`]: blocking collectives on host buffers, with
-//! per-call timeouts and abort, for C callers and Python's `ctypes`.
+//! C ABI for [`jaccl_rs`] collectives, point-to-point transfers and
+//! asynchronous channels. See `include/jaccl_rs.h` for the contract and
+//! the crate README for a Python `ctypes` example.
 //!
-//! The contract is `include/jaccl_rs.h`; this crate builds
-//! `libjaccl_rs_ffi.dylib` on macOS and `libjaccl_rs_ffi.so` on Linux. See the README for a `ctypes` example.
+//! The library is `libjaccl_rs_ffi.dylib` on macOS and `libjaccl_rs_ffi.so`
+//! on Linux.
 
 use std::any::Any;
 use std::cell::RefCell;

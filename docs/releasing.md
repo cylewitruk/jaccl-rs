@@ -10,22 +10,18 @@ look for changes and open or update a draft PR labelled `release`.
 
 ## Writing upgrade instructions
 
-Add either section to the description of the PR that changes the API.
-Use these exact headings at the top level. Omit empty sections. The next
-H1 or H2 ends the section.
+Include either or both sections in the PR description. Use the exact
+top-level headings below and replace the comments with release text.
+Omit empty sections. The next H1 or H2 ends the section.
 
 ```markdown
 ## Breaking changes
 
-Custom transports must implement `Link::frozen_bytes`.
+<!-- Identify the affected API and which callers must change. -->
 
 ## Upgrade notes
 
-Return a read-only view of the entire frozen buffer during sends.
-
-## Verification
-
-This stays on the PR.
+<!-- Show how to update the affected call sites or configuration. -->
 ```
 
 Keep using Conventional Commit titles, including `!` for breaking changes.

@@ -1,45 +1,59 @@
 # jaccl-rs-ffi
 
-The C ABI for [jaccl-rs](../../README.md) provides blocking JACCL collectives on
-host buffers, per-call timeouts and cancellation for C and Python's `ctypes`.
-See [`include/jaccl_rs.h`](include/jaccl_rs.h) for the full contract.
+The [jaccl-rs](../../README.md) C ABI exposes group collectives,
+point-to-point transfers and asynchronous channels to C and Python.
+See [`include/jaccl_rs.h`](include/jaccl_rs.h) for signatures,
+buffer lifetimes and error codes.
 
 ```bash
-cargo build --release -p jaccl-rs-ffi    # target/release/libjaccl_rs_ffi.dylib
+cargo build --release --locked -p jaccl-rs-ffi
 ```
 
-Linux builds `target/release/libjaccl_rs_ffi.so`. Use the same header and
-[per-rank device names](../../docs/linux.md) as the Rust API.
+The library is `target/release/libjaccl_rs_ffi.dylib` on macOS and
+`target/release/libjaccl_rs_ffi.so` on Linux. Use the same header on
+both platforms. See [Mac setup](../../docs/hardware-setup.md) and
+[Linux setup](../../docs/linux.md) for device names.
 
 ## Sparse groups
 
-Set `JACCL_RS_ROUTED` on every rank to use [cooperative routing](../../docs/routing.md).
+Pass `JACCL_RS_ROUTED` to `jaccl_rs_init` on every rank for
+[cooperative routing](../../docs/routing.md). C channels use direct links.
 Collectives use the standard group functions. For point-to-point messages,
 each intermediate calls `jaccl_rs_forward` with the source, destination and
 matching length. See [the four-rank example](examples/routed.c).
 
 ## Registered channels and mapped collectives
 
-Set `JACCL_RS_MAPPED` on group or channel set flags. For a single
-channel use `options.reserved`. Allocate send regions as one batch with
-`jaccl_rs_regions_new`. Fill, post and reclaim each region independently.
-A reusable lease exposes a read-only view until release. The streaming
-gather callbacks expose registered slots directly for the duration of a
-call. The ordinary gather, typed all-reduce and sum-scatter use host
+| Call | Where to set `JACCL_RS_MAPPED` | Effect |
+| ---- | ---- | ---- |
+| `jaccl_rs_init` | `flags` | Use mapped collective buffers on Linux |
+| `jaccl_rs_channel_open` or `jaccl_rs_channel_connect_fd` | `options.reserved` | Enable receive leases and request Linux DMA buffers |
+| `jaccl_rs_channel_set_open` | `flags` | Apply the channel settings to the whole local set |
+
+- **Send regions.** Allocate a batch with `jaccl_rs_regions_new`. Fill each
+  region through `jaccl_rs_region_data`. The pointer expires at post or
+  free. Call `jaccl_rs_region_reclaim` after each post, including failed
+  posts, before accessing the data again.
+- **Receive leases.** Allocate a reusable handle with `jaccl_rs_lease_new`.
+  Pass a reply ticket to `jaccl_rs_lease_take` or zero for an incoming
+  request or one-way message. The view is read-only until release or
+  free. `in_slot == 0` indicates a copy due to reassembly or slot pressure.
+  Call `jaccl_rs_lease_release` before reusing the handle.
+- **Linux staging.** For ordinary or segmented sends, set
+  `JACCL_RS_MAPPED_STAGING` in the same channel field. Staging reserves the
+  TX mapping, so caller regions use host storage. Leave it off for direct
+  single-slot sends from mapped regions. Combine it with `JACCL_RS_MAPPED`
+  for receive leases. The staging flag has no effect on macOS and is
+  invalid for groups.
+
+Streaming gather exposes registered slots for the duration of each
+callback. Ordinary gather, typed all-reduce and sum-scatter use host
 arrays. Reductions take initialized, aligned buffers and element counts.
 Only all-reduce accepts identical input and output pointers.
 
-For ordinary or segmented sends, `JACCL_RS_MAPPED_STAGING` reserves the
-single Linux TX mapping for channel staging. It can be combined with
-`JACCL_RS_MAPPED` for receive leases. Set the flags in `options.reserved`
-for open and connect_fd, or on the whole local set for set_open. With
-mapped staging, caller regions use host storage. Leave staging off for
-direct single-slot sends from caller-owned regions. The staging flag
-has no effect on macOS and is invalid for groups.
-
 Run [the C hardware check](examples/mapped.c) on both ranks from the
 workspace root after the release build. Set `JACCL_RANK` and
-`JACCL_COORDINATOR` as in [hardware setup](../../docs/linux.md).
+`JACCL_COORDINATOR` as in [rank setup](../../docs/hardware-setup.md#rank-environment).
 Choose the same mode on both ranks, one of `mesh`, `ring`, `channel`, `set`,
 `staging` or `staging-set`.
 
@@ -67,11 +81,11 @@ target/release/mapped-c "$JACCL_RANK" "$(cat devices.json)" "$JACCL_COORDINATOR"
 - **Timeouts.** A negative timeout waits indefinitely. Zero sets an immediate
   deadline for group setup, transfers and barriers. A transfer or barrier
   timeout stops the group.
-- **Abort.** `jaccl_rs_abort` (through a handle from `jaccl_rs_abort_handle_new`) wakes calls
-  blocked in the group. With `JACCL_RS_ABORT_CHANNEL` on every rank, it also aborts the peers.
-  A transfer failure, timeout or process exit on any rank also aborts its peers.
-- **What abort doesn't cover.** A silent network partition needs a timeout, and a stuck call
-  inside the provider still needs a process-level watchdog.
+- **Abort.** Get an abort handle with `jaccl_rs_abort_handle_new`.
+  Calling `jaccl_rs_abort` wakes blocked group calls. Enable
+  `JACCL_RS_ABORT_CHANNEL` on every rank to propagate aborts, transfer
+  failures, timeouts and process exits to peers. Silent network partitions
+  need a timeout. A blocked provider call needs a process-level watchdog.
 - **Setup.** `jaccl_rs_init` blocks until every rank connects, bounded by `setup_timeout_ns`.
   A watchdog can't abort it, because no handle exists yet.
 - **Running alongside MLX.** A two-rank mesh with one device per peer uses one
@@ -83,17 +97,18 @@ target/release/mapped-c "$JACCL_RANK" "$(cat devices.json)" "$JACCL_COORDINATOR"
 
 ## Channels
 
-`jaccl_rs_channel_*` provides point-to-point messages between two jaccl-rs processes: requests with
-correlated replies, one-way messages and non-blocking submission, for interleaving streams.
+Channels support concurrent requests with correlated replies, one-way
+messages and nonblocking submission. Calls on one channel can run
+concurrently from multiple threads. Stop all use before closing or
+freeing the handle.
 
-The C ABI version is 1. Both ends must use the same channel protocol version
-(`jaccl_rs_channel_version()`, currently 2). Channels accept concurrent calls.
+The C ABI version is 1. Both ends must use channel protocol 2
+(`jaccl_rs_channel_version()`).
 
 Use the `jaccl_rs_channel_` prefix for the functions below. When loading the
 library dynamically, check for `connect_fd` and `set_open` by symbol.
 
 - Use **`open`** with a two-rank device matrix and the TCP coordinator.
-  This supports jaccl-rs 0.2.0 peers.
 - Use **`connect_fd`** with a connected stream socket (TCP, Unix or a
   `socketpair`). The peer receives `local_id`. If set, `expected_peer_id` must
   match the peer's ID. Use `UINT64_MAX` to omit either ID. The library takes
@@ -120,16 +135,18 @@ library dynamically, check for `connect_fd` and `set_open` by symbol.
 | `flush` | Waits until everything posted so far has been sent. |
 | `close` | Closes and frees the channel once both sides confirm delivery. `free` uses a 1 s bound. |
 
-- **Sizes.** Each rank sets the largest message it receives (`max_recv_payload`) and its receive
-  slot size (`recv_slot_bytes`). A message travels as one or more segments, each one whole slot of
-  the peer's, so a small message costs one slot on the wire. Choose slots so the common largest
-  message is a whole number of segments, and enough slots (`recv_slots`, up to 32) to hold the
-  messages in flight. The channel limits `recv_slots × slot frames` to 1,023
-  frames of 4 KiB, subject to the provider's queue capacity. Larger
-  messages stream through the window as credit returns.
+- **Sizes.** Set `max_recv_payload` to the largest accepted message.
+  Each segment spans the frame count of a peer receive slot
+  (`recv_slot_bytes`), including a 64-byte header. Registered sends can
+  pad to that frame count without filling the entire slot. Choose
+  `recv_slots` for the desired concurrency, up to 32 slots and a total
+  of 1,023 frames of 4 KiB, subject to provider capacity. Larger messages
+  stream through the window as credit returns.
 - **Nonblocking calls.** With `timeout_ns` set to zero, `submit`, `submit_into`, `send`,
   `reply`, `recv`, `serve` and `flush` can return `WOULD_BLOCK` without stopping the
-  channel. `exchange` rejects zero. `close` always consumes the handle.
+  channel. A message that can never fit in the send window in one
+  attempt returns `JACCL_RS_ERR_INVALID` with a zero timeout.
+  `exchange` rejects zero. `close` always consumes the handle.
 - **Timeouts.** A `recv` on a posted request that times out poisons the channel, as does a `submit`,
   `send` or `reply` timing out after part of its message was sent. An idle `serve`, or a call still
   waiting before anything was sent, does not.
@@ -141,6 +158,7 @@ library dynamically, check for `connect_fd` and `set_open` by symbol.
 Run the [ctypes check](examples/hardware_check.py) from the workspace root on
 both ranks with the same [device map and coordinator](../../docs/hardware-setup.md#device-map).
 Each group or channel uses the next port above the coordinator's base port.
+On Linux, use the `.so` path in place of the `.dylib` path.
 
 ```bash
 python3 crates/jaccl-rs-ffi/examples/hardware_check.py "$MLX_RANK" "$MLX_IBV_DEVICES" \
@@ -156,11 +174,13 @@ requires MLX and NumPy. Keep the MLX coordinator port separate from the FFI port
 ```python
 import ctypes
 import os
+import sys
 from pathlib import Path
 
 import numpy
 
-lib = ctypes.CDLL("target/release/libjaccl_rs_ffi.dylib")
+suffix = "dylib" if sys.platform == "darwin" else "so"
+lib = ctypes.CDLL(f"target/release/libjaccl_rs_ffi.{suffix}")
 group_p = ctypes.c_void_p
 lib.jaccl_rs_init.argtypes = [ctypes.c_int32, ctypes.c_char_p, ctypes.c_char_p,
                               ctypes.c_uint32, ctypes.c_int64, ctypes.POINTER(group_p)]
