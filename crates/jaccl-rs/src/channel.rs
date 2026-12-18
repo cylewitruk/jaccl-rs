@@ -78,7 +78,8 @@ use std::time::{Duration, Instant};
 
 pub use self::protocol::{HEADER_BYTES, PROTOCOL_VERSION};
 pub use self::set::{
-    ChannelSet, ChannelSetBuilder, ConfigSetBuilder, Edge, EdgeTransport, TcpEdges,
+    ChannelSet, ChannelSetBuilder, ConfigSetBuilder, Edge, EdgeTransport, RoutedChannels,
+    RoutedLink, TcpEdges,
 };
 pub use self::setup::ChannelBuilder;
 pub use self::zero_copy::{Lease, RegionError, Sent, ZeroCopy};

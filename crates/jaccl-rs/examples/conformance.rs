@@ -273,6 +273,17 @@ fn channels(config: &Config, backend: &mut impl Backend<Link = RdmaLink>) -> Res
             );
         }
     }
+    if config.routed() {
+        let set = builder.with_leases(true).connect_routed(backend, &cx)?;
+        let peers = set
+            .peers()
+            .map(|peer| (peer, set.channel(peer).expect("configured peer")))
+            .collect::<Vec<_>>();
+        check_channels(config, &peers)?;
+        set.close(Some(deadline()))?;
+        return Ok(());
+    }
+
     let channels = builder.connect(backend, &cx)?.into_channels();
     let peers = channels
         .iter()

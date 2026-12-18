@@ -15,7 +15,7 @@ use crate::store::{MemoryStore, ScopedStore};
 type Built = Result<ChannelSet<FakeLink>>;
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
-fn cx() -> SetupContext {
+pub fn cx() -> SetupContext {
     SetupContext::new(Some(Instant::now() + Duration::from_secs(10)), None)
 }
 
