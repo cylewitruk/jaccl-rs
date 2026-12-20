@@ -55,6 +55,7 @@ jobs:
     if: needs.release.outputs.releases_created == 'false'
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
       pull-requests: write
     steps:
@@ -66,9 +67,49 @@ jobs:
         with:
           cache: false
           build-warnings: warn
-      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+      - name: Install release-plz-pr-notes
+        run: |
+          cargo install --locked --git https://github.com/cylewitruk/release-plz-pr-notes \
+            --rev 53c0416a4d46a0c65a441b87f5db358ff745734f release-plz-pr-notes
+      - name: Capture reviewed PR sections or reuse this run's snapshot
+        id: notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          base=$(git describe --tags --first-parent --abbrev=0 --match 'v[0-9]*' "$GITHUB_SHA")
+          snapshot="$RUNNER_TEMP/notes.json"
+          count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=release-notes" --jq .total_count)
+          if [[ "$count" == 0 ]]; then
+            release-plz-pr-notes snapshot "$GITHUB_REPOSITORY" "$base" "$GITHUB_SHA" > "$snapshot"
+            echo "captured=true" >> "$GITHUB_OUTPUT"
+          else
+            gh run download "$GITHUB_RUN_ID" --name release-notes --dir "$RUNNER_TEMP"
+          fi
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg base "$(git rev-parse "$base^{commit}")" \
+            --arg head "$GITHUB_SHA" '.repository == $repo and .base == $base and .head == $head' "$snapshot"
+      - name: Save notes for review and retries
+        if: steps.notes.outputs.captured == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          name: release-notes
+          path: ${{ runner.temp }}/notes.json
+          if-no-files-found: error
+      - name: Prepare temporary changelog configuration
+        run: release-plz-pr-notes prepare release-plz.toml "$RUNNER_TEMP/notes.json" > "$RUNNER_TEMP/release-plz.toml"
+      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        id: draft
+        with:
+          config: ${{ runner.temp }}/release-plz.toml
           command: release-pr
           version: 0.4.3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify the generated changelog against the snapshot
+        if: steps.draft.outputs.prs_created == 'true'
+        env:
+          HEAD_BRANCH: ${{ fromJSON(steps.draft.outputs.pr).head_branch }}
+        run: |
+          git fetch --no-tags origin "refs/heads/$HEAD_BRANCH"
+          git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
+          git diff --no-ext-diff --no-textconv --no-color -U0 "$GITHUB_SHA" FETCH_HEAD -- CHANGELOG.md > "$RUNNER_TEMP/changelog.diff"
+          release-plz-pr-notes verify "$RUNNER_TEMP/notes.json" < "$RUNNER_TEMP/changelog.diff"

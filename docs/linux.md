@@ -1,13 +1,31 @@
 # Linux and macOS over Thunderbolt
 
-Build the same checkout on both hosts. Enable [RDMA](hardware-setup.md)
-on the Mac and load the separately built `tb_uc` module from `linux-thunderbolt-rdma`
-on Linux. Use a build with end-to-end credits on TX and RX and
-the `UC_DEPTH` ioctl (0x7545). The Linux
-provider uses the service character device directly. No verbs daemon is
-needed. The application needs read and write access to its device.
+Use the same jaccl-rs version on all ranks. Linux groups require
+jaccl-rs 0.4.0 or later. Use macOS 26.3 or later on Apple silicon
+and [enable RDMA](hardware-setup.md) on the Mac.
+On each Linux host, install the experimental `tb_uc` kernel module from
+[linux-thunderbolt-rdma at `726369b`](https://github.com/cylewitruk/linux-thunderbolt-rdma/tree/726369b51582ef615c213479f34f714142706536).
+
+## Install the Linux driver
+
+```bash
+git clone https://github.com/cylewitruk/linux-thunderbolt-rdma.git
+cd linux-thunderbolt-rdma
+git switch --detach 726369b51582ef615c213479f34f714142706536
+```
+
+Follow the driver's [build and signing instructions](https://github.com/cylewitruk/linux-thunderbolt-rdma/blob/726369b51582ef615c213479f34f714142706536/README.md#build-on-linux)
+for the running kernel, then [load the module](https://github.com/cylewitruk/linux-thunderbolt-rdma/blob/726369b51582ef615c213479f34f714142706536/README.md#connect-a-mac).
+Grant the application read and write access to the matching `/dev/tbuc-*`
+device. This revision provides end-to-end credits in both directions and
+the `UC_DEPTH` ioctl (0x7545). jaccl-rs uses the device directly. The
+driver repository's reference adapter and a verbs daemon are unnecessary.
 
 ## Configure a pair
+
+Applications can use the published crate. To run the examples below,
+check out the same jaccl-rs release tag on both hosts and run the
+commands from the root of that checkout.
 
 Give the two Thunderbolt IP interfaces reachable IPv4 addresses. For
 example, with Linux as rank 0, save the following as `devices.json` on
@@ -53,8 +71,8 @@ cargo run --locked --release -p jaccl-rs --example conformance -- group
 
 ## Mapped DMA buffers
 
-Use the development module with `UC_POST_RX` and `UC_SEND` on x86-64
-Linux. Each direction is optional. The example flags above affect only
+The pinned module supports `UC_POST_RX` and `UC_SEND` on x86-64 Linux.
+Each direction is optional. The example flags above affect only
 the conformance binary. Rust applications select the mappings directly.
 
 ```rust
@@ -91,10 +109,10 @@ opening the channel. The staging flag does not change receive allocation.
 | Ordinary slices or segmented sends | `with_mapped_staging(true)` | The channel copies into its own mapped slots and posts them directly to the controller |
 | Both flags | `with_mapped_buffers(true).with_mapped_staging(true)` | Mapped receives and mapped staging. Caller regions use ordinary host storage |
 
-Staging reserves the TX mapping at setup. It requires a driver with
-pre-connection TX mapping support. Setup fails if the request cannot
-be honored. A later explicit `map_send`
-cannot claim it again. A single-slot region allocated in this mode uses
+Staging reserves the TX mapping at setup. The pinned module supports
+this before connection. Setup fails if the request cannot be honored.
+A later explicit `map_send` cannot claim the mapping again. A single-slot
+region allocated in this mode uses
 a copying write. Check `Channel::direct_send` for the actual registration.
 Keep the default staging policy for producers that fill a mapped region
 in place. In C use [the channel flags](../crates/jaccl-rs-ffi/README.md#registered-channels-and-mapped-collectives).
@@ -103,8 +121,8 @@ The kernel reports `mapped_tx` frames and `mapped_rx` mode on close.
 With caller-owned TX and 36 KiB slots the two-host check used direct DMA for all 81 frames
 each way. With 8 KiB slots it sent 14 frames directly and staged 14
 for two segmented messages. Reassembly, exhausted lease budgets and
-multi-peer fanout can still copy. For mapped collective pools use the
-development driver supporting TX mapping before connection.
+multi-peer fanout can still copy. Mapped collective pools use the
+same pre-connection TX mapping support.
 
 ```rust
 let mut backend = RdmaBackend::new()?.with_mapped_buffers(true);
