@@ -103,6 +103,8 @@ pub struct Post {
     pub bytes: usize,
     /// Start of the submission.
     pub posted: u64,
+    /// When the matching receive became ready, absent for unmatched or dropped sends.
+    pub receive_ready: Option<u64>,
     /// Start of serialization, absent for unmatched sends.
     pub start: Option<u64>,
     /// Scheduled completion, possibly past the deadline. None until matched.

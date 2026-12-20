@@ -459,13 +459,14 @@ fn main() -> Result {
                 );
             }
             group.set_timeout(Some(LIMIT));
-            println!("rank {} negotiated JS5+", config.rank());
+            println!("rank {} negotiated extended streaming", config.rank());
             for len in [
                 65_536, 65_537, 524_288, 1_048_560, 1_048_561, 1_048_576, 2_097_120, 2_097_121,
+                2_097_152, 4_194_304, 8_388_609, 65_537,
             ] {
                 let input = pattern(config.rank(), len);
                 let mut out = vec![0; len * 2];
-                if len == 2_097_120 {
+                if matches!(len, 2_097_120 | 4_194_304) {
                     group.barrier()?;
                     if rank == 1 {
                         thread::sleep(Duration::from_millis(10));

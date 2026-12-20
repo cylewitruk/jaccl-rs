@@ -84,7 +84,7 @@ mod tests {
 
     /// One credit and one data post per rank. Each transfer overlaps a
     /// host copy. Inputs are bytes and measured rank 0 p50 in picoseconds
-    /// (two-rank ring stream on the Apple pair in PR #61, sequenced JS3).
+    /// (two-rank ring, sequenced build in PR #61, same schedule as standard mode).
     #[test]
     fn fit_reference() {
         let samples: [(u64, u64); 4] = [

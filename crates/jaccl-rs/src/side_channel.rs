@@ -413,12 +413,14 @@ impl SideChannel {
     }
 }
 
+// The first three bytes identify the sequencing protocol version.
+// Compare the whole word because each mode has a distinct wire schedule.
 /// Standard all-class schedule.
-pub const ALL_CLASSES: [u8; 4] = *b"JS4+";
+pub const ALL_CLASSES: [u8; 4] = *b"JS1S";
 /// Single-frame schedule.
-pub const FRAME_ONLY: [u8; 4] = *b"JS4-";
+pub const FRAME_ONLY: [u8; 4] = *b"JS1F";
 /// Two-rank, all-class ring with an extended credit-free stream window.
-pub const STREAM_WINDOW: [u8; 4] = *b"JS5+";
+pub const STREAM_WINDOW: [u8; 4] = *b"JS1E";
 
 /// Use the two existing JACCL setup barrier words for a unanimous offer
 /// and confirmation. MLX and older peers send zero and ignore both results.
@@ -443,10 +445,15 @@ pub fn confirm(channel: &mut SideChannel, offer: [u8; 4]) -> Result<bool> {
     if offers.iter().any(|&word| word != 0 && word != offer)
         || votes.iter().any(|&word| word != selected)
     {
-        return Err(Error::Protocol(
-            "inconsistent collective framing: check size classes and streaming window (JS4 vs JS5)"
-                .into(),
-        ));
+        let mode = match offer.to_le_bytes() {
+            ALL_CLASSES => "standard",
+            FRAME_ONLY => "frame-only",
+            STREAM_WINDOW => "extended",
+            _ => "unknown",
+        };
+        return Err(Error::Protocol(format!(
+            "inconsistent collective framing (local mode {mode}): check protocol version, size classes and streaming window"
+        )));
     }
     Ok(selected != 0)
 }

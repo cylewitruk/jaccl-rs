@@ -237,6 +237,7 @@ fn check_streaming_pair(
                 rank,
                 seen: vec![0; 2],
                 fail_at: None,
+                fail_consume: None,
             };
             assert_eq!(
                 group.has_extended_stream_window(),
@@ -288,7 +289,7 @@ fn streaming_pair_skew_and_failure() {
     );
 }
 
-/// Reuse slots across small, windowed and credited calls, then fail after three sends.
+/// Reuse slots across small, preposted and rolling calls, then fail before the drain.
 #[test]
 fn streaming_window_reuse_and_abort() {
     for mapped in [false, true] {
@@ -296,7 +297,8 @@ fn streaming_window_reuse_and_abort() {
             mapped,
             StreamWindow::Extended,
             &[
-                65_536, 65_537, 1_048_561, 2_097_120, 2_097_121, 1_048_577, 524_288,
+                65_536, 65_537, 1_048_561, 2_097_120, 2_097_121, 3_145_681, 4_194_240, 4_194_241,
+                1_048_577, 524_288,
             ],
             1_048_576,
             3 * 262_144,
@@ -304,7 +306,7 @@ fn streaming_window_reuse_and_abort() {
     }
 }
 
-/// A JS4 peer cannot interpret JS5's extra data in the credit lane.
+/// Standard and extended peers cannot share the same streaming schedule.
 #[test]
 fn streaming_window_requires_agreement() {
     let results = connect_ranks(
@@ -320,6 +322,54 @@ fn streaming_window_requires_agreement() {
     );
     for result in results {
         std::assert_matches!(result, Err(Error::Protocol(_)));
+    }
+}
+
+/// A callback can fail after earlier slots have been delivered and reused.
+#[test]
+fn streaming_refill_callback_failure() {
+    const WIDTH: usize = 256 * 1024 - 8;
+    // When producing slice i, the preceding slice is still in flight.
+    for (produce, consume, delivered) in [
+        (Some(0), None, 0),
+        (Some(WIDTH), None, 0),
+        (Some(4 * WIDTH), None, 3),
+        (Some(8 * WIDTH), None, 7),
+        (None, Some((0, 4 * WIDTH)), 3),
+        (None, Some((1, 4 * WIDTH)), 4),
+        (None, Some((1, 8 * WIDTH)), 8),
+    ] {
+        let results = connect_ranks(
+            ring(2, 1),
+            |rank, config| {
+                with_abort_channel(rank, config).with_stream_window(StreamWindow::Extended)
+            },
+            move |rank, group| {
+                let mut group = group.unwrap();
+                group.set_timeout(Some(Duration::from_secs(5)));
+                let mut io = Skew {
+                    rank,
+                    seen: vec![0; 2],
+                    fail_at: if rank == 0 { produce } else { None },
+                    fail_consume: if rank == 0 { consume } else { None },
+                };
+                let result = group.all_gather_with(9 * WIDTH, &mut io);
+                if result.is_err() {
+                    assert!(group.check().is_err());
+                }
+                if rank == 0 {
+                    assert_eq!(io.seen[1], delivered * WIDTH);
+                }
+                result
+            },
+        );
+        std::assert_matches!(&results[0], Err(Error::Transfer(_)));
+        if delivered == 8 {
+            // The final send is already posted when the last consumer fails.
+            std::assert_matches!(&results[1], Ok(()) | Err(Error::Aborted(_)));
+        } else {
+            std::assert_matches!(&results[1], Err(Error::Aborted(_)));
+        }
     }
 }
 
@@ -551,27 +601,62 @@ fn sequenced_pair_preserves_ring_operands() {
     assert_eq!(run(false), run(true));
 }
 
-/// A configuration mismatch or an inconsistent second vote fails setup.
+/// Check the exact offer and confirmation bytes for every streaming mode.
 #[test]
 fn sequence_negotiation_requires_consensus() {
-    for (classes, response) in [
-        (SizeClasses::Enabled, [*b"JS1+", [0; 4]]),
-        (SizeClasses::Enabled, [*b"JS2+", [0; 4]]),
-        (SizeClasses::Enabled, [*b"JS3+", [0; 4]]),
-        (SizeClasses::Enabled, [*b"JS4-", [0; 4]]),
-        (SizeClasses::Enabled, [*b"JS5+", [0; 4]]),
-        (SizeClasses::FrameOnly, [*b"JS5+", [0; 4]]),
-        (SizeClasses::Enabled, [*b"JS4+", [0; 4]]),
-        (SizeClasses::Enabled, [[0; 4], *b"JS4+"]),
-    ] {
-        let mut words = response.into_iter();
+    use side_channel::{ALL_CLASSES, FRAME_ONLY, STREAM_WINDOW};
+
+    let exchange = |offer, expected: [[u8; 4]; 2], replies: [[u8; 4]; 2]| {
+        let mut rounds = expected.into_iter().zip(replies);
         let mut channel = SideChannel::new(2, move |src: &[u8], dst: &mut [u8]| {
+            let (local, peer) = rounds.next().unwrap();
+            assert_eq!(src, local);
             dst[..4].copy_from_slice(src);
-            dst[4..].copy_from_slice(&words.next().unwrap());
+            dst[4..].copy_from_slice(&peer);
             Ok(())
         });
+        match offer {
+            ALL_CLASSES => side_channel::negotiate(&mut channel, SizeClasses::Enabled),
+            FRAME_ONLY => side_channel::negotiate(&mut channel, SizeClasses::FrameOnly),
+            _ => side_channel::confirm(&mut channel, offer),
+        }
+    };
+
+    let zero = [0; 4];
+    for (offer, word) in [
+        (ALL_CLASSES, *b"JS1S"),
+        (FRAME_ONLY, *b"JS1F"),
+        (STREAM_WINDOW, *b"JS1E"),
+    ] {
+        assert!(exchange(offer, [word, word], [word, word]).unwrap());
+        assert!(!exchange(offer, [word, zero], [zero, zero]).unwrap());
+
+        // A peer cannot change the outcome in the confirmation round.
         std::assert_matches!(
-            side_channel::negotiate(&mut channel, classes),
+            exchange(offer, [word, word], [word, zero]),
+            Err(Error::Protocol(_))
+        );
+        std::assert_matches!(
+            exchange(offer, [word, zero], [zero, word]),
+            Err(Error::Protocol(_))
+        );
+    }
+
+    // Reject conflicting modes, unsupported versions and unknown offers.
+    for (offer, peer) in [
+        (ALL_CLASSES, FRAME_ONLY),
+        (FRAME_ONLY, ALL_CLASSES),
+        (ALL_CLASSES, STREAM_WINDOW),
+        (STREAM_WINDOW, ALL_CLASSES),
+        (FRAME_ONLY, STREAM_WINDOW),
+        (STREAM_WINDOW, FRAME_ONLY),
+        (ALL_CLASSES, *b"JS2S"),
+        (STREAM_WINDOW, *b"JS2E"),
+        (ALL_CLASSES, *b"JS1?"),
+        (ALL_CLASSES, *b"????"),
+    ] {
+        std::assert_matches!(
+            exchange(offer, [offer, zero], [peer, zero]),
             Err(Error::Protocol(_))
         );
     }

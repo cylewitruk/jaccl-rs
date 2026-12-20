@@ -134,6 +134,7 @@ struct Skew {
     rank: usize,
     seen: Vec<usize>,
     fail_at: Option<usize>,
+    fail_consume: Option<(usize, usize)>,
 }
 
 impl Gather for Skew {
@@ -146,6 +147,9 @@ impl Gather for Skew {
     }
 
     fn consume(&mut self, rank: usize, offset: usize, bytes: &[u8]) -> TransportResult<()> {
+        if self.fail_consume == Some((rank, offset)) {
+            return Err(Error::InvalidArgument("consumer failed".into()));
+        }
         if self.rank == 1 && rank == 0 && offset == 0 {
             thread::sleep(Duration::from_millis(3));
         }
@@ -171,6 +175,7 @@ fn streaming_skew_and_failure() {
                 rank,
                 seen: vec![0; group.size()],
                 fail_at: None,
+                fail_consume: None,
             };
             for len in [0, 4096 * 15 + 1, 1, 4096] {
                 io.seen.fill(0);
@@ -1177,6 +1182,7 @@ fn routed_case(size: usize, edges: &[(usize, usize)], classes: SizeClasses, len:
                     rank,
                     seen: vec![0; size],
                     fail_at: None,
+                    fail_consume: None,
                 };
                 group.all_gather_with(len, &mut io).unwrap();
                 assert_eq!(io.seen, vec![len; size]);
