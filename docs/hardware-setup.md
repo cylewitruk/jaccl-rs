@@ -84,8 +84,10 @@ Collectives split large messages across multiple transfers.
 
 Mesh, ring and routed groups reuse the two 32-bit all-gathers in the
 [MLX 0.32.5 setup barrier](https://github.com/ml-explore/mlx/blob/v0.32.5/mlx/distributed/jaccl/lib/jaccl/rdma.h#L432-L436).
-The first word is the four bytes `JS4+` for all size classes or `JS4-` for
-4 KiB only. Ranks repeat a unanimous offer, otherwise they send zero.
+The first word is `JS4+` for all size classes or `JS4-` for 4 KiB only.
+Two-rank rings with all classes and `Config::with_stream_window(StreamWindow::Extended)`
+offer `JS5+` instead. Only the streaming all-gather schedule differs from
+`JS4+`. Ranks repeat a unanimous offer, otherwise they send zero.
 MLX and pre-sequencing peers send zero twice and ignore both results. One legacy
 rank selects the original format for the entire group. Conflicting nonzero
 offers or inconsistent confirmations fail setup.
@@ -112,8 +114,14 @@ With all classes enabled, a sequenced two-rank ring streams 1 through
 or when the entire input plus its 8-byte trailer occupies five through
 eight frames (16,377 through 32,760 input bytes). Otherwise send the first
 half (rounded up) right and the remainder left. Both posts use the same
-wire length, sized for the first half. All other streaming gathers and
-routed groups size posts by the wire limit.
+wire length, sized for the first half.
+
+`JS5+` also skips credits for 65,537 through 2,097,120 bytes per rank.
+Use two slices through 1,048,560 bytes and four above it. Divide the input
+by the slice count, round up and shorten only the last slice. Alternate
+right and left starting at slot zero, advancing the slot after each pair.
+Use the first slice's wire length throughout. Larger streams resume credits.
+Other streaming gathers and routed groups size posts by the wire limit.
 
 For other collectives with all classes enabled, choose a target payload
 per post from the first matching row.

@@ -7,11 +7,14 @@ It includes `fake`. Default builds include neither backend.
 cargo nextest run -p jaccl-rs --features sim -E 'test(simulation::) | test(parked_rank) | binary(simulate)'
 cargo run -p jaccl-rs --features sim --example simulate
 cargo run -p jaccl-rs --features sim --example simulate -- 1048560 1048561 1048576
+cargo run -p jaccl-rs --features sim --example simulate -- --window 1048560 1048561 1048576
 ```
 
 The example verifies both outputs and prints CSV for two-rank streaming ring
 gather. Inputs are bytes per rank. Send counts include credits. Wire bytes
-include padding and trailers, excluding hardware headers.
+include padding and trailers, excluding hardware headers. `--window` sets
+`Scenario::stream_window` for the [extended ring window](device-memory.md#posting-and-credit).
+The legacy control uses the same zero-word handshake in either run.
 
 ## Scenarios
 
@@ -61,16 +64,18 @@ against sequenced JS3 rank 0 medians at 65,540, 98,304, 131,072 and
 0–10,000 ns in 50 ns steps. The fitted costs are effective model inputs.
 
 The [calibration test](../crates/jaccl-rs/examples/simulate.rs) includes
-the fit inputs and checks the four held-out predictions. Results below
+the fit inputs and checks all six predictions at the two held-out sizes. Results below
 compare one isolated virtual call with rank 0 p50 in µs, taking the median
 of six runs with 64 warm-ups and 512 back-to-back measured calls each.
 
-| Per rank | Legacy model | Legacy measured | Sequenced model | Sequenced measured |
-| ---- | ---- | ---- | ---- | ---- |
-| 512 KiB | 81.50 | 77.31 | 85.60 | 83.83 |
-| 1 MiB | 162.99 | 152.42 | 167.10 | 160.77 |
+| Per rank | Legacy model | Legacy measured | JS3/4 model | JS3 measured | JS5 model only |
+| ---- | ---- | ---- | ---- | ---- | ---- |
+| 512 KiB | 81.50 | 77.31 | 85.60 | 83.83 | 77.03 |
+| 1 MiB | 162.99 | 152.42 | 167.10 | 160.77 | 145.90 |
 
-At 1 MiB the 8-byte trailer forces three data posts instead of two.
-The model predicts 4.10 µs of extra time against 8.35 µs measured.
+At 1 MiB the 8-byte trailer forces at least three data posts instead of two.
+JS3/4 send three data posts and three credits. JS5 sends four balanced
+data posts without credits. For JS3/4 against legacy at 1 MiB,
+the model predicts 4.10 µs of extra time against 8.35 µs measured.
 This calibration underestimates the extra post cost at both boundaries.
 Use the trace to check the protocol and measure speedups on a physical link.

@@ -4,7 +4,7 @@ use std::assert_matches;
 
 use super::pattern;
 use crate::fake::sim::{Fault, Profile, Run, Scenario, Topology};
-use crate::{Error, ReduceOp, SizeClasses};
+use crate::{Error, ReduceOp, SizeClasses, StreamWindow};
 
 /// Synthetic two-rank ring with nonzero host and wire costs.
 fn pair() -> Scenario {
@@ -16,6 +16,14 @@ fn pair() -> Scenario {
 /// Exercise host callbacks and verify both ranks' entire output.
 fn stream(s: &Scenario, n: usize) -> Run<()> {
     s.run(|group, rank| {
+        assert_eq!(
+            group.has_extended_stream_window(),
+            s.stream_window == StreamWindow::Extended
+                && !s.legacy
+                && s.classes == SizeClasses::Enabled
+                && group.is_ring()
+                && group.size() == 2
+        );
         let input = pattern(group.rank(), n);
         let mut output = vec![0; n * group.size()];
         rank.stream(group, &input, &mut output, 40)?;
@@ -57,6 +65,120 @@ fn trailer_boundaries_and_credit_cost() {
             assert!(run.finish_ns[0] < old.finish_ns[0]);
         }
     }
+}
+
+/// A two-slot queue can hold exactly 256 frames in each direction.
+/// One more payload byte than the window fits restores the credit loop.
+#[test]
+fn streaming_window_boundaries() {
+    let mut s = pair();
+    s.stream_window = StreamWindow::Extended;
+    for (n, posts) in [
+        (65_536, 2),
+        (65_537, 2),
+        (524_272, 2),
+        (524_280, 2),
+        (524_281, 2),
+        (524_288, 2),
+        (1_048_560, 2),
+        (1_048_561, 4),
+        (1_048_576, 4),
+        (2_097_120, 4),
+    ] {
+        let r = stream(&s, n);
+        assert!(r.results.iter().all(Result::is_ok));
+        let extent = (n.div_ceil(posts) + 8).next_multiple_of(16);
+        assert_eq!(r.posts.len(), 2 * posts);
+        assert!(r.posts.iter().all(|p| p.bytes == extent));
+    }
+
+    let r = stream(&s, 2_097_121);
+    assert!(r.results.iter().all(Result::is_ok));
+    assert_eq!(r.posts.iter().filter(|p| p.bytes == 1024).count(), 10);
+
+    s.legacy = true;
+    let r = stream(&s, 1_048_576);
+    assert!(r.results.iter().all(Result::is_ok));
+    assert_eq!(r.posts.iter().filter(|p| p.bytes == 4096).count(), 4);
+    assert_eq!(r.posts.iter().filter(|p| p.bytes == 524_288).count(), 4);
+}
+
+/// Only two-rank, all-class rings offer a larger window.
+#[test]
+fn streaming_window_scope() {
+    for (size, classes, n) in [
+        (2, SizeClasses::Enabled, 1),
+        (2, SizeClasses::Enabled, 4096),
+        (2, SizeClasses::Enabled, 32_760),
+        (2, SizeClasses::Enabled, 32_768),
+        (2, SizeClasses::Enabled, 65_536),
+        (2, SizeClasses::FrameOnly, 65_537),
+        (3, SizeClasses::Enabled, 65_537),
+    ] {
+        let mut s = Scenario::new(size, Topology::Ring, Profile::new(40, 800));
+        s.classes = classes;
+        let control = stream(&s, n);
+        s.stream_window = StreamWindow::Extended;
+        let enabled = stream(&s, n);
+        assert!(
+            control
+                .results
+                .iter()
+                .chain(&enabled.results)
+                .all(Result::is_ok)
+        );
+        assert_eq!(enabled.posts, control.posts);
+        assert_eq!(enabled.finish_ns, control.finish_ns);
+    }
+}
+
+/// Missing earlier posts break the sequence. A missing final post on
+/// either queue leaves the rank waiting. Neither may leak remote data.
+#[test]
+fn streaming_window_loss() {
+    for (n, posts) in [(524_288, 2), (1_048_576, 4)] {
+        for lost in 1..=posts {
+            let mut s = pair();
+            s.stream_window = StreamWindow::Extended;
+            s.faults.insert((0, 1, lost), Fault::Drop);
+            let r = s
+                .run(|group, rank| {
+                    let mut out = vec![0xee; 2 * n];
+                    let result = rank.stream(group, &vec![1; n], &mut out, 40);
+                    if group.rank() == 1 {
+                        assert!(out[..n].iter().all(|&b| b == 0xee));
+                    }
+                    result
+                })
+                .unwrap();
+            assert!(r.posts.iter().any(|p| p.fault == Some(Fault::Drop)));
+            if lost + 2 <= posts {
+                assert_matches!(&r.results[1], Err(Error::Protocol(reason)) if reason.contains("sequence"));
+            } else {
+                assert_matches!(&r.results[1], Err(Error::TimedOut(_)));
+            }
+        }
+    }
+}
+
+/// The extended window uses at most two full 128-frame slots per queue.
+#[test]
+fn streaming_window_queue_limit() {
+    let mut s = pair();
+    s.stream_window = StreamWindow::Extended;
+    let mut link = Profile::new(40, 800);
+    link.frames = 256;
+    s.links.insert((0, 1), link);
+    assert!(stream(&s, 2_097_120).results.iter().all(Result::is_ok));
+
+    link.frames = 255;
+    s.links.insert((0, 1), link);
+    assert!(
+        stream(&s, 2_097_120)
+            .results
+            .iter()
+            .any(|r| matches!(r, Err(Error::Transfer(_))))
+    );
 }
 
 /// A full-mesh gather and reductions use the same test as a line and ring.

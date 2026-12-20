@@ -2,6 +2,7 @@
 
 use std::{env, error};
 
+use jaccl_rs::StreamWindow;
 use jaccl_rs::fake::sim::{Profile, Run, Scenario, Topology};
 
 /// Assumed host copy rate in GB/s.
@@ -29,8 +30,9 @@ const SIZES: &[usize] = &[
 
 /// Run both schedules on the same modeled cable and verify every output.
 fn main() -> Result<(), Box<dyn error::Error>> {
-    let mut sizes = env::args()
-        .skip(1)
+    let mut args = env::args().skip(1).peekable();
+    let window = args.next_if(|a| a == "--window").is_some();
+    let mut sizes = args
         .map(|arg| arg.parse())
         .collect::<Result<Vec<usize>, _>>()?;
     if sizes.is_empty() {
@@ -38,6 +40,9 @@ fn main() -> Result<(), Box<dyn error::Error>> {
     }
 
     let mut scenario = reference();
+    if window {
+        scenario.stream_window = StreamWindow::Extended;
+    }
     println!("bytes_per_rank,legacy,rank0_ns,rank1_ns,rank0_posts,rank0_wire_bytes");
     for n in sizes {
         for legacy in [true, false] {
@@ -116,13 +121,21 @@ mod tests {
         }
     }
 
-    /// The two sizes excluded from fitting, legacy then sequenced in ns.
+    /// Held-out predictions for legacy, standard and extended schedules in ns.
     #[test]
     fn held_out_streaming_times() {
         let mut scenario = reference();
-        for (n, old, new) in [(524_288, 81_497, 85_602), (1_048_576, 162_994, 167_097)] {
-            for (legacy, expected) in [(true, old), (false, new)] {
+        for (n, old, standard, extended) in [
+            (524_288, 81_497, 85_602, 77_034),
+            (1_048_576, 162_994, 167_097, 145_898),
+        ] {
+            for (legacy, window, expected) in [
+                (true, StreamWindow::Standard, old),
+                (false, StreamWindow::Standard, standard),
+                (false, StreamWindow::Extended, extended),
+            ] {
                 scenario.legacy = legacy;
+                scenario.stream_window = window;
                 let r = measure(&scenario, n).unwrap();
                 assert_eq!(r.finish_ns, [expected; 2]);
             }

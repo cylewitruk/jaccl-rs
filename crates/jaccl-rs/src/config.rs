@@ -12,6 +12,17 @@ use crate::error::{Error, Result};
 /// devices rank `src` reaches rank `dst` through (empty on the diagonal).
 pub type Devices = Vec<Vec<Vec<String>>>;
 
+/// Credit-free streaming schedule offered by a two-rank ring with all size classes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StreamWindow {
+    /// Prepost the whole exchange through 64 KiB per rank.
+    #[default]
+    Standard,
+    /// Experimental. Use both slots per direction for up to 2,097,120 bytes per rank.
+    Extended,
+}
+
 /// How to form a group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -20,6 +31,7 @@ pub struct Config {
     coordinator: Option<String>,
     prefer_ring: bool,
     routed: bool,
+    stream_window: StreamWindow,
     setup_timeout: Option<Duration>,
     abort_channel: bool,
 }
@@ -55,6 +67,7 @@ impl Config {
             coordinator: None,
             prefer_ring: false,
             routed: false,
+            stream_window: StreamWindow::Standard,
             setup_timeout: None,
             abort_channel: false,
         })
@@ -140,6 +153,20 @@ impl Config {
     pub fn with_prefer_ring(mut self, prefer: bool) -> Self {
         self.prefer_ring = prefer;
         self
+    }
+
+    /// Select the streaming schedule for a two-rank ring with all size classes.
+    /// Use [`with_prefer_ring(true)`](Self::with_prefer_ring) to select a ring
+    /// over a mesh. Both sequenced peers must agree. Legacy peers retain credits.
+    #[must_use]
+    pub fn with_stream_window(mut self, window: StreamWindow) -> Self {
+        self.stream_window = window;
+        self
+    }
+
+    /// Streaming schedule to offer at setup.
+    pub fn stream_window(&self) -> StreamWindow {
+        self.stream_window
     }
 
     /// Select cooperative shortest-path routing on a connected, symmetric

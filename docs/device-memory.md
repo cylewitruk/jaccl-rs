@@ -67,6 +67,14 @@ drain queued writes.
   and pass validation before the first remote callback. No credits or
   slot refills are needed. Late peers rely on the same UC startup
   behavior as ordinary collectives.
+- **Extended two-rank window** is experimental. On both ranks use all size
+  classes and `config.with_prefer_ring(true).with_stream_window(StreamWindow::Extended)`.
+  Check `group.has_extended_stream_window()` after setup.
+  From 65,537 through 2,097,120 bytes per rank the ring preposts every
+  receive, produces and sends each slice, then consumes the local slices
+  while sends are in flight. Remote callbacks start after all completions
+  pass validation. Both consumers see increasing offsets. Validate late
+  receivers on the target hardware before relying on this mode.
 - **Other ring transfers** send data right and credits left. Post a data
   receive before granting credit. Wait for the right neighbour's credit
   and post the next credit receive before sending. Two data slots and
@@ -75,6 +83,14 @@ drain queued writes.
 - **[Routed groups](routing.md#work-per-operation)** broadcast each source
   over its own tree. Relays retain chunks needed by delayed branches.
   Consumers need no readback path.
+
+With the [hardware environment](hardware-setup.md) configured, run this
+on both ranks to check the extended schedule and a delayed receiver.
+It fails if the group did not negotiate the window.
+
+```sh
+cargo run --locked --release -p jaccl-rs --example conformance -- window
+```
 
 ## Channels
 

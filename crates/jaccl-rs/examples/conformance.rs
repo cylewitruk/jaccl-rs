@@ -17,7 +17,7 @@ use channel::{Held, Result, Slots};
 use jaccl_rs::channel::HEADER_BYTES;
 use jaccl_rs::{
     Backend, Channel, ChannelOptions, ChannelSet, Config, FailureDomain, Group, RdmaBackend,
-    RdmaLink, ReduceOp, SetupContext, SizeClasses, TcpAllGather, ZeroCopy,
+    RdmaLink, ReduceOp, SetupContext, SizeClasses, StreamWindow, TcpAllGather, ZeroCopy,
 };
 
 use pattern::pattern;
@@ -445,7 +445,39 @@ fn main() -> Result {
     if let Some(peer) = args.next() {
         return local_ranks(&mode, &peer, args);
     }
+    let rank = config.rank();
     match mode.as_str() {
+        "window" => {
+            let config = config
+                .with_prefer_ring(true)
+                .with_stream_window(StreamWindow::Extended)
+                .with_abort_channel(true);
+            let mut group = Group::connect(&mut provider()?, &config, SizeClasses::detect())?;
+            if !group.has_extended_stream_window() {
+                return Err(
+                    "window requires two sequenced ring ranks with all size classes".into(),
+                );
+            }
+            group.set_timeout(Some(LIMIT));
+            println!("rank {} negotiated JS5+", config.rank());
+            for len in [
+                65_536, 65_537, 524_288, 1_048_560, 1_048_561, 1_048_576, 2_097_120, 2_097_121,
+            ] {
+                let input = pattern(config.rank(), len);
+                let mut out = vec![0; len * 2];
+                if len == 2_097_120 {
+                    group.barrier()?;
+                    if rank == 1 {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                group.all_gather_memory(&mut &input[..], &mut out[..])?;
+                for (rank, part) in out.chunks_exact(len).enumerate() {
+                    assert!(part == pattern(rank, len), "window gather {rank} len={len}");
+                }
+            }
+            group.close()?;
+        }
         "group" | "smoke" | "custom" => {
             let group = if mode == "custom" {
                 let tcp = TcpAllGather::connect_until(
@@ -470,8 +502,8 @@ fn main() -> Result {
         )?,
         "relay" => relay(&config)?,
         "regions" => regions(&config)?,
-        _ => return Err("select group, smoke, custom, channels, relay or regions".into()),
+        _ => return Err("select group, window, smoke, custom, channels, relay or regions".into()),
     }
-    println!("PASS {mode} rank {}", config.rank());
+    println!("PASS {mode} rank {rank}");
     Ok(())
 }
