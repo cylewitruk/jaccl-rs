@@ -11,6 +11,7 @@ use crate::data::check_len;
 use crate::element;
 use crate::link::{self, Conn, Pool, Slots};
 use crate::memory::{Sink, Transfer};
+use crate::side_channel;
 use crate::split;
 use crate::wire::{BUFFER_SIZES, FRAME_SIZE, MAX_BUFFER_SIZE, NUM_BUFFERS, WorkId};
 use crate::{
@@ -97,24 +98,26 @@ struct Wire<L: Link> {
 }
 
 impl<L: Link> Wire<L> {
-    /// Pick the largest class fitting the remaining whole frames. Both ends
-    /// derive the tail independently, with at most one frame of padding.
+    /// Sequenced hops use a balanced pipeline. Legacy peers choose the
+    /// largest class fitting the remaining whole frames at each step.
     fn chunks(
-        &self,
+        &mut self,
         bytes: usize,
         relayed: bool,
     ) -> impl Iterator<Item = (Batch, usize, usize)> + use<L> {
         let classes = self.classes;
         let stride = self.peers.len() * 3;
         let limit = if relayed { 64 * 1024 } else { MAX_BUFFER_SIZE };
+        let fixed = self.pool.sequenced_framing(classes, bytes, limit);
         let mut offset = 0;
         std::iter::from_fn(move || {
             let remaining = bytes - offset;
             if remaining == 0 {
                 return None;
             }
-            let (class, capacity) =
-                classes.buffer_for(remaining.min(limit).next_multiple_of(FRAME_SIZE));
+            let (class, capacity) = fixed.unwrap_or_else(|| {
+                classes.buffer_for(remaining.min(limit).next_multiple_of(FRAME_SIZE))
+            });
             let batch = Batch {
                 base: class * NUM_BUFFERS * stride,
                 stride,
@@ -127,7 +130,7 @@ impl<L: Link> Wire<L> {
     }
 
     /// Coalesce up to two adjacent chunks of equal capacity.
-    fn windows(&self, bytes: usize, relayed: bool) -> impl Iterator<Item = Window> + use<L> {
+    fn windows(&mut self, bytes: usize, relayed: bool) -> impl Iterator<Item = Window> + use<L> {
         let mut chunks = self.chunks(bytes, relayed).peekable();
         std::iter::from_fn(move || {
             let (batch, offset, width) = chunks.next()?;
@@ -206,7 +209,7 @@ impl<L: Link> Wire<L> {
         self.pool.recv(
             slot,
             self.peers[peer].as_mut().expect("planned neighbour"),
-            WorkId::recv(0, 0),
+            WorkId::recv(0, peer),
         )
     }
 
@@ -215,7 +218,7 @@ impl<L: Link> Wire<L> {
         self.pool.send_one(
             slot,
             self.peers[peer].as_mut().expect("planned neighbour"),
-            WorkId::send(0, 0),
+            WorkId::send(0, peer),
         )
     }
 
@@ -385,7 +388,9 @@ impl<L: Link> Routed<L> {
         let (_, max) = classes.buffer_for(MAX_BUFFER_SIZE);
         let saved = vec![vec![0; NUM_BUFFERS * max]; plan.saved];
         let scratch = vec![0; NUM_BUFFERS * max / 8];
-        channel.barrier()?;
+        if side_channel::negotiate(&mut channel, classes)? {
+            wire.pool.enable_sequences(size, None);
+        }
         Ok(Self {
             rank,
             plan,
@@ -408,6 +413,11 @@ impl<L: Link> Routed<L> {
     /// Shared group failure state.
     pub fn failure(&self) -> &Arc<Failure> {
         &self.failure
+    }
+
+    /// Whether all ranks agreed to check sequence numbers on data posts.
+    pub fn is_sequenced(&self) -> bool {
+        self.wire.pool.is_sequenced()
     }
 
     /// Reject bad point-to-point endpoints before posting.

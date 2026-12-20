@@ -28,9 +28,10 @@ use crate::wire::SizeClasses;
 /// Collectives must be called in the same order, with matching lengths, on
 /// every rank. Like JACCL, nothing times out by default: a missing peer
 /// blocks the caller, though a queue pair entering an error state is
-/// detected. UC data posts carry no operation ID. After silent loss a
-/// later post can satisfy an earlier receive. To isolate calls use
-/// [`control_barrier`](Self::control_barrier) between them. jaccl-rs adds:
+/// detected. [Sequenced groups](Self::is_sequenced) reject out-of-order
+/// posts before using their payload. A missing final post still needs a
+/// timeout. With legacy peers a later post can satisfy an earlier receive
+/// after silent loss. jaccl-rs adds:
 ///
 /// - a per-call [timeout](Self::set_timeout) and an absolute
 ///   [deadline](Self::set_deadline);
@@ -209,6 +210,12 @@ impl<L: Link> Group<L> {
     /// Number of ranks.
     pub fn size(&self) -> usize {
         delegate!(&self.topology, group => group.size())
+    }
+
+    /// Whether every rank negotiated per-post loss detection. Groups with
+    /// an MLX or legacy peer use the original unsequenced data format.
+    pub fn is_sequenced(&self) -> bool {
+        delegate!(&self.topology, group => group.is_sequenced())
     }
 
     /// Whether the group uses the ring protocol.
@@ -484,8 +491,8 @@ impl<L: Link> Group<L> {
         self.run(|topology| delegate!(topology, group => group.recv_into(out, src)))
     }
 
-    /// Waits for every rank on the data links. For isolation after silent
-    /// send loss, use [`control_barrier`](Self::control_barrier).
+    /// Waits for every rank on the data links. For independent confirmation
+    /// over TCP use [`control_barrier`](Self::control_barrier).
     pub fn barrier(&mut self) -> Result<()> {
         self.run(|topology| delegate!(topology, group => group.barrier()))
     }

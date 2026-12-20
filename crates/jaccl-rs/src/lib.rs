@@ -40,6 +40,12 @@
 //! - Matching algorithms, wire splits and size thresholds keep sends
 //!   and receives aligned across ranks.
 //!
+//! When all peers support [sequencing](Group::is_sequenced), sends
+//! include sequence trailers and end on a 16-byte boundary. Receives
+//! reserve whole frames. A gap stops the group before the mismatched
+//! payload is used. A missing final post still requires a
+//! [timeout](Group::set_timeout).
+//!
 //! Collectives reuse registered slots. On Linux, ordinary reads and
 //! writes copy through the kernel. Use [`RdmaBackend`] to request mapped
 //! DMA buffers for collectives and channels. See the

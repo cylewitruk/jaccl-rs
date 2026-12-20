@@ -166,7 +166,10 @@ links before Apple links and confirms release over the setup connection.
 A successful close cannot guarantee that firmware will reopen a tunnel.
 
 For raw Apple sends to Linux, avoid final frames of 1–12 bytes. These
-transfers can stall. Collectives send whole slots. Linux channel receivers
+transfers can stall. Legacy collectives send whole frames. [Sequenced
+collectives](hardware-setup.md#sequence-negotiation) send 16-byte multiples
+and post whole-frame receives, including in the RX mapping. Short sequenced
+sends are not yet validated on Linux hardware. Linux channel receivers
 request a minimum of 13 bytes in the last frame for in-place sends.
 Use `Channel::region_bytes` for sizing. Raw `Link` calls have no padding
 protocol.

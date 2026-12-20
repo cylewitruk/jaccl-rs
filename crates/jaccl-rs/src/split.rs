@@ -53,7 +53,10 @@ pub fn stream(
     single(failure, || {
         run().map_err(|error| {
             let error = match error {
-                Error::Transfer(_) | Error::Aborted(_) | Error::TimedOut(_) => error,
+                Error::Protocol(_)
+                | Error::Transfer(_)
+                | Error::Aborted(_)
+                | Error::TimedOut(_) => error,
                 _ => Error::Transfer(error.to_string()),
             };
             failure.record(error)
