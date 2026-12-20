@@ -4,6 +4,49 @@ Changes to `jaccl-rs` and `jaccl-rs-ffi`, which are released together.
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/cylewitruk/jaccl-rs/compare/v0.3.1...v0.4.0) - 2026-12-20
+
+### Added
+
+- receive and gather directly into uninitialized output buffers ([#50](https://github.com/cylewitruk/jaccl-rs/pull/50))
+- route collectives and cooperative transfers over sparse graphs ([#47](https://github.com/cylewitruk/jaccl-rs/pull/47))
+- expose registered channels, streaming gather and typed reductions in C ([#46](https://github.com/cylewitruk/jaccl-rs/pull/46))
+- support Linux Thunderbolt RDMA over the tb_uc service ([#44](https://github.com/cylewitruk/jaccl-rs/pull/44))
+- acknowledge collective shutdown and retry TCP store connections ([#42](https://github.com/cylewitruk/jaccl-rs/pull/42))
+- simulate collective transfers with deterministic virtual time ([#62](https://github.com/cylewitruk/jaccl-rs/pull/62))
+- negotiate sequencing to detect lost collective transfers ([#61](https://github.com/cylewitruk/jaccl-rs/pull/61))
+- route asynchronous channels and support local router placement ([#48](https://github.com/cylewitruk/jaccl-rs/pull/48))
+- [**breaking**] stream all-gather through registered slots and support device memory ([#45](https://github.com/cylewitruk/jaccl-rs/pull/45))
+
+### Changed
+
+- remove the credit fallback for large two-rank streaming gathers ([#64](https://github.com/cylewitruk/jaccl-rs/pull/64))
+- extend credit-free streaming all-gather on two-rank rings ([#63](https://github.com/cylewitruk/jaccl-rs/pull/63))
+- reuse channel buffers and bound reply polling ([#43](https://github.com/cylewitruk/jaccl-rs/pull/43))
+- avoid redundant local copies in mesh all-reduce ([#38](https://github.com/cylewitruk/jaccl-rs/pull/38))
+
+### Documentation
+
+- install the Linux driver and include upgrade notes in releases ([#55](https://github.com/cylewitruk/jaccl-rs/pull/55))
+
+### Fixed
+
+- detect dropped channel messages and add a collective control barrier ([#60](https://github.com/cylewitruk/jaccl-rs/pull/60))
+- restore default macOS builds and verify release packages ([#52](https://github.com/cylewitruk/jaccl-rs/pull/52))
+- report peer disconnects consistently across channel control threads ([#51](https://github.com/cylewitruk/jaccl-rs/pull/51))
+
+### Breaking changes
+
+- Custom `Link` implementations now require `frozen_bytes`. On Linux, `RdmaLink` no longer implements `UnwindSafe` or `RefUnwindSafe`. With the `fake` feature, `fake::FakeBuf` is now a type alias. Its import path is unchanged. ([#55](https://github.com/cylewitruk/jaccl-rs/pull/55))
+
+### Upgrade notes
+
+- [#55](https://github.com/cylewitruk/jaccl-rs/pull/55)
+
+  - Implement `fn frozen_bytes(buf: &Self::Frozen) -> &[u8]` on custom providers. Return the entire frozen buffer as a read-only slice, including while a send is in flight. Built-in providers already do this.
+  - If you catch panics on Linux, keep the link outside the closure or create and drop it inside the closure. Avoid reusing a link after a panic.
+  - For mixed Linux and macOS groups, upgrade all ranks together and install the [compatible Linux driver](https://github.com/cylewitruk/linux-thunderbolt-rdma/tree/726369b51582ef615c213479f34f714142706536) on each Linux host.
+
 ## [0.3.1](https://github.com/cylewitruk/jaccl-rs/compare/v0.3.0...v0.3.1) - 2026-12-16
 
 ### Changed
