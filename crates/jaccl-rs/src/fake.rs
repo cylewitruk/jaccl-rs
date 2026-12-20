@@ -12,6 +12,9 @@
     reason = "test double; poisoned locks are test failures"
 )]
 
+#[cfg(feature = "sim")]
+pub mod sim;
+
 use crate::host::HostBuf;
 use core::ptr::NonNull;
 #[cfg(test)]
@@ -307,6 +310,8 @@ impl Backend for FakeBackend {
         Ok(FakeLink {
             device: device.to_owned(),
             posted: 0,
+            #[cfg(feature = "sim")]
+            simulation: None,
             qpn,
             #[cfg(test)]
             assumed_frame_limits: (false, false),
@@ -325,6 +330,8 @@ pub struct FakeLink {
     pub assumed_frame_limits: (bool, bool),
     device: String,
     posted: u64,
+    #[cfg(feature = "sim")]
+    simulation: Option<sim::Port>,
     qpn: u32,
     ep: Arc<Endpoint>,
     peer: Option<Arc<Endpoint>>,
@@ -333,6 +340,24 @@ pub struct FakeLink {
 }
 
 impl FakeLink {
+    /// Drain ready events before invoking any callback.
+    fn completions(&self, max: usize) -> Vec<Done> {
+        if self.fabric.held.load(Ordering::Acquire) {
+            thread::yield_now();
+            return Vec::new();
+        }
+        let done: Vec<Done> = {
+            let mut state = self.ep.lock();
+            let n = max.min(state.cq.len());
+            state.cq.drain(..n).collect()
+        };
+        if done.is_empty() {
+            // Let peers run when ranks outnumber cores.
+            thread::yield_now();
+        }
+        done
+    }
+
     fn registered(&self, buf: &FakeBuf) -> Result<()> {
         if self.can_post(buf) {
             Ok(())
@@ -478,6 +503,10 @@ impl Link for FakeLink {
         }
         let qpn = u32::try_from(remote.queue_pair_number)
             .map_err(|_| Error::Protocol("bad qpn".into()))?;
+        #[cfg(feature = "sim")]
+        if let Some(port) = &mut self.simulation {
+            port.peer = qpn;
+        }
         let peer = self.fabric.endpoints.lock().unwrap().get(&qpn).cloned();
         self.peer = Some(peer.ok_or_else(|| Error::Protocol(format!("no qp {qpn}")))?);
         Ok(())
@@ -493,6 +522,10 @@ impl Link for FakeLink {
         self.fabric.inject(Stage::PostSend)?;
         self.registered(buf)?;
         let peer = self.peer()?;
+        #[cfg(feature = "sim")]
+        if let Some(port) = &self.simulation {
+            return port.send(buf, tag);
+        }
         let ordinal = self.posted;
         let matched = {
             let mut state = peer.lock();
@@ -523,6 +556,10 @@ impl Link for FakeLink {
         self.fabric.inject(Stage::PostRecv)?;
         self.registered(&buf)?;
         self.peer()?;
+        #[cfg(feature = "sim")]
+        if let Some(port) = &self.simulation {
+            return port.receive(buf, tag);
+        }
         let matched = {
             let mut state = self.ep.lock();
             if let Some(incoming) = state.incoming.pop_front() {
@@ -545,19 +582,14 @@ impl Link for FakeLink {
         max: usize,
         mut on_completion: impl FnMut(u64, Option<(FakeBuf, usize)>),
     ) -> Result<usize> {
-        if self.fabric.held.load(Ordering::Acquire) {
-            thread::yield_now();
-            return Ok(0);
-        }
-        let done: Vec<Done> = {
-            let mut state = self.ep.lock();
-            let n = max.min(state.cq.len());
-            state.cq.drain(..n).collect()
+        #[cfg(feature = "sim")]
+        let done = match &self.simulation {
+            Some(port) => port.poll(max)?,
+            None => self.completions(max),
         };
-        if done.is_empty() {
-            // Let peers run when ranks outnumber cores.
-            thread::yield_now();
-        }
+        #[cfg(not(feature = "sim"))]
+        let done = self.completions(max);
+
         let n = done.len();
         for done in done {
             match done {
@@ -653,15 +685,15 @@ pub fn local_all_gathers(size: usize) -> Vec<impl AllGather + 'static> {
         .collect()
 }
 
-/// In all-classes groups, rank one can emulate an older peer at the setup barrier.
-#[cfg(test)]
-pub fn offers(size: usize, legacy: bool) -> Vec<impl AllGather> {
+/// Rank one can emulate an older peer at the setup barrier.
+#[cfg(any(test, feature = "sim"))]
+pub(super) fn offers(size: usize, legacy: bool) -> Vec<impl AllGather> {
     local_all_gathers(size)
         .into_iter()
         .enumerate()
         .map(|(rank, mut gather)| {
             move |src: &[u8], dst: &mut [u8]| {
-                let src = if legacy && rank == 1 && src == b"JS4+" {
+                let src = if legacy && rank == 1 && matches!(src, b"JS4+" | b"JS4-") {
                     &[0; 4]
                 } else {
                     src

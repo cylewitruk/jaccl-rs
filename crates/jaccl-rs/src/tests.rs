@@ -1,6 +1,8 @@
 //! Collectives across in-process ranks on fake links.
 
 mod sequences;
+#[cfg(feature = "sim")]
+mod simulation;
 
 use std::mem::MaybeUninit;
 use std::net::TcpListener;

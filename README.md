@@ -169,6 +169,10 @@ names per direction and check `pending_drops()` after the test. This
 simulates loss of whole posts. Frame damage, DMA timing and controller
 recovery require hardware.
 
+Use the [collective simulator](docs/simulation.md) for deterministic
+virtual time, mixed link rates, queue budgets and fault injection without
+a second machine.
+
 ## License
 
 Licensed under either of
