@@ -437,6 +437,8 @@ pub const FINISHED: u8 = 7;
 pub const RELEASED: u8 = 8;
 /// All remaining providers have dropped their links.
 pub const CLOSED: u8 = 9;
+/// Repeatable group barrier, independent of the UC data queues and shutdown.
+pub const CONTROL_BARRIER: u8 = 10;
 /// Longest reason sent in an abort frame.
 const MAX_REASON: usize = 1024;
 /// Bound on every write to the control connection after setup (credit,
@@ -513,15 +515,15 @@ impl Peers {
     /// writer (nothing follows it either); the caller records the error,
     /// which aborts the peers and shuts the connections down.
     fn frame(&self, kind: u8, words: &[u64]) -> io::Result<()> {
-        self.frame_until(kind, words, None)
-    }
-
-    /// Apply both the per-write bound and the collective close deadline.
-    fn frame_until(&self, kind: u8, words: &[u64], deadline: Option<Instant>) -> io::Result<()> {
         let mut frame = vec![kind];
         for word in words {
             frame.extend_from_slice(&word.to_le_bytes());
         }
+        self.frame_until(&frame, None)
+    }
+
+    /// Apply both the per-write bound and the collective deadline.
+    fn frame_until(&self, frame: &[u8], deadline: Option<Instant>) -> io::Result<()> {
         for outbound in &self.outbound {
             let mut writer = outbound
                 .writer
@@ -531,7 +533,7 @@ impl Peers {
                 return Err(io::ErrorKind::NotConnected.into());
             }
             let bound = Instant::now() + CONTROL_WRITE_TIMEOUT;
-            writer.send(&frame, Some(deadline.map_or(bound, |end| end.min(bound))))?;
+            writer.send(frame, Some(deadline.map_or(bound, |end| end.min(bound))))?;
         }
         Ok(())
     }
@@ -749,31 +751,40 @@ impl AbortChannel {
     pub fn rendezvous(
         &self,
         rank: usize,
-        shutdown: &[Receiver<u8>],
+        receivers: &[Receiver<u8>],
         phase: u8,
         deadline: Option<Instant>,
     ) -> Result<()> {
+        let operation = if phase == CONTROL_BARRIER {
+            "control barrier"
+        } else {
+            "group close"
+        };
         if rank != 0 {
-            self.peers.frame_until(phase, &[], deadline)?;
+            self.peers.frame_until(&[phase], deadline)?;
         }
-        for rx in shutdown {
+        for rx in receivers {
             let got = match remaining(deadline)? {
                 Some(wait) => rx.recv_timeout(wait),
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match got {
                 Ok(value) if value == phase => (),
-                Ok(_) => return Err(Error::Protocol("out-of-order group close".into())),
+                Ok(other) => {
+                    return Err(Error::Protocol(format!(
+                        "mismatched group control phase: expected {phase}, received {other}"
+                    )));
+                }
                 Err(RecvTimeoutError::Timeout) => {
-                    return Err(Error::TimedOut("group close".into()));
+                    return Err(Error::TimedOut(operation.into()));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    return Err(Error::Aborted("peer left during group close".into()));
+                    return Err(Error::Aborted(format!("peer left during {operation}")));
                 }
             }
         }
         if rank == 0 {
-            self.peers.frame_until(phase, &[], deadline)?;
+            self.peers.frame_until(&[phase], deadline)?;
         }
         Ok(())
     }
@@ -851,9 +862,9 @@ fn watch(
     let reason = loop {
         let mut kind = [0];
         match reader.read_exact(&mut kind) {
-            Ok(()) if matches!(kind[0], FINISHED | RELEASED | CLOSED) => {
+            Ok(()) if matches!(kind[0], FINISHED | RELEASED | CLOSED | CONTROL_BARRIER) => {
                 if phases.is_none_or(|tx| tx.try_send(kind[0]).is_err()) {
-                    break format!("unexpected group close from {peer}");
+                    break format!("unexpected group control phase from {peer}");
                 }
             }
             Ok(()) if kind[0] == CREDIT_FRAME => {

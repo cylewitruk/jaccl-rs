@@ -56,7 +56,7 @@ impl Topology {
                             Vec::new()
                         } else {
                             (0..self.wires)
-                                .map(|wire| format!("rdma_en{wire}"))
+                                .map(|wire| format!("{src}/{dst}/{wire}"))
                                 .collect()
                         }
                     })
@@ -805,13 +805,22 @@ fn connect_ranks<T: Send + 'static>(
     configure: impl Fn(usize, Config) -> Config + Send + Sync + 'static,
     f: impl Fn(usize, crate::Result<Group<FakeLink>>) -> T + Send + Sync + 'static,
 ) -> Vec<T> {
-    let fabric = Arc::new(Fabric::default());
+    connect_ranks_on(&Arc::default(), topology, configure, f)
+}
+
+/// Like [`connect_ranks`], with a fabric the caller can arm and inspect.
+fn connect_ranks_on<T: Send + 'static>(
+    fabric: &Arc<Fabric>,
+    topology: Topology,
+    configure: impl Fn(usize, Config) -> Config + Send + Sync + 'static,
+    f: impl Fn(usize, crate::Result<Group<FakeLink>>) -> T + Send + Sync + 'static,
+) -> Vec<T> {
     let addr = coordinator();
     let (configure, f) = (Arc::new(configure), Arc::new(f));
     let handles: Vec<_> = (0..topology.size)
         .map(|rank| {
             let (fabric, addr, configure, f) = (
-                Arc::clone(&fabric),
+                Arc::clone(fabric),
                 addr.clone(),
                 Arc::clone(&configure),
                 Arc::clone(&f),
@@ -933,6 +942,139 @@ fn a_timeout_aborts_the_peers_too() {
             group.set_timeout(Some(Duration::from_millis(100)));
         }
         group.recv(&mut [0; 64], 1 - rank)
+    });
+    std::assert_matches!(&results[0], Err(Error::TimedOut(_)));
+    std::assert_matches!(&results[1], Err(Error::Aborted(_)));
+}
+
+/// The rank that received everything must still wait for its peer at close.
+#[test]
+fn silent_loss_in_all_gather_aborts_the_sender_at_close() {
+    let fabric = Arc::new(Fabric::default());
+    fabric.drop_send("0/1/0", 1);
+    let results = connect_ranks_on(&fabric, mesh(2, 1), with_abort_channel, |rank, group| {
+        let mut group = group.unwrap();
+        group.set_timeout(Some(if rank == 1 {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(5)
+        }));
+        let mut out = [0; 128];
+        let call = group.all_gather(&[7; 64], &mut out);
+        if rank == 0 {
+            assert_eq!(out, [7; 128]);
+        }
+        (call, group.close())
+    });
+    assert_eq!(fabric.pending_drops(), 0);
+    std::assert_matches!(&results[0], (Ok(()), Err(Error::Aborted(_))));
+    std::assert_matches!(
+        &results[1],
+        (Err(Error::TimedOut(_)), Err(Error::TimedOut(_)))
+    );
+    assert_eq!(fabric.live_links(), 0);
+}
+
+/// A later, equal-size call must never fill a stale receive across a control barrier.
+#[test]
+fn silent_loss_stops_the_next_collective_at_the_control_barrier() {
+    for sender in 0..2 {
+        let fabric = Arc::new(Fabric::default());
+        let receiver = 1 - sender;
+        fabric.drop_send(&format!("{sender}/{receiver}/0"), 1);
+        let results = connect_ranks_on(
+            &fabric,
+            mesh(2, 1),
+            with_abort_channel,
+            move |rank, group| {
+                let mut group = group.unwrap();
+                group.set_timeout(Some(if rank == receiver {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_secs(5)
+                }));
+                let mut out = [0; 128];
+                let first = group.all_gather(&[1; 64], &mut out);
+                let boundary = group.control_barrier();
+                let next = group.all_gather(&[2; 64], &mut out);
+                (first, boundary, next)
+            },
+        );
+        assert_eq!(fabric.pending_drops(), 0);
+        std::assert_matches!(
+            &results[sender],
+            (Ok(()), Err(Error::Aborted(_)), Err(Error::Aborted(_)))
+        );
+        std::assert_matches!(
+            &results[receiver],
+            (
+                Err(Error::TimedOut(_)),
+                Err(Error::TimedOut(_)),
+                Err(Error::TimedOut(_))
+            )
+        );
+        assert_eq!(fabric.live_links(), 0);
+    }
+}
+
+/// Repeated control phases neither post UC data nor acknowledge a later close.
+#[test]
+fn control_barrier_repeats_before_close() {
+    let fabric = Arc::new(Fabric::default());
+    let results = connect_ranks_on(&fabric, mesh(3, 1), with_abort_channel, |_, group| {
+        let mut group = group?;
+        group.set_timeout(Some(Duration::from_secs(5)));
+        for _ in 0..16 {
+            group.control_barrier()?;
+        }
+        group.close()
+    });
+    for result in results {
+        result.unwrap();
+    }
+    assert_eq!(fabric.steps(Stage::PostSend), 0);
+}
+
+/// Reject an unsupported barrier before posting, leaving normal calls usable.
+#[test]
+fn control_barrier_requires_the_abort_channel() {
+    mesh(2, 1).run(|_, group| {
+        std::assert_matches!(group.control_barrier(), Err(Error::InvalidArgument(_)));
+        group.set_timeout(Some(Duration::from_secs(5)));
+        group.barrier().unwrap();
+    });
+}
+
+/// Neither a shutdown acknowledgement nor a barrier can stand in for the other.
+#[test]
+fn control_barrier_rejects_a_close() {
+    let results = connect_ranks(mesh(2, 1), with_abort_channel, |rank, group| {
+        let mut group = group?;
+        group.set_timeout(Some(Duration::from_secs(5)));
+        if rank == 0 {
+            group.control_barrier()
+        } else {
+            group.close()
+        }
+    });
+    std::assert_matches!(&results[0], Err(Error::Protocol(_)));
+    std::assert_matches!(&results[1], Err(Error::Aborted(_)));
+}
+
+/// A control timeout sticks and wakes the rank waiting on the data link.
+#[test]
+fn control_barrier_timeout_aborts_a_missing_participant() {
+    let results = connect_ranks(mesh(2, 1), with_abort_channel, |rank, group| {
+        let mut group = group.unwrap();
+        if rank == 0 {
+            group.set_deadline(Some(Instant::now() + Duration::from_millis(100)));
+            std::assert_matches!(group.control_barrier(), Err(Error::TimedOut(_)));
+            group.set_deadline(None);
+            group.check()
+        } else {
+            group.set_timeout(Some(Duration::from_secs(5)));
+            group.recv(&mut [0; 64], 0)
+        }
     });
     std::assert_matches!(&results[0], Err(Error::TimedOut(_)));
     std::assert_matches!(&results[1], Err(Error::Aborted(_)));
@@ -1300,15 +1442,15 @@ fn close_obeys_deadline() {
 /// An abort handle must wake an outstanding control read even with no
 /// deadline. Keep the peer alive until the call has returned.
 #[test]
-fn abort_wakes_group_close() {
-    for abort in [false, true] {
+fn abort_wakes_group_control_waits() {
+    for (abort, barrier) in [(false, false), (true, false), (true, true)] {
         let (finished, wait) = mpsc::channel();
         let wait = Mutex::new(wait);
         let results = connect_ranks(
             mesh(2, 1),
             move |_, config| config.with_abort_channel(abort),
             move |rank, group| {
-                let group = group.unwrap();
+                let mut group = group.unwrap();
                 if rank == 1 {
                     wait.lock()
                         .unwrap()
@@ -1320,9 +1462,13 @@ fn abort_wakes_group_close() {
                 let handle = group.abort_handle();
                 let watchdog = thread::spawn(move || {
                     thread::sleep(Duration::from_millis(150));
-                    handle.abort("cancel close");
+                    handle.abort("cancel control wait");
                 });
-                let result = group.close();
+                let result = if barrier {
+                    group.control_barrier()
+                } else {
+                    group.close()
+                };
                 finished.send(()).unwrap();
                 watchdog.join().unwrap();
                 result

@@ -218,6 +218,49 @@ fn forwarding_failure_aborts_request() {
     assert_eq!(fabric.live_links(), 0);
 }
 
+/// A silent loss at the second hop must unwind idle relays too.
+#[test]
+fn silent_loss_at_a_relay_aborts_the_route() {
+    let fabric = Arc::new(Fabric::default());
+    let mut sets = connect(&fabric, 3, &[(0, 1), (1, 2)], |r, p| {
+        (r.abs_diff(p) == 2).then_some(ChannelOptions::default())
+    })
+    .into_iter()
+    .map(Result::unwrap);
+    let src = sets.next().unwrap();
+    let relay = sets.next().unwrap();
+    let dst = sets.next().unwrap();
+
+    fabric.drop_send("1/2", 1);
+    let ch = src.channel(2).unwrap();
+    let ticket = ch.try_submit(13, b"lost").unwrap();
+    let deadline = cx().deadline().unwrap();
+    while fabric.pending_drops() != 0 {
+        assert!(Instant::now() < deadline, "relay never posted");
+        thread::yield_now();
+    }
+    relay.check().unwrap();
+    std::assert_matches!(
+        dst.channel(0).unwrap().try_serve(&mut [0; 4]),
+        Err(Error::WouldBlock)
+    );
+
+    let soon = Some(Instant::now() + Duration::from_millis(100));
+    std::assert_matches!(ch.wait(ticket, &mut [0; 8], soon), Err(Error::TimedOut(_)));
+    std::assert_matches!(ch.check(), Err(Error::TimedOut(_)));
+
+    // Observe propagation before teardown can itself abort the route.
+    for set in [&relay, &dst] {
+        while set.check().is_ok() {
+            assert!(Instant::now() < deadline, "abort did not reach a rank");
+            thread::yield_now();
+        }
+        std::assert_matches!(set.check(), Err(Error::Aborted(_)));
+    }
+    drop((src, relay, dst));
+    assert_eq!(fabric.live_links(), 0);
+}
+
 /// A bad logical edge must unwind the already open physical links.
 #[test]
 fn asymmetric_logical_peers_fail_setup() {

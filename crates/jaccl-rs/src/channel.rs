@@ -22,6 +22,11 @@
 //! The driver uses the control connection for idle credits, aborts and
 //! the final exchange of send counts and delivery acknowledgements.
 //!
+//! First segments carry consecutive IDs. A gap faults the channel. A
+//! missing continuation, last message or credit can leave a call waiting.
+//! Set deadlines and [close](Channel::close) or abort a stalled channel.
+//! [Flushing](Channel::flush) confirms local completion only.
+//!
 //! [`Channel::submit_into`] and [`Channel::exchange`] copy reply segments
 //! into the caller's destination as they arrive. A blocking caller waiting
 //! for a specific reply polls for up to 1 ms before yielding. The lock
