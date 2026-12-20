@@ -28,7 +28,9 @@ use crate::wire::SizeClasses;
 /// Collectives must be called in the same order, with matching lengths, on
 /// every rank. Like JACCL, nothing times out by default: a missing peer
 /// blocks the caller, though a queue pair entering an error state is
-/// detected. jaccl-rs adds:
+/// detected. UC data posts carry no operation ID. After silent loss a
+/// later post can satisfy an earlier receive. To isolate calls use
+/// [`control_barrier`](Self::control_barrier) between them. jaccl-rs adds:
 ///
 /// - a per-call [timeout](Self::set_timeout) and an absolute
 ///   [deadline](Self::set_deadline);
@@ -482,9 +484,60 @@ impl<L: Link> Group<L> {
         self.run(|topology| delegate!(topology, group => group.recv_into(out, src)))
     }
 
-    /// Waits for every rank.
+    /// Waits for every rank on the data links. For isolation after silent
+    /// send loss, use [`control_barrier`](Self::control_barrier).
     pub fn barrier(&mut self) -> Result<()> {
         self.run(|topology| delegate!(topology, group => group.barrier()))
+    }
+
+    /// Waits for every rank on the TCP [abort channel](Config::with_abort_channel).
+    ///
+    /// Call on every rank after a matching operation, before using its output
+    /// or posting the next operation. If a receive is missing, no rank can
+    /// start the next transfer and accidentally satisfy it. Set a
+    /// [timeout](Self::set_timeout) to bound the wait. This adds a control
+    /// round trip. It cannot verify payload integrity or separate operations
+    /// within a batch.
+    ///
+    /// Every peer must support this barrier and enable the abort channel.
+    /// Without the channel, this returns [`Error::InvalidArgument`] and
+    /// leaves the group usable. Older peers abort on an unknown frame.
+    pub fn control_barrier(&mut self) -> Result<()> {
+        self.check()?;
+        let Some((channel, receivers)) = &self.abort_channel else {
+            return Err(Error::InvalidArgument(
+                "control_barrier requires the abort channel on every rank".into(),
+            ));
+        };
+
+        let deadline = self.call_deadline();
+        let failure = &self.failure;
+        let _armed = failure.arm(deadline);
+        failure.check_deadline()?;
+        let result = channel.rendezvous(
+            self.rank(),
+            receivers,
+            side_channel::CONTROL_BARRIER,
+            deadline,
+        );
+        failure.check_deadline()?;
+
+        match result {
+            Err(Error::SideChannel(e)) if e.kind() == io::ErrorKind::TimedOut => {
+                failure.time_out("control barrier");
+                failure.check()
+            }
+            Err(Error::TimedOut(reason)) => {
+                failure.time_out(&reason);
+                failure.check()
+            }
+            Err(Error::Aborted(reason)) => {
+                failure.abort(&reason);
+                failure.check()
+            }
+            Err(error) => Err(failure.record(error)),
+            Ok(()) => Ok(()),
+        }
     }
 }
 

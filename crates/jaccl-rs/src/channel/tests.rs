@@ -11,7 +11,7 @@ use super::*;
 use crate::Config;
 use crate::fake::{Fabric, FakeLink, Stage};
 
-const DEVICES: &str = r#"[[null, "rdma_en0"], ["rdma_en0", null]]"#;
+const DEVICES: &str = r#"[[null, "0/1"], ["1/0", null]]"#;
 
 /// A connected pair of channels, rank 0 first.
 fn pair(options: [ChannelOptions; 2]) -> (Channel<FakeLink>, Channel<FakeLink>) {
@@ -585,6 +585,78 @@ fn closed_is_reported_only_once_every_announced_segment_arrived() {
     closer.join().unwrap();
 }
 
+/// A local completion says nothing about the remote closing count.
+#[test]
+fn silent_loss_of_the_last_segment_prevents_close() {
+    let fabric = Arc::new(Fabric::default());
+    let (src, dst) = pair_on(&fabric, [segmented(4); 2]);
+    fabric.drop_send("0/1", 2);
+    src.try_send(1, &bytes(1, SEGMENT + 1)).unwrap();
+    src.flush(soon()).unwrap();
+    assert_eq!(fabric.pending_drops(), 0);
+    std::assert_matches!(dst.try_serve(&mut [0; 8]), Err(Error::WouldBlock));
+
+    std::assert_matches!(src.close(in_ms(100)), Err(Error::TimedOut(_)));
+    std::assert_matches!(dst.close(soon()), Err(Error::Aborted(_)));
+    assert_eq!(fabric.live_links(), 0);
+}
+
+/// Detect first-message loss even after a clean close on the same fabric.
+#[test]
+fn silent_loss_of_the_first_message_after_reopen_faults_on_the_next() {
+    let fabric = Arc::new(Fabric::default());
+    let (src, dst) = pair_on(&fabric, [segmented(4); 2]);
+    src.try_send(1, b"old").unwrap();
+    dst.serve(&mut [0; 3], soon()).unwrap();
+    src.close(soon()).unwrap();
+    dst.close(soon()).unwrap();
+
+    let (src, dst) = pair_on(&fabric, [segmented(4); 2]);
+    fabric.drop_send("0/1", 1);
+    src.try_send(1, b"lost").unwrap();
+    src.try_send(1, b"next").unwrap();
+    assert_eq!(fabric.pending_drops(), 0);
+    let mut out = [0; 4];
+    std::assert_matches!(dst.serve(&mut out, soon()), Err(Error::Protocol(_)));
+    assert_eq!(out, [0; 4]);
+    std::assert_matches!(dst.check(), Err(Error::Failed(reason)) if reason.contains("message id"));
+}
+
+/// One missing continuation cannot be supplied by another message's segment.
+#[test]
+fn silent_loss_in_the_middle_does_not_splice_messages() {
+    let fabric = Arc::new(Fabric::default());
+    let (src, dst) = pair_on(&fabric, [segmented(8); 2]);
+    let len = 2 * SEGMENT + 1;
+    fabric.drop_send("0/1", 2);
+    src.try_send(1, &bytes(1, len)).unwrap();
+    src.try_send(2, &bytes(2, len)).unwrap();
+    assert_eq!(fabric.pending_drops(), 0);
+
+    let mut out = vec![0; len];
+    // The intact message stays behind the incomplete one in the inbox.
+    std::assert_matches!(dst.serve(&mut out, in_ms(50)), Err(Error::TimedOut(_)));
+    assert_eq!(out, vec![0; len]);
+    std::assert_matches!(dst.close(in_ms(100)), Err(Error::TimedOut(_)));
+    std::assert_matches!(src.close(soon()), Err(Error::Aborted(_)));
+}
+
+/// Losing the only credit blocks admission. Only a committed timeout poisons.
+#[test]
+fn silent_loss_with_one_credit_bounds_the_next_send() {
+    let fabric = Arc::new(Fabric::default());
+    let (src, dst) = pair_on(&fabric, [segmented(1); 2]);
+    fabric.drop_send("0/1", 1);
+    src.try_send(1, b"lost").unwrap();
+    src.flush(soon()).unwrap();
+    assert_eq!(fabric.pending_drops(), 0);
+    std::assert_matches!(src.send(2, b"next", in_ms(100)), Err(Error::TimedOut(_)));
+    src.check().unwrap();
+    std::assert_matches!(dst.try_serve(&mut [0; 4]), Err(Error::WouldBlock));
+    src.abort_handle().abort("lost credit");
+    std::assert_matches!(dst.close(soon()), Err(Error::Aborted(_)));
+}
+
 /// Payload bytes per segment with one-frame slots.
 const SEGMENT: usize = FRAME_SIZE - HEADER_BYTES;
 
@@ -960,6 +1032,34 @@ fn exchange_writes_a_segmented_reply_in_place() {
     let reply = bytes(8, 4 * SEGMENT + 1);
     assert_eq!(&out[..received.unwrap().len], &reply[..]);
     drop(pro);
+}
+
+/// Only the delivered segments may touch a direct destination before timeout.
+#[test]
+fn silent_loss_in_a_direct_reply_releases_the_destination() {
+    let fabric = Arc::new(Fabric::default());
+    let mut out = vec![0xee; 3 * SEGMENT];
+    let (client, server) = pair_on(&fabric, [segmented(4); 2]);
+    // SAFETY: the destination outlives the channel and stays exclusive until wait returns.
+    let ticket =
+        unsafe { client.submit_into(0, b"q", out.as_mut_ptr(), out.len(), soon()) }.unwrap();
+    let request = server.serve(&mut [0; 1], soon()).unwrap().request.unwrap();
+    fabric.drop_send("1/0", 2);
+    server
+        .reply(request, 0, &vec![7; 3 * SEGMENT], soon())
+        .unwrap();
+    server.flush(soon()).unwrap();
+    assert_eq!(fabric.pending_drops(), 0);
+
+    std::assert_matches!(
+        client.wait(ticket, &mut [], in_ms(100)),
+        Err(Error::TimedOut(_))
+    );
+    assert_eq!(&out[..SEGMENT], &[7; SEGMENT]);
+    assert_eq!(&out[SEGMENT..2 * SEGMENT], &[0xee; SEGMENT]);
+    assert_eq!(&out[2 * SEGMENT..], &[7; SEGMENT]);
+    assert!(!holds(&client, ticket.0));
+    std::assert_matches!(server.close(soon()), Err(Error::Aborted(_)));
 }
 
 #[test]

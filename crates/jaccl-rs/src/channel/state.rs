@@ -279,8 +279,8 @@ pub struct State<L: Link> {
     unsolicited_sent: u64,
     received: u64,
     next_id: u64,
-    /// The last message id whose first segment arrived (ids increase).
-    last_id: u64,
+    /// First segments are posted in commit order, starting at one.
+    expected_id: u64,
     outstanding: HashMap<u64, Reply<L>>,
     partial: HashMap<u64, Partial<L>>,
     inbox: VecDeque<Unsolicited<L>>,
@@ -319,7 +319,7 @@ impl<L: Link> State<L> {
             unsolicited_sent: 0,
             received: 0,
             next_id: 1,
-            last_id: 0,
+            expected_id: 1,
             outstanding: HashMap::new(),
             partial: HashMap::new(),
             inbox: VecDeque::new(),
@@ -480,10 +480,10 @@ impl<L: Link> State<L> {
         let id = header.message_id;
         let at = header.index * segment;
         if header.index == 0 {
-            if id <= self.last_id {
-                return Err(self.fault(protocol("a reused message id")));
+            if id != self.expected_id {
+                return Err(self.fault(protocol("a missing or out-of-order message id")));
             }
-            self.last_id = id;
+            self.expected_id = id.wrapping_add(1);
             let dest = self.reserve(header)?;
             if dest.is_none() && segments == 1 && self.may_hold() {
                 self.held += 1;
@@ -1410,8 +1410,20 @@ mod tests {
     #[test]
     fn a_reused_id_faults() {
         let (mut state, _) = state();
-        feed(&mut state, &header(Kind::OneWay, 2, 0, 1, 0), 1).unwrap();
-        faults(&mut state, &header(Kind::OneWay, 2, 0, 1, 0));
+        feed(&mut state, &header(Kind::OneWay, 1, 0, 1, 0), 1).unwrap();
+        faults(&mut state, &header(Kind::OneWay, 1, 0, 1, 0));
+    }
+
+    /// Gaps are invalid both at the first post and after an intact message.
+    #[test]
+    fn a_missing_message_id_faults() {
+        for missing in 1..=2 {
+            let (mut state, _) = state();
+            for id in 1..missing {
+                feed(&mut state, &header(Kind::OneWay, id, 0, 1, 0), 1).unwrap();
+            }
+            faults(&mut state, &header(Kind::OneWay, missing + 1, 0, 1, 0));
+        }
     }
 
     #[test]

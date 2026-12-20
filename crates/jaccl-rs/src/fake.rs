@@ -49,8 +49,17 @@ enum Done {
 
 struct Incoming {
     data: Arc<FakeBuf>,
+    ordinal: u64,
     tag: u64,
     from: Arc<Endpoint>,
+}
+
+impl Incoming {
+    /// Release the queued read before the sender can reclaim its buffer.
+    fn complete(self) {
+        drop(self.data);
+        self.from.lock().complete_send(self.ordinal, self.tag);
+    }
 }
 
 #[derive(Default)]
@@ -58,8 +67,30 @@ struct EpState {
     recvs: VecDeque<(FakeBuf, u64)>,
     incoming: VecDeque<Incoming>,
     cq: VecDeque<Done>,
+    /// Successful sends retire in posting order, even after silent loss.
+    next_send: u64,
+    early: HashMap<u64, u64>,
     /// Its link was dropped: deliveries are discarded.
     dead: bool,
+}
+
+impl EpState {
+    /// Hold a local completion behind any earlier sends still waiting for a receive.
+    fn complete_send(&mut self, ordinal: u64, tag: u64) {
+        if self.dead {
+            return;
+        }
+        if ordinal != self.next_send {
+            self.early.insert(ordinal, tag);
+            return;
+        }
+        self.cq.push_back(Done::Send(tag));
+        self.next_send += 1;
+        while let Some(tag) = self.early.remove(&self.next_send) {
+            self.cq.push_back(Done::Send(tag));
+            self.next_send += 1;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -109,6 +140,7 @@ pub enum Stage {
 pub struct Fabric {
     endpoints: Mutex<HashMap<u32, Arc<Endpoint>>>,
     held: AtomicBool,
+    losses: Mutex<HashMap<String, usize>>,
     fail: Mutex<Option<(Stage, Injected)>>,
     counts: Mutex<HashMap<Stage, usize>>,
     /// Allocate an arena per direction for slot-carving tests.
@@ -205,6 +237,41 @@ impl Fabric {
         }
     }
 
+    /// Lose the nth valid send to a live peer on `device` from now on (one-based).
+    /// The sender completes locally. No receive is consumed. Give each direction
+    /// a unique device name. Re-arming a device replaces its pending loss.
+    ///
+    /// # Panics
+    ///
+    /// If `nth` is zero or a thread panicked holding the fabric's lock.
+    pub fn drop_send(&self, device: &str, nth: usize) {
+        assert_ne!(nth, 0);
+        self.losses.lock().unwrap().insert(device.to_owned(), nth);
+    }
+
+    /// Number of armed losses that have yet to fire.
+    ///
+    /// # Panics
+    ///
+    /// If a thread panicked holding the fabric's lock.
+    pub fn pending_drops(&self) -> usize {
+        self.losses.lock().unwrap().len()
+    }
+
+    /// Count a validated send against this direction's loss schedule.
+    fn lose_send(&self, device: &str) -> bool {
+        let mut losses = self.losses.lock().unwrap();
+        let Some(left) = losses.get_mut(device) else {
+            return false;
+        };
+        *left -= 1;
+        if *left != 0 {
+            return false;
+        }
+        losses.remove(device);
+        true
+    }
+
     /// While `held`, polls on this fabric's links find nothing: completions
     /// stay queued, so a test can build up a backlog.
     pub fn hold_completions(&self, held: bool) {
@@ -227,7 +294,7 @@ pub struct FakeBackend(Arc<Fabric>);
 impl Backend for FakeBackend {
     type Link = FakeLink;
 
-    fn open(&mut self, _device: &str) -> Result<FakeLink> {
+    fn open(&mut self, device: &str) -> Result<FakeLink> {
         self.0.inject(Stage::Open)?;
         self.0.live.fetch_add(1, Ordering::AcqRel);
         let qpn = NEXT_QPN.fetch_add(1, Ordering::Relaxed);
@@ -238,6 +305,8 @@ impl Backend for FakeBackend {
             .unwrap()
             .insert(qpn, Arc::clone(&ep));
         Ok(FakeLink {
+            device: device.to_owned(),
+            posted: 0,
             qpn,
             #[cfg(test)]
             assumed_frame_limits: (false, false),
@@ -254,6 +323,8 @@ pub struct FakeLink {
     /// Simulate unavailable queue grants independently of the frame counts.
     #[cfg(test)]
     pub assumed_frame_limits: (bool, bool),
+    device: String,
+    posted: u64,
     qpn: u32,
     ep: Arc<Endpoint>,
     peer: Option<Arc<Endpoint>>,
@@ -294,8 +365,8 @@ impl Drop for FakeLink {
         );
         // Sends queued here complete, as later ones to the dead endpoint
         // do. Outside this lock: a sender's own lock is taken.
-        for Incoming { tag, from, .. } in freed.incoming {
-            from.lock().cq.push_back(Done::Send(tag));
+        for incoming in freed.incoming {
+            incoming.complete();
         }
         self.fabric.live.fetch_sub(1, Ordering::AcqRel);
     }
@@ -422,11 +493,10 @@ impl Link for FakeLink {
         self.fabric.inject(Stage::PostSend)?;
         self.registered(buf)?;
         let peer = self.peer()?;
+        let ordinal = self.posted;
         let matched = {
             let mut state = peer.lock();
-            if state.dead {
-                // As a UC send to a destroyed queue pair: it completes, and
-                // the data is lost.
+            if state.dead || self.fabric.lose_send(&self.device) {
                 true
             } else if let Some((into, recv_tag)) = state.recvs.pop_front() {
                 let done = deliver(buf, into, recv_tag);
@@ -435,14 +505,16 @@ impl Link for FakeLink {
             } else {
                 state.incoming.push_back(Incoming {
                     data: Arc::clone(buf),
+                    ordinal,
                     tag,
                     from: Arc::clone(&self.ep),
                 });
                 false
             }
         };
+        self.posted += 1;
         if matched {
-            self.ep.lock().cq.push_back(Done::Send(tag));
+            self.ep.lock().complete_send(ordinal, tag);
         }
         Ok(())
     }
@@ -462,9 +534,8 @@ impl Link for FakeLink {
                 None
             }
         };
-        if let Some(Incoming { data, tag, from }) = matched {
-            drop(data);
-            from.lock().cq.push_back(Done::Send(tag));
+        if let Some(incoming) = matched {
+            incoming.complete();
         }
         Ok(())
     }
@@ -657,6 +728,29 @@ mod tests {
         let short = FakeLink::alloc(&[&a], 2 * FRAME_SIZE).unwrap();
         a.post_send(&FakeLink::freeze(short), 2).unwrap();
         std::assert_matches!(b.poll(4, |_, _| {}), Err(Error::Transfer(_)));
+    }
+
+    /// A loss cannot overtake a queued send or consume the next posted slot.
+    #[test]
+    fn silent_loss_preserves_send_order_and_receive_slots() {
+        let fabric = Arc::new(Fabric::default());
+        let (mut a, mut b) = connected(&fabric);
+        let buf = FakeLink::freeze(FakeLink::alloc(&[&a], 64).unwrap());
+        fabric.drop_send("a", 2);
+        a.post_send(&buf, 1).unwrap();
+        a.post_send(&buf, 2).unwrap();
+        assert_eq!(fabric.pending_drops(), 0);
+        assert_eq!(sends_completed(&mut a), [] as [u64; 0]);
+
+        b.post_recv(FakeLink::alloc(&[&b], 64).unwrap(), 7).unwrap();
+        assert_eq!(sends_completed(&mut a), [1, 2]);
+        b.post_recv(FakeLink::alloc(&[&b], 64).unwrap(), 8).unwrap();
+        fabric.drop_send("a", 1);
+        a.post_send(&buf, 3).unwrap();
+        assert_eq!(sends_completed(&mut a), [3]);
+        assert_eq!(b.poll(4, |tag, _| assert_eq!(tag, 7)).unwrap(), 1);
+        a.post_send(&buf, 4).unwrap();
+        assert_eq!(b.poll(4, |tag, _| assert_eq!(tag, 8)).unwrap(), 1);
     }
 
     #[test]

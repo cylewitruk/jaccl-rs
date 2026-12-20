@@ -86,6 +86,22 @@ fn main() -> jaccl_rs::Result<()> {
 On meshes with three or more ranks, floating-point reductions can vary
 across calls due to receive order. All ranks agree within each all-reduce.
 
+### Silent loss
+
+UC sends can complete locally without reaching the receiver. After a
+lost collective send, a later post can satisfy the missing receive.
+
+Set a timeout on every rank. To confirm all ranks finished a matching
+operation before using its output or starting the next transfer, enable
+`config.with_abort_channel(true)` on all ranks and call
+`group.control_barrier()?` after the operation. This adds a TCP round
+trip through rank 0. All peers must support `control_barrier`.
+The ordinary `barrier()` shares the data path.
+Neither barrier checks payload integrity.
+
+Channels check consecutive message IDs. Use deadlines and `close` to detect
+an incomplete drain. A successful `flush` confirms only local completion.
+
 ## Reference results
 
 Each cell shows **jaccl-rs / native C++** for [jaccl-rs at 7f2dec9][snapshot]
@@ -141,6 +157,12 @@ cargo test --locked --workspace --all-features --doc
 
 The default test run needs no RDMA hardware. For a live link, run the
 [connection check](docs/hardware-setup.md#verify-the-connection).
+
+With the `fake` feature, `fabric.drop_send("a/b", 2)` drops the second
+subsequent send from device `a/b` while completing it locally. Use unique
+names per direction and check `pending_drops()` after the test. This
+simulates loss of whole posts. Frame damage, DMA timing and controller
+recovery require hardware.
 
 ## License
 
