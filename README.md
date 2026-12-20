@@ -35,6 +35,9 @@ cargo add jaccl-rs                                  # Published release
 cargo add --path /path/to/jaccl-rs/crates/jaccl-rs  # Local checkout
 ```
 
+For a release candidate, pin the exact version on every rank, for example
+`cargo add 'jaccl-rs@=0.4.0-rc.1'`. Remove the pin when upgrading to stable.
+
 [Configure the ranks, device map and coordinator](docs/hardware-setup.md#device-map),
 then run this program on both jaccl-rs ranks. Each rank prints a sum of `2`.
 

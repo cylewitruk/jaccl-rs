@@ -25,14 +25,32 @@ Omit empty sections. The next H1 or H2 ends the section.
 ```
 
 Keep using Conventional Commit titles, including `!` for breaking changes.
-The sections add prose only. A `docs:` follow-up with notes also appears
-under Documentation if it affects a released package.
+The shared changelog includes notes from every PR in the snapshot. A
+`docs:` PR with notes also gets a Documentation entry when release-plz
+selects its commit for a package.
 
 The draft job uses [release-plz-pr-notes](https://github.com/cylewitruk/release-plz-pr-notes)
-to capture sections from merged PRs since the last version tag. It saves
+to capture sections from merged PRs since the last stable version tag. It saves
 `notes.json` in the run's `release-notes` artifact. Retries reuse it while
 available. A new push takes a fresh snapshot, so edits to merged PRs can
 change the next draft. Review the generated diff before merging.
+
+## Release candidates
+
+To start a series, use `release-plz set-version 0.4.0-rc.1` on the draft
+branch, substituting the intended version. GitHub labels prereleases
+automatically. Both crates are public on crates.io after publication.
+
+Promote on the **next generated draft** with `release-plz set-version 0.4.0`.
+Running this on the tagged candidate would rename its changelog entry.
+If no draft exists, a reviewed update to a packaged README with a
+`docs:` title and an explicit `## Upgrade notes` section can supply
+the new entry. Confirm the candidate heading remains intact.
+
+Ordinary entries cover changes since the latest tag. Breaking changes
+and upgrade notes repeat across candidates and the stable release,
+covering every PR since the last stable tag. Review API compatibility
+against that stable version as well as the candidate.
 
 ## Reviewing the draft
 
@@ -46,7 +64,9 @@ change the next draft. Review the generated diff before merging.
 3. To override the shared version, run `release-plz set-version X.Y.Z` at
    the workspace root on the release PR branch. Verify the workspace's
    `jaccl-rs` dependency, lockfile and shared changelog before pushing.
-   Recheck the version if release-plz refreshes the draft.
+   Update the PR title, version table and comparison link. Apply the
+   override last. A push to `main` or a rerun of the draft job can replace
+   an edited PR. If that happens, repeat the override on the new draft.
 4. For CI runs awaiting approval on a PR created or updated with
    `GITHUB_TOKEN`, select **Approve workflows to run** on the PR. CI builds
    the workspace with default features and verifies both crate archives on

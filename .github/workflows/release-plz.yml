@@ -70,13 +70,14 @@ jobs:
       - name: Install release-plz-pr-notes
         run: |
           cargo install --locked --git https://github.com/cylewitruk/release-plz-pr-notes \
-            --rev 53c0416a4d46a0c65a441b87f5db358ff745734f release-plz-pr-notes
+            --rev dd991c37d8703780bde51fa3e94c44f906c64204 release-plz-pr-notes
       - name: Capture reviewed PR sections or reuse this run's snapshot
         id: notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          base=$(git describe --tags --first-parent --abbrev=0 --match 'v[0-9]*' "$GITHUB_SHA")
+          # Snapshot the entire upgrade path across prereleases.
+          base=$(git describe --tags --first-parent --abbrev=0 --match 'v[0-9]*' --exclude '*-*' "$GITHUB_SHA")
           snapshot="$RUNNER_TEMP/notes.json"
           count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=release-notes" --jq .total_count)
           if [[ "$count" == 0 ]]; then
@@ -95,7 +96,10 @@ jobs:
           path: ${{ runner.temp }}/notes.json
           if-no-files-found: error
       - name: Prepare temporary changelog configuration
-        run: release-plz-pr-notes prepare release-plz.toml "$RUNNER_TEMP/notes.json" > "$RUNNER_TEMP/release-plz.toml"
+        run: |
+          # The changelog covers both crates. Include notes from earlier
+          # candidates even when their commits precede the latest tag.
+          release-plz-pr-notes prepare --shared release-plz.toml "$RUNNER_TEMP/notes.json" > "$RUNNER_TEMP/release-plz.toml"
       - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         id: draft
         with:

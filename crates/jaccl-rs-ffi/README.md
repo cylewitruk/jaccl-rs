@@ -11,7 +11,8 @@ cargo build --release --locked -p jaccl-rs-ffi
 
 The library is `target/release/libjaccl_rs_ffi.dylib` on macOS and
 `target/release/libjaccl_rs_ffi.so` on Linux. Use the same header on
-both platforms. See [Mac setup](../../docs/hardware-setup.md) and
+both platforms. For a prerelease, build the library and take the header
+from the same prerelease tag. See [Mac setup](../../docs/hardware-setup.md) and
 [Linux setup](../../docs/linux.md) for device names.
 
 ## Sparse groups
