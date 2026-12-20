@@ -181,12 +181,12 @@ impl<L: Link> Group<L> {
                 MeshGroup::new(backend, config.rank(), &devices, side_channel, classes)
                     .map(Topology::Mesh)?
             }
-            Shape::Ring { left, right } => RingGroup::new(
+            Shape::Ring { left, right } => RingGroup::open(
                 backend,
                 config.rank(),
                 config.size(),
-                &left,
-                &right,
+                (&left, &right),
+                config.stream_window(),
                 side_channel,
                 classes,
             )
@@ -216,6 +216,11 @@ impl<L: Link> Group<L> {
     /// an MLX or legacy peer use the original unsequenced data format.
     pub fn is_sequenced(&self) -> bool {
         delegate!(&self.topology, group => group.is_sequenced())
+    }
+
+    /// Whether both peers agreed to the extended credit-free streaming window.
+    pub fn has_extended_stream_window(&self) -> bool {
+        matches!(&self.topology, Topology::Ring(ring) if ring.has_extended_stream_window())
     }
 
     /// Whether the group uses the ring protocol.

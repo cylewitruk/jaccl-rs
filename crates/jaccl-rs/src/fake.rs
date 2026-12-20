@@ -688,12 +688,19 @@ pub fn local_all_gathers(size: usize) -> Vec<impl AllGather + 'static> {
 /// Rank one can emulate an older peer at the setup barrier.
 #[cfg(any(test, feature = "sim"))]
 pub(super) fn offers(size: usize, legacy: bool) -> Vec<impl AllGather> {
+    use crate::side_channel::{ALL_CLASSES, FRAME_ONLY, STREAM_WINDOW};
+
     local_all_gathers(size)
         .into_iter()
         .enumerate()
         .map(|(rank, mut gather)| {
             move |src: &[u8], dst: &mut [u8]| {
-                let src = if legacy && rank == 1 && matches!(src, b"JS4+" | b"JS4-") {
+                let src = if legacy
+                    && rank == 1
+                    && [ALL_CLASSES, FRAME_ONLY, STREAM_WINDOW]
+                        .iter()
+                        .any(|offer| src == offer)
+                {
                     &[0; 4]
                 } else {
                     src

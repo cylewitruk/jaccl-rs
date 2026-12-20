@@ -4,7 +4,7 @@ use core::mem;
 use std::sync::Arc;
 
 use crate::cancel::{Cancellable, Failure};
-use crate::config::neighbours;
+use crate::config::{StreamWindow, neighbours};
 use crate::data::{Pieces, WireSlice, check_len};
 use crate::element::{Element, ReduceOp};
 use crate::error::{Error, Result};
@@ -13,7 +13,8 @@ use crate::memory::{Gather, Sink};
 use crate::side_channel::{self, SideChannel};
 use crate::split::{self, Workers};
 use crate::wire::{
-    BUFFER_SIZES, FRAME_SIZE, NUM_BUFFERS, RING_MAX_CONNS, SizeClasses, WorkId, WorkKind,
+    BUFFER_SIZES, FRAME_SIZE, MAX_BUFFER_SIZE, NUM_BUFFERS, RING_MAX_CONNS, SizeClasses, WorkId,
+    WorkKind,
 };
 
 /// Pipelined buffers per direction.
@@ -30,6 +31,8 @@ struct RingWire<L: Link> {
     rank: usize,
     size: usize,
     classes: SizeClasses,
+    /// Negotiated JS5 on a two-rank ring with all size classes.
+    window_enabled: bool,
     left: Conn<L>,
     right: Conn<L>,
     pool: Pool<L>,
@@ -532,17 +535,64 @@ impl<L: Link> RingWire<L> {
             self.pool.send_one(tx, conn, WorkId::send(0, lr))?;
         }
 
-        let mut pending = 2 * dirs;
-        while pending != 0 {
-            self.wcs = self.poll_wire(pending)?;
-            pending -= self.wcs.len();
-        }
+        self.drain_pair(dirs)?;
 
         // Verify both directions before exposing any remote bytes.
         for lr in 0..dirs {
             let offset = slice.offset[lr];
             let len = slice.end[lr] - offset;
             let rx = self.pool.bytes(recv_id(sz, 0, lr))?;
+            io.consume(1 - self.rank, offset, &rx[..len])?;
+        }
+        Ok(())
+    }
+
+    /// Complete and validate every send and receive before remote delivery.
+    fn drain_pair(&mut self, posts: usize) -> Result<()> {
+        let mut pending = 2 * posts;
+        while pending != 0 {
+            self.wcs = self.poll_wire(pending)?;
+            pending -= self.wcs.len();
+        }
+        Ok(())
+    }
+
+    /// One or two slots per direction. Post all receives before user code,
+    /// then overlap transmission with the remaining copies.
+    fn stream_window(&mut self, bytes: usize, payload: usize, io: &mut impl Gather) -> Result<()> {
+        let posts = 2 * bytes.div_ceil(2 * payload);
+        let width = bytes.div_ceil(posts);
+        let (sz, capacity) = self.pool.framing(self.classes, width, Schedule::Stream);
+        debug_assert!(posts <= 2 * PIPELINE && width <= capacity);
+
+        // Alternate directions in increasing offset order, then reuse
+        // the same layout for both local and remote callbacks.
+        let slices = (0..posts).map(|i| {
+            let offset = i * width;
+            (i / 2, i % 2, offset, width.min(bytes - offset))
+        });
+        for (buff, lr, _, _) in slices.clone() {
+            self.recv_from(sz, buff, lr)?;
+        }
+
+        let links = [&mut self.right, &mut self.left];
+        for (buff, lr, offset, len) in slices.clone() {
+            let tx = send_id(sz, buff, lr);
+            self.pool.produce(tx, offset, len, io)?;
+            self.pool
+                .send(tx, [(&mut *links[lr], WorkId::send(buff, lr))])?;
+        }
+
+        // Finish reading the source before queuing destination writes.
+        // Shared slots remain readable until the completion drain.
+        for (buff, lr, offset, len) in slices.clone() {
+            let tx = self.pool.sending(send_id(sz, buff, lr))?;
+            io.consume(self.rank, offset, &tx[..len])?;
+        }
+        self.drain_pair(posts)?;
+
+        for (buff, lr, offset, len) in slices {
+            let rx = self.pool.bytes(recv_id(sz, buff, lr))?;
             io.consume(1 - self.rank, offset, &rx[..len])?;
         }
         Ok(())
@@ -577,6 +627,12 @@ impl<L: Link> RingWire<L> {
             && (1..=64 * 1024).contains(&bytes)
         {
             return self.stream_pair(bytes, io);
+        }
+        if self.window_enabled && bytes != 0 {
+            let payload = MAX_BUFFER_SIZE - self.pool.trailer_bytes();
+            if bytes <= 2 * PIPELINE * payload {
+                return self.stream_window(bytes, payload, io);
+            }
         }
 
         let (sz, n) = self.pool.framing(self.classes, bytes, Schedule::Stream);
@@ -870,6 +926,27 @@ impl<L: Link> RingGroup<L> {
         size: usize,
         left: &[String],
         right: &[String],
+        side_channel: SideChannel,
+        classes: SizeClasses,
+    ) -> Result<Self> {
+        Self::open(
+            backend,
+            rank,
+            size,
+            (left, right),
+            StreamWindow::Standard,
+            side_channel,
+            classes,
+        )
+    }
+
+    /// Connect a ring with the streaming schedule requested by the group.
+    pub(crate) fn open<B: Backend<Link = L>>(
+        backend: &mut B,
+        rank: usize,
+        size: usize,
+        (left, right): (&[String], &[String]),
+        stream_window: StreamWindow,
         mut side_channel: SideChannel,
         classes: SizeClasses,
     ) -> Result<Self> {
@@ -910,6 +987,7 @@ impl<L: Link> RingGroup<L> {
                 rank,
                 size,
                 classes,
+                window_enabled: false,
                 left,
                 right,
                 pool: Pool::default(),
@@ -954,9 +1032,17 @@ impl<L: Link> RingGroup<L> {
         // Before the barrier, so a rank that cannot start them fails every
         // rank's setup.
         let workers = Workers::new(wires.len())?;
-        if side_channel::negotiate(&mut side_channel, classes)? {
+        let window =
+            stream_window == StreamWindow::Extended && size == 2 && classes == SizeClasses::Enabled;
+        let sequenced = if window {
+            side_channel::confirm(&mut side_channel, side_channel::STREAM_WINDOW)?
+        } else {
+            side_channel::negotiate(&mut side_channel, classes)?
+        };
+        if sequenced {
             for wire in &mut wires {
                 wire.pool.enable_sequences(2, None);
+                wire.window_enabled = window;
             }
         }
 
@@ -968,6 +1054,11 @@ impl<L: Link> RingGroup<L> {
             failure,
             control: Some(side_channel),
         })
+    }
+
+    /// Streaming uses the first wire, even on a multi-wire ring.
+    pub(crate) fn has_extended_stream_window(&self) -> bool {
+        self.wires[0].window_enabled
     }
 
     /// Whether all ranks agreed to check sequence numbers on data posts.

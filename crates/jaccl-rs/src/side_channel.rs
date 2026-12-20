@@ -413,13 +413,26 @@ impl SideChannel {
     }
 }
 
+/// Standard all-class schedule.
+pub const ALL_CLASSES: [u8; 4] = *b"JS4+";
+/// Single-frame schedule.
+pub const FRAME_ONLY: [u8; 4] = *b"JS4-";
+/// Two-rank, all-class ring with an extended credit-free stream window.
+pub const STREAM_WINDOW: [u8; 4] = *b"JS5+";
+
 /// Use the two existing JACCL setup barrier words for a unanimous offer
 /// and confirmation. MLX and older peers send zero and ignore both results.
 pub fn negotiate(channel: &mut SideChannel, classes: SizeClasses) -> Result<bool> {
     let offer = match classes {
-        SizeClasses::Enabled => i32::from_le_bytes(*b"JS4+"),
-        SizeClasses::FrameOnly => i32::from_le_bytes(*b"JS4-"),
+        SizeClasses::Enabled => ALL_CLASSES,
+        SizeClasses::FrameOnly => FRAME_ONLY,
     };
+    confirm(channel, offer)
+}
+
+/// Reject incompatible nonzero schedules before any data is posted.
+pub fn confirm(channel: &mut SideChannel, offer: [u8; 4]) -> Result<bool> {
+    let offer = i32::from_le_bytes(offer);
     let offers = channel.all_gather_i32(offer)?;
     let selected = if offers.iter().all(|&word| word == offer) {
         offer
@@ -431,7 +444,8 @@ pub fn negotiate(channel: &mut SideChannel, classes: SizeClasses) -> Result<bool
         || votes.iter().any(|&word| word != selected)
     {
         return Err(Error::Protocol(
-            "inconsistent collective framing or size classes".into(),
+            "inconsistent collective framing: check size classes and streaming window (JS4 vs JS5)"
+                .into(),
         ));
     }
     Ok(selected != 0)

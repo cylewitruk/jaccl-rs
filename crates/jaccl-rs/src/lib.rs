@@ -93,7 +93,7 @@ pub use crate::channel::{
     EdgeTransport, Event, Incoming, Lease, Received, RegionError, RequestId, RoutedChannels,
     RoutedLink, Sent, TcpEdges, Ticket, ZeroCopy,
 };
-pub use crate::config::{Config, Devices};
+pub use crate::config::{Config, Devices, StreamWindow};
 pub use crate::control::{
     ControlParts, ControlRead, ControlShutdown, ControlStream, ControlWrite, Ready, Rendezvous,
     TcpAccept, TcpDial,

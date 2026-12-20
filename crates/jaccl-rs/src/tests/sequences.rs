@@ -1,6 +1,7 @@
 //! Negotiated collective framing and silent loss across call boundaries.
 
 use super::*;
+use crate::StreamWindow;
 use crate::fake::offers;
 use crate::link::Schedule;
 use crate::wire::{Destination, FRAME_SIZE, MAX_BUFFER_SIZE, MESH_MAX_PEERS};
@@ -214,47 +215,112 @@ fn streaming_pair_boundaries() {
     }
 }
 
-/// A slow consumer must see offsets in order across protocol changes.
-/// A producer failure on the second lane must abort both ranks.
-#[test]
-fn streaming_pair_skew_and_failure() {
+/// Verify offset order across schedule changes and abort on a late producer error.
+fn check_streaming_pair(
+    mapped: bool,
+    window: StreamWindow,
+    sizes: &'static [usize],
+    failing_len: usize,
+    fail_at: usize,
+) {
+    let mut fabric = Fabric::default();
+    fabric.mapped = mapped;
     let ready = Barrier::new(2);
-    let results = connect_ranks(ring(2, 2), with_abort_channel, move |rank, group| {
-        let mut group = group.unwrap();
-        group.set_timeout(Some(Duration::from_secs(5)));
-        let mut io = Skew {
-            rank,
-            seen: vec![0; 2],
-            fail_at: None,
-        };
-        for len in [32_768, 1, 20_480, 65_537, 4097, 32_769] {
-            io.seen.fill(0);
-            group.all_gather_with(len, &mut io).unwrap();
-            assert_eq!(io.seen, [len; 2]);
+    let results = connect_ranks_on(
+        &Arc::new(fabric),
+        ring(2, 2),
+        move |rank, config| with_abort_channel(rank, config).with_stream_window(window),
+        move |rank, group| {
+            let mut group = group.unwrap();
+            group.set_timeout(Some(Duration::from_secs(5)));
+            let mut io = Skew {
+                rank,
+                seen: vec![0; 2],
+                fail_at: None,
+            };
+            assert_eq!(
+                group.has_extended_stream_window(),
+                window == StreamWindow::Extended
+            );
+            for &len in sizes {
+                io.seen.fill(0);
+                if rank == 1 && len == 2_097_120 {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                group.all_gather_with(len, &mut io).unwrap();
+                assert_eq!(io.seen, [len; 2]);
 
-            let mut sum = [1u32; 2];
-            group.all_reduce_in_place(ReduceOp::Sum, &mut sum).unwrap();
-            assert_eq!(sum, [2; 2]);
-            if rank == 0 {
-                group.send(&[7], 1).unwrap();
-            } else {
-                let mut byte = [0];
-                group.recv(&mut byte, 0).unwrap();
-                assert_eq!(byte, [7]);
+                let mut sum = [1u32; 2];
+                group.all_reduce_in_place(ReduceOp::Sum, &mut sum).unwrap();
+                assert_eq!(sum, [2; 2]);
+                if rank == 0 {
+                    group.send(&[7], 1).unwrap();
+                } else {
+                    let mut byte = [0];
+                    group.recv(&mut byte, 0).unwrap();
+                    assert_eq!(byte, [7]);
+                }
             }
-        }
-        // Neither rank may still be in the preceding point-to-point call
-        // when rank zero aborts.
-        ready.wait();
-        io.seen.fill(0);
-        io.fail_at = (rank == 0).then_some(16_384);
-        let result = group.all_gather_with(32_768, &mut io);
-        assert!(group.check().is_err());
-        assert_eq!(io.seen[1 - rank], 0);
-        result
-    });
+            // Neither rank may still be in the preceding point-to-point call
+            // when rank zero aborts.
+            ready.wait();
+            io.seen.fill(0);
+            io.fail_at = (rank == 0).then_some(fail_at);
+            let result = group.all_gather_with(failing_len, &mut io);
+            assert!(group.check().is_err());
+            assert_eq!(io.seen[1 - rank], 0);
+            result
+        },
+    );
     std::assert_matches!(&results[0], Err(Error::Transfer(_)));
     std::assert_matches!(&results[1], Err(Error::Aborted(_)));
+}
+
+/// Unequal slices, a slow consumer and failure on the second lane.
+#[test]
+fn streaming_pair_skew_and_failure() {
+    check_streaming_pair(
+        false,
+        StreamWindow::Standard,
+        &[32_768, 1, 20_480, 65_537, 4097, 32_769],
+        32_768,
+        16_384,
+    );
+}
+
+/// Reuse slots across small, windowed and credited calls, then fail after three sends.
+#[test]
+fn streaming_window_reuse_and_abort() {
+    for mapped in [false, true] {
+        check_streaming_pair(
+            mapped,
+            StreamWindow::Extended,
+            &[
+                65_536, 65_537, 1_048_561, 2_097_120, 2_097_121, 1_048_577, 524_288,
+            ],
+            1_048_576,
+            3 * 262_144,
+        );
+    }
+}
+
+/// A JS4 peer cannot interpret JS5's extra data in the credit lane.
+#[test]
+fn streaming_window_requires_agreement() {
+    let results = connect_ranks(
+        ring(2, 1),
+        |rank, config| {
+            if rank == 0 {
+                config.with_stream_window(StreamWindow::Extended)
+            } else {
+                config
+            }
+        },
+        |_, group| group.map(|_| ()),
+    );
+    for result in results {
+        std::assert_matches!(result, Err(Error::Protocol(_)));
+    }
 }
 
 /// A missing slice must invalidate the exchange before any remote
@@ -269,14 +335,27 @@ fn streaming_pair_checks_both_lanes_before_delivery() {
         (32_761, 2),
         (32_768, 2),
         (65_536, 2),
+        (524_288, 2),
+        (1_048_576, 4usize),
     ] {
-        for lost in 1..=lanes {
-            let fabric = Arc::new(Fabric::default());
+        // Lose the last post on each active lane. Its successor arrives
+        // in the next call. Intra-call losses are tested in the simulator.
+        for lost in lanes.saturating_sub(1).max(1)..=lanes {
+            let mut fabric = Fabric::default();
+            fabric.mapped = len > 65_536;
+            let fabric = Arc::new(fabric);
             fabric.drop_send("0/1/0", lost);
             let results = connect_ranks_on(
                 &fabric,
                 ring(2, 1),
-                with_abort_channel,
+                move |rank, config| {
+                    let config = with_abort_channel(rank, config);
+                    if len > 65_536 {
+                        config.with_stream_window(StreamWindow::Extended)
+                    } else {
+                        config
+                    }
+                },
                 move |rank, group| {
                     let mut group = group.unwrap();
                     group.set_timeout(Some(Duration::from_secs(5)));
@@ -475,13 +554,15 @@ fn sequenced_pair_preserves_ring_operands() {
 /// A configuration mismatch or an inconsistent second vote fails setup.
 #[test]
 fn sequence_negotiation_requires_consensus() {
-    for response in [
-        [*b"JS1+", [0; 4]],
-        [*b"JS2+", [0; 4]],
-        [*b"JS3+", [0; 4]],
-        [*b"JS4-", [0; 4]],
-        [*b"JS4+", [0; 4]],
-        [[0; 4], *b"JS4+"],
+    for (classes, response) in [
+        (SizeClasses::Enabled, [*b"JS1+", [0; 4]]),
+        (SizeClasses::Enabled, [*b"JS2+", [0; 4]]),
+        (SizeClasses::Enabled, [*b"JS3+", [0; 4]]),
+        (SizeClasses::Enabled, [*b"JS4-", [0; 4]]),
+        (SizeClasses::Enabled, [*b"JS5+", [0; 4]]),
+        (SizeClasses::FrameOnly, [*b"JS5+", [0; 4]]),
+        (SizeClasses::Enabled, [*b"JS4+", [0; 4]]),
+        (SizeClasses::Enabled, [[0; 4], *b"JS4+"]),
     ] {
         let mut words = response.into_iter();
         let mut channel = SideChannel::new(2, move |src: &[u8], dst: &mut [u8]| {
@@ -490,7 +571,7 @@ fn sequence_negotiation_requires_consensus() {
             Ok(())
         });
         std::assert_matches!(
-            side_channel::negotiate(&mut channel, SizeClasses::Enabled),
+            side_channel::negotiate(&mut channel, classes),
             Err(Error::Protocol(_))
         );
     }

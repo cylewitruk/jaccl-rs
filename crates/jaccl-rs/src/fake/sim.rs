@@ -38,7 +38,9 @@ use std::{panic, thread};
 use super::{Fabric, FakeBackend, FakeLink, offers};
 use crate::memory::Transfer;
 use crate::wire::MAX_POSTED_FRAMES;
-use crate::{Backend, Config, Error, Gather, Group, Result, SideChannel, SizeClasses};
+use crate::{
+    Backend, Config, Error, Gather, Group, Result, SideChannel, SizeClasses, StreamWindow,
+};
 use engine::Clock;
 pub(super) use engine::Port;
 
@@ -134,6 +136,8 @@ pub struct Scenario {
     pub deadline_ns: Option<u64>,
     /// Advertise a legacy peer during the real setup handshake.
     pub legacy: bool,
+    /// Streaming schedule to offer on two-rank rings.
+    pub stream_window: StreamWindow,
     /// Payload size classes advertised at setup.
     pub classes: SizeClasses,
 }
@@ -149,6 +153,7 @@ impl Scenario {
             faults: BTreeMap::new(),
             deadline_ns: None,
             legacy: false,
+            stream_window: StreamWindow::Standard,
             classes: SizeClasses::Enabled,
         }
     }
@@ -205,6 +210,7 @@ impl Scenario {
         (0..n)
             .map(|rank| {
                 Ok(Config::new(rank, devices.clone())?
+                    .with_stream_window(self.stream_window)
                     .with_prefer_ring(matches!(self.topology, Topology::Ring))
                     .with_routing(matches!(self.topology, Topology::Routed(_))))
             })
