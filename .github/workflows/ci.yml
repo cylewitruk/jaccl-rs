@@ -34,6 +34,8 @@ jobs:
       # Check the consumer build before tests enable the fake transport.
       - run: cargo build --locked --workspace
       - run: cargo package --locked --workspace
+      - run: cargo clippy -p jaccl-rs --all-targets --features fake -- -D warnings
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo nextest run --all-features
+      - run: cargo run --locked -p jaccl-rs --features sim --example simulate
       - run: cargo test --workspace --all-features --doc

@@ -13,6 +13,8 @@ categories.workspace = true
 [features]
 # An in-process transport (`jaccl_rs::fake`) for testing without RDMA hardware.
 fake = []
+# Virtual-time scenarios on the in-process transport.
+sim = ["fake"]
 
 [dependencies]
 bytemuck.workspace = true
@@ -47,6 +49,11 @@ test = true
 [[example]]
 name = "metal"
 test = true
+
+[[example]]
+name = "simulate"
+test = true
+required-features = ["sim"]
 
 [package.metadata.docs.rs]
 targets = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
