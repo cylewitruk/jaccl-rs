@@ -31,7 +31,7 @@ struct RingWire<L: Link> {
     rank: usize,
     size: usize,
     classes: SizeClasses,
-    /// Negotiated JS5 on a two-rank ring with all size classes.
+    /// Extended streaming negotiated on a two-rank ring with all size classes.
     window_enabled: bool,
     left: Conn<L>,
     right: Conn<L>,
@@ -575,12 +575,8 @@ impl<L: Link> RingWire<L> {
             self.recv_from(sz, buff, lr)?;
         }
 
-        let links = [&mut self.right, &mut self.left];
         for (buff, lr, offset, len) in slices.clone() {
-            let tx = send_id(sz, buff, lr);
-            self.pool.produce(tx, offset, len, io)?;
-            self.pool
-                .send(tx, [(&mut *links[lr], WorkId::send(buff, lr))])?;
+            self.post_stream_slice(sz, buff, lr, offset, len, io)?;
         }
 
         // Finish reading the source before queuing destination writes.
@@ -594,6 +590,81 @@ impl<L: Link> RingWire<L> {
         for (buff, lr, offset, len) in slices {
             let rx = self.pool.bytes(recv_id(sz, buff, lr))?;
             io.consume(1 - self.rank, offset, &rx[..len])?;
+        }
+        Ok(())
+    }
+
+    /// Keep a readable view of a posted slice for the local consumer.
+    fn post_stream_slice(
+        &mut self,
+        sz: usize,
+        buff: usize,
+        lr: usize,
+        offset: usize,
+        len: usize,
+        io: &mut impl Gather,
+    ) -> Result<()> {
+        let tx = send_id(sz, buff, lr);
+        self.pool.produce(tx, offset, len, io)?;
+        let conn = if lr == RIGHTWARD {
+            &mut self.right
+        } else {
+            &mut self.left
+        };
+        self.pool.send(tx, [(conn, WorkId::send(buff, lr))])
+    }
+
+    /// Roll two sends through four preposted receives, alternating directions.
+    fn stream_refill(&mut self, bytes: usize, io: &mut impl Gather) -> Result<()> {
+        const SLOTS: usize = 2 * PIPELINE;
+        // Bound time to first delivery while keeping shared send overhead low.
+        const MAX_POST: usize = 256 * 1024;
+
+        let (sz, width) = self
+            .pool
+            .sequenced_framing(self.classes, bytes, MAX_POST)
+            .expect("extended streams negotiate sequences");
+        let posts = bytes.div_ceil(width);
+        debug_assert!(posts > SLOTS);
+        for i in 0..SLOTS {
+            self.recv_from(sz, i / 2, i % 2)?;
+        }
+
+        let mut completed = [0; SLOTS];
+        let mut sent = 0;
+        for i in 0..posts {
+            // Receipt of slice i proves the peer already posted receive i+2.
+            // In turn, post receive i+4 before sending i+2. No credit packet
+            // or assumption about buffering an early refill is needed.
+            while sent < (i + 2).min(posts) {
+                let (buff, lr) = (sent / 2 % PIPELINE, sent % 2);
+                let offset = sent * width;
+                let len = width.min(bytes - offset);
+                self.post_stream_slice(sz, buff, lr, offset, len, io)?;
+                let tx = self.pool.sending(send_id(sz, buff, lr))?;
+                io.consume(self.rank, offset, &tx[..len])?;
+                sent += 1;
+            }
+
+            // Completions can cross lanes. Retire a slot only after its
+            // send and validated receive, in increasing callback order.
+            let slot = i % SLOTS;
+            while completed[slot] < 2 {
+                self.wcs = self.poll_wire(2 * SLOTS)?;
+                for work in &self.wcs {
+                    completed[2 * work.buff + work.peer] += 1;
+                }
+            }
+            completed[slot] = 0;
+
+            let (buff, lr) = (slot / 2, slot % 2);
+            let offset = i * width;
+            let len = width.min(bytes - offset);
+            let rx = self.pool.bytes(recv_id(sz, buff, lr))?;
+            io.consume(1 - self.rank, offset, &rx[..len])?;
+            if i + SLOTS < posts {
+                self.recv_from(sz, buff, lr)?;
+            }
         }
         Ok(())
     }
@@ -617,7 +688,7 @@ impl<L: Link> RingWire<L> {
         )
     }
 
-    /// Use a direct pair exchange or forward data right and credits left.
+    /// Exchange slices directly on eligible pairs, otherwise forward data right and credits left.
     /// Each forwarding slot has two completions per direction. The next
     /// slot can complete out of order.
     fn stream_gather(&mut self, bytes: usize, io: &mut impl Gather) -> Result<()> {
@@ -633,6 +704,7 @@ impl<L: Link> RingWire<L> {
             if bytes <= 2 * PIPELINE * payload {
                 return self.stream_window(bytes, payload, io);
             }
+            return self.stream_refill(bytes, io);
         }
 
         let (sz, n) = self.pool.framing(self.classes, bytes, Schedule::Stream);

@@ -67,8 +67,7 @@ fn trailer_boundaries_and_credit_cost() {
     }
 }
 
-/// A two-slot queue can hold exactly 256 frames in each direction.
-/// One more payload byte than the window fits restores the credit loop.
+/// Count data posts and check wire extents across the first refill.
 #[test]
 fn streaming_window_boundaries() {
     let mut s = pair();
@@ -84,6 +83,10 @@ fn streaming_window_boundaries() {
         (1_048_561, 4),
         (1_048_576, 4),
         (2_097_120, 4),
+        (2_097_121, 9),
+        (2_097_152, 9),
+        (9 * (262_144 - 8), 9),
+        (9 * (262_144 - 8) + 1, 10),
     ] {
         let r = stream(&s, n);
         assert!(r.results.iter().all(Result::is_ok));
@@ -91,10 +94,6 @@ fn streaming_window_boundaries() {
         assert_eq!(r.posts.len(), 2 * posts);
         assert!(r.posts.iter().all(|p| p.bytes == extent));
     }
-
-    let r = stream(&s, 2_097_121);
-    assert!(r.results.iter().all(Result::is_ok));
-    assert_eq!(r.posts.iter().filter(|p| p.bytes == 1024).count(), 10);
 
     s.legacy = true;
     let r = stream(&s, 1_048_576);
@@ -161,24 +160,90 @@ fn streaming_window_loss() {
     }
 }
 
-/// The extended window uses at most two full 128-frame slots per queue.
+/// Only the first send on each lane can arrive before its peer posts.
+#[test]
+fn streaming_refill_preposts_under_skew() {
+    let mut s = pair();
+    s.stream_window = StreamWindow::Extended;
+    s.links.insert((1, 0), Profile::new(16, 5_000));
+    s.faults.insert((0, 1, 5), Fault::Delay(200_000));
+    let n = 4_194_241;
+    let posts = 17;
+    let r = s
+        .run(|group, rank| {
+            let local = group.rank();
+            let input = pattern(local, n);
+            let mut out = vec![0; 2 * n];
+            for slow in [1, 0] {
+                if local == slow {
+                    rank.delay(1_000_000)?;
+                }
+                rank.stream(group, &input, &mut out, if local == slow { 1 } else { 80 })?;
+                for (peer, part) in out.chunks_exact(n).enumerate() {
+                    assert_eq!(part, pattern(peer, n));
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(r.results.iter().all(Result::is_ok));
+    assert_eq!(r.posts.len(), 2 * 2 * posts);
+    assert!(r.posts.iter().any(|p| p.receive_ready.unwrap() > p.posted));
+    for p in r.posts.iter().filter(|p| (p.ordinal - 1) % posts >= 2) {
+        assert!(p.receive_ready.unwrap() <= p.posted, "{p:?}");
+    }
+}
+
+/// A missing refill can leave a verified prefix, never a shifted suffix.
+#[test]
+fn streaming_refill_loss() {
+    const WIDTH: usize = 256 * 1024 - 8;
+    const N: usize = 9 * WIDTH;
+    for lost in 1..=9 {
+        let mut s = pair();
+        s.stream_window = StreamWindow::Extended;
+        s.faults.insert((0, 1, lost), Fault::Drop);
+        let r = s
+            .run(|group, rank| {
+                let mut out = vec![0xee; 2 * N];
+                let result = rank.stream(group, &vec![1; N], &mut out, 40);
+                if group.rank() == 1 {
+                    let prefix = out[..N].iter().take_while(|&&b| b == 1).count();
+                    assert!(prefix <= (lost - 1) * WIDTH && prefix.is_multiple_of(WIDTH));
+                    assert!(out[prefix..N].iter().all(|&b| b == 0xee));
+                }
+                result
+            })
+            .unwrap();
+        assert!(r.posts.iter().any(|p| p.fault == Some(Fault::Drop)));
+        if lost <= 7 {
+            assert_matches!(&r.results[1], Err(Error::Protocol(reason)) if reason.contains("sequence"));
+        } else {
+            assert_matches!(&r.results[1], Err(Error::TimedOut(_)));
+        }
+    }
+}
+
+/// Each queue needs two receives, each up to 128 frames or 64 on refill.
 #[test]
 fn streaming_window_queue_limit() {
     let mut s = pair();
     s.stream_window = StreamWindow::Extended;
-    let mut link = Profile::new(40, 800);
-    link.frames = 256;
-    s.links.insert((0, 1), link);
-    assert!(stream(&s, 2_097_120).results.iter().all(Result::is_ok));
+    for (n, frames) in [(2_097_120, 256), (9 * (262_144 - 8), 128)] {
+        let mut link = Profile::new(40, 800);
+        link.frames = frames;
+        s.links.insert((0, 1), link);
+        assert!(stream(&s, n).results.iter().all(Result::is_ok));
 
-    link.frames = 255;
-    s.links.insert((0, 1), link);
-    assert!(
-        stream(&s, 2_097_120)
-            .results
-            .iter()
-            .any(|r| matches!(r, Err(Error::Transfer(_))))
-    );
+        link.frames -= 1;
+        s.links.insert((0, 1), link);
+        assert!(
+            stream(&s, n)
+                .results
+                .iter()
+                .any(|r| matches!(r, Err(Error::Transfer(_))))
+        );
+    }
 }
 
 /// A full-mesh gather and reductions use the same test as a line and ring.

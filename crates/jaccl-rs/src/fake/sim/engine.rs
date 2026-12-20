@@ -229,6 +229,7 @@ impl Port {
                 ordinal,
                 bytes: data.len(),
                 posted,
+                receive_ready: None,
                 start: None,
                 completion: None,
                 fault,
@@ -370,6 +371,7 @@ impl State {
                 let Some(&(at, _, _)) = pipe.receives.front() else {
                     break;
                 };
+                post.receive_ready = Some(at);
                 start = start.max(at);
             }
 

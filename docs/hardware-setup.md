@@ -84,13 +84,21 @@ Collectives split large messages across multiple transfers.
 
 Mesh, ring and routed groups reuse the two 32-bit all-gathers in the
 [MLX 0.32.5 setup barrier](https://github.com/ml-explore/mlx/blob/v0.32.5/mlx/distributed/jaccl/lib/jaccl/rdma.h#L432-L436).
-The first word is `JS4+` for all size classes or `JS4-` for 4 KiB only.
-Two-rank rings with all classes and `Config::with_stream_window(StreamWindow::Extended)`
-offer `JS5+` instead. Only the streaming all-gather schedule differs from
-`JS4+`. Ranks repeat a unanimous offer, otherwise they send zero.
-MLX and pre-sequencing peers send zero twice and ignore both results. One legacy
-rank selects the original format for the entire group. Conflicting nonzero
-offers or inconsistent confirmations fail setup.
+The first word offers a protocol version (`JS1`) and a mode in four ASCII bytes.
+
+| Offer | Mode | When used |
+| ---- | ---- | ---- |
+| `JS1S` | Standard | All size classes by default |
+| `JS1F` | Frame-only | 4 KiB frames only |
+| `JS1E` | Extended | Two-rank rings with all classes and `Config::with_stream_window(StreamWindow::Extended)` |
+
+Outside a two-rank ring with all size classes, the extended setting has
+no effect. Only streaming all-gather differs between standard and extended mode.
+
+Each rank repeats a unanimous offer in the second round, otherwise it
+sends zero. MLX and pre-sequencing peers send zero twice and ignore both
+results. A zero offer selects legacy framing for the group. Conflicting
+nonzero offers or inconsistent confirmations fail setup.
 
 Each direction of each sequenced connection counts posts from one, including
 point-to-point traffic, relay hops and streaming credits. Each post ends
@@ -116,11 +124,25 @@ eight frames (16,377 through 32,760 input bytes). Otherwise send the first
 half (rounded up) right and the remainder left. Both posts use the same
 wire length, sized for the first half.
 
-`JS5+` also skips credits for 65,537 through 2,097,120 bytes per rank.
+Extended mode also skips credits for 65,537 through 2,097,120 bytes per rank.
 Use two slices through 1,048,560 bytes and four above it. Divide the input
 by the slice count, round up and shorten only the last slice. Alternate
 right and left starting at slot zero, advancing the slot after each pair.
-Use the first slice's wire length throughout. Larger streams resume credits.
+Use the first slice's wire length throughout.
+
+Above 2,097,120 bytes, extended mode streams without credits using a rolling
+window. For `b` bytes, let `n = ceil(b / 262136)` and round
+`ceil(b / n) + 8` up to a multiple of 16 for the wire length.
+Subtract 8 from that length for the slice stride. Fill the stride on
+every post except the last, zeroing unused bytes before the trailer.
+For example, 2,097,121 bytes use nine posts with a 233,016-byte stride.
+
+Alternate directions and cycle through four slots. Prepost four receives
+and send two slices. For each zero-based slice `i`, wait for its send and
+verified receive, deliver the remote slice, post receive `i + 4`, then
+send slice `i + 2`. Skip indices past the end. Receipt of `i` proves that
+the peer already posted its receive for `i + 2`.
+
 Other streaming gathers and routed groups size posts by the wire limit.
 
 For other collectives with all classes enabled, choose a target payload

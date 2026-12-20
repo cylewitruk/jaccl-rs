@@ -7,7 +7,7 @@ It includes `fake`. Default builds include neither backend.
 cargo nextest run -p jaccl-rs --features sim -E 'test(simulation::) | test(parked_rank) | binary(simulate)'
 cargo run -p jaccl-rs --features sim --example simulate
 cargo run -p jaccl-rs --features sim --example simulate -- 1048560 1048561 1048576
-cargo run -p jaccl-rs --features sim --example simulate -- --window 1048560 1048561 1048576
+cargo run -p jaccl-rs --features sim --example simulate -- --window 1048560 1048561 1048576 2097120 2097121 2097152
 ```
 
 The example verifies both outputs and prints CSV for two-rank streaming ring
@@ -27,6 +27,8 @@ Faults select a one-based send per direction, including credits.
 `Drop` completes locally and leaves the receive posted. Check the trace
 to confirm a fault fired. Setup errors fail the run. Workload errors stay
 in `results` in rank order. `finish_ns` records each local clock.
+Compare `Post::receive_ready` with `Post::posted` to see whether a
+matching receive was ready when the send started submission.
 
 ## Virtual time
 
@@ -56,10 +58,11 @@ recovery require separate tests.
 The example models two-rank ring streaming on one 80 Gb/s Thunderbolt 5
 link between two Apple silicon hosts. [Measurement details](https://github.com/cylewitruk/jaccl-rs/pull/61)
 cover the legacy control and sequenced build based on `c182b1a`. Above
-64 KiB, JS3 and JS4 use the same streaming schedule.
+64 KiB, the measured sequenced build uses the same streaming schedule as
+standard mode.
 
 Assume 100 ns per post and 60 GB/s per host copy. Minimizing squared error
-against sequenced JS3 rank 0 medians at 65,540, 98,304, 131,072 and
+against the sequenced build's rank 0 medians at 65,540, 98,304, 131,072 and
 262,144 bytes gives 70 Gb/s and 3,700 ns. Search 1–80 Gb/s in unit steps and
 0–10,000 ns in 50 ns steps. The fitted costs are effective model inputs.
 
@@ -68,14 +71,15 @@ the fit inputs and checks all six predictions at the two held-out sizes. Results
 compare one isolated virtual call with rank 0 p50 in µs, taking the median
 of six runs with 64 warm-ups and 512 back-to-back measured calls each.
 
-| Per rank | Legacy model | Legacy measured | JS3/4 model | JS3 measured | JS5 model only |
+| Per rank | Legacy model | Legacy measured | Standard model | Sequenced build (PR #61) | Extended model only |
 | ---- | ---- | ---- | ---- | ---- | ---- |
 | 512 KiB | 81.50 | 77.31 | 85.60 | 83.83 | 77.03 |
 | 1 MiB | 162.99 | 152.42 | 167.10 | 160.77 | 145.90 |
 
 At 1 MiB the 8-byte trailer forces at least three data posts instead of two.
-JS3/4 send three data posts and three credits. JS5 sends four balanced
-data posts without credits. For JS3/4 against legacy at 1 MiB,
-the model predicts 4.10 µs of extra time against 8.35 µs measured.
+Standard mode sends three data posts and three credits. Extended mode
+sends four balanced data posts without credits. At 1 MiB the model
+predicts standard mode takes 4.10 µs longer than legacy. The measured
+difference was 8.35 µs.
 This calibration underestimates the extra post cost at both boundaries.
 Use the trace to check the protocol and measure speedups on a physical link.

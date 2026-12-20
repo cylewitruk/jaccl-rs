@@ -47,7 +47,8 @@ Implement `Gather` and call `all_gather_with(bytes, &mut callbacks)`.
 `produce` fills a local chunk and `consume` receives the source rank and
 rank-local byte offset, including for the local contribution. Callbacks
 run serially on the calling thread. A deadline cannot interrupt them.
-An error after the protocol starts aborts the group.
+An error after the protocol starts aborts the local group. A peer can
+still finish successfully before it learns of the error.
 
 Use `all_gather_memory(&mut source, &mut destination)` for a rank-major
 result. Each rank contributes `source.byte_len()` bytes. The destination
@@ -73,8 +74,11 @@ drain queued writes.
   From 65,537 through 2,097,120 bytes per rank the ring preposts every
   receive, produces and sends each slice, then consumes the local slices
   while sends are in flight. Remote callbacks start after all completions
-  pass validation. Both consumers see increasing offsets. Validate late
-  receivers on the target hardware before relying on this mode.
+  pass validation. Larger calls [refill four 256 KiB slots](hardware-setup.md#sequence-negotiation)
+  without credits. Local and remote callbacks interleave in increasing
+  offset order per rank. Each remote slice is verified before delivery.
+  If a later slice fails, the consumer may already have seen a valid prefix.
+  Validate late receivers on the target hardware before relying on this mode.
 - **Other ring transfers** send data right and credits left. Post a data
   receive before granting credit. Wait for the right neighbour's credit
   and post the next credit receive before sending. Two data slots and

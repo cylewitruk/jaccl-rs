@@ -19,7 +19,7 @@ pub enum StreamWindow {
     /// Prepost the whole exchange through 64 KiB per rank.
     #[default]
     Standard,
-    /// Experimental. Use both slots per direction for up to 2,097,120 bytes per rank.
+    /// Experimental. Skip credits at all sizes by refilling slots as peers progress.
     Extended,
 }
 
