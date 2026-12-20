@@ -4,7 +4,7 @@ Changes to `jaccl-rs` and `jaccl-rs-ffi`, which are released together.
 
 ## [Unreleased]
 
-## [0.4.0](https://github.com/cylewitruk/jaccl-rs/compare/v0.3.1...v0.4.0) - 2026-12-20
+## [0.4.0-rc.1](https://github.com/cylewitruk/jaccl-rs/compare/v0.3.1...v0.4.0-rc.1) - 2026-12-20
 
 ### Added
 
