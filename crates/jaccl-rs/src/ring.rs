@@ -8,12 +8,13 @@ use crate::config::neighbours;
 use crate::data::{Pieces, WireSlice, check_len};
 use crate::element::{Element, ReduceOp};
 use crate::error::{Error, Result};
-use crate::link::{self, Backend, Conn, Link, Pool};
+use crate::link::{self, Backend, Conn, Link, Pool, Schedule};
 use crate::memory::{Gather, Sink};
-use crate::side_channel::SideChannel;
+use crate::side_channel::{self, SideChannel};
 use crate::split::{self, Workers};
-use crate::wire::MAX_BUFFER_SIZE;
-use crate::wire::{BUFFER_SIZES, NUM_BUFFERS, RING_MAX_CONNS, SizeClasses, WorkId, WorkKind};
+use crate::wire::{
+    BUFFER_SIZES, FRAME_SIZE, NUM_BUFFERS, RING_MAX_CONNS, SizeClasses, WorkId, WorkKind,
+};
 
 /// Pipelined buffers per direction.
 const PIPELINE: usize = NUM_BUFFERS;
@@ -87,8 +88,22 @@ struct Framing {
 }
 
 impl Framing {
-    fn new<T>(classes: SizeClasses, per_wire: usize) -> Self {
-        let (sz, bytes) = classes.buffer_for(per_wire * mem::size_of::<T>());
+    fn new<T>(
+        pool: &mut Pool<impl Link>,
+        classes: SizeClasses,
+        per_wire: usize,
+        schedule: Schedule,
+    ) -> Self {
+        // A pair of single-frame posts can overlap in the ring pipeline.
+        // Keep larger transfers on the multi-frame path.
+        let len = per_wire * mem::size_of::<T>();
+        let classes =
+            if pool.is_sequenced() && len <= PIPELINE * (FRAME_SIZE - pool.trailer_bytes()) {
+                SizeClasses::FrameOnly
+            } else {
+                classes
+            };
+        let (sz, bytes) = pool.framing(classes, len, schedule);
         let n = bytes / mem::size_of::<T>();
         Self {
             sz,
@@ -321,7 +336,11 @@ impl<L: Link> RingWire<L> {
     ) -> Result<()> {
         let dirs = pass.dirs;
         let wc_num = PIPELINE * 2 * dirs;
-        let framing = Framing::new::<T>(self.classes, pass.per_wire);
+        let schedule = match recv_op {
+            RecvOp::Gather(_) => Schedule::RingGather,
+            _ => Schedule::RingReduce,
+        };
+        let framing = Framing::new::<T>(&mut self.pool, self.classes, pass.per_wire, schedule);
         let Framing { sz, n, n_steps } = framing;
         let mut in_flight = 0;
 
@@ -468,7 +487,12 @@ impl<L: Link> RingWire<L> {
             Some(input) => RecvOp::Reduce(op, input),
             None => RecvOp::ReduceInPlace(op),
         };
-        let framing = Framing::new::<T>(self.classes, geometry.per_wire);
+        let framing = Framing::new::<T>(
+            &mut self.pool,
+            self.classes,
+            geometry.per_wire,
+            Schedule::RingReduce,
+        );
         if self.size == 2 && framing.n_steps == 1 {
             return self.reduce_pair(out, reduce, &pass, framing);
         }
@@ -476,26 +500,93 @@ impl<L: Link> RingWire<L> {
         self.ring_pass(out, RecvOp::Copy, &mut pass)
     }
 
+    /// Both directions reach the same peer. Prepost the entire exchange
+    /// and drain it before reuse, with no forwarding or refill credits.
+    fn stream_pair(&mut self, bytes: usize, io: &mut impl Gather) -> Result<()> {
+        // A single five- to eight-frame send beat two smaller posts
+        // in the latency sweep. Count the trailer before splitting.
+        let frames = (bytes + self.pool.trailer_bytes()).div_ceil(FRAME_SIZE);
+        let dirs = if bytes <= FRAME_SIZE || (5..=8).contains(&frames) {
+            1
+        } else {
+            2
+        };
+        let width = bytes.div_ceil(dirs);
+        let slice = WireSlice::new(bytes, dirs, 1, width, 0);
+        let (sz, capacity) = self.pool.framing(self.classes, width, Schedule::Stream);
+        debug_assert!(width <= capacity);
+
+        for lr in 0..dirs {
+            self.recv_from(sz, 0, lr)?;
+        }
+
+        // Consume before giving the slot to the provider. A single
+        // destination needs no shared send buffer.
+        let links = [&mut self.right, &mut self.left];
+        for (lr, conn) in links.into_iter().take(dirs).enumerate() {
+            let offset = slice.offset[lr];
+            let len = slice.end[lr] - offset;
+            let tx = send_id(sz, 0, lr);
+            self.pool.produce(tx, offset, len, io)?;
+            io.consume(self.rank, offset, &self.pool.bytes(tx)?[..len])?;
+            self.pool.send_one(tx, conn, WorkId::send(0, lr))?;
+        }
+
+        let mut pending = 2 * dirs;
+        while pending != 0 {
+            self.wcs = self.poll_wire(pending)?;
+            pending -= self.wcs.len();
+        }
+
+        // Verify both directions before exposing any remote bytes.
+        for lr in 0..dirs {
+            let offset = slice.offset[lr];
+            let len = slice.end[lr] - offset;
+            let rx = self.pool.bytes(recv_id(sz, 0, lr))?;
+            io.consume(1 - self.rank, offset, &rx[..len])?;
+        }
+        Ok(())
+    }
+
+    /// Prepost the right neighbour's grant before it can reply.
+    fn receive_credit(&mut self, buff: usize) -> Result<()> {
+        self.pool.credit(
+            recv_id(0, buff, LEFTWARD),
+            &mut self.right,
+            WorkId::recv(buff, LEFTWARD),
+        )
+    }
+
     /// Grant one send to the left neighbour only after posting its RX.
     fn grant(&mut self, sz: usize, buff: usize) -> Result<()> {
         self.recv_from(sz, buff, RIGHTWARD)?;
-        self.pool.stage::<u8>(send_id(0, buff, LEFTWARD), &[])?;
-        self.send_to(0, buff, LEFTWARD)
+        self.pool.credit(
+            send_id(0, buff, LEFTWARD),
+            &mut self.left,
+            WorkId::send(buff, LEFTWARD),
+        )
     }
 
-    /// Data travels right and credits left. A slot has four completions,
-    /// two in each direction. The next slot can complete out of order.
+    /// Use a direct pair exchange or forward data right and credits left.
+    /// Each forwarding slot has two completions per direction. The next
+    /// slot can complete out of order.
     fn stream_gather(&mut self, bytes: usize, io: &mut impl Gather) -> Result<()> {
-        let (sz, n) = self
-            .classes
-            .buffer_for(bytes.min(MAX_BUFFER_SIZE).next_power_of_two());
+        if self.size == 2
+            && self.pool.is_sequenced()
+            && self.classes == SizeClasses::Enabled
+            && (1..=64 * 1024).contains(&bytes)
+        {
+            return self.stream_pair(bytes, io);
+        }
+
+        let (sz, n) = self.pool.framing(self.classes, bytes, Schedule::Stream);
         let hops = self.size - 1;
         // The entry point checked bytes × size before any posts.
         let steps = bytes.div_ceil(n) * hops;
         let mut completed = [0; PIPELINE];
         let mut credit = [false; PIPELINE];
         for buff in 0..steps.min(PIPELINE) {
-            self.recv_from(0, buff, LEFTWARD)?;
+            self.receive_credit(buff)?;
         }
         for buff in 0..steps.min(PIPELINE) {
             self.grant(sz, buff)?;
@@ -518,7 +609,7 @@ impl<L: Link> RingWire<L> {
                     // The peer can grant another credit as soon as it
                     // sees this send, so make room first.
                     if refill {
-                        self.recv_from(0, buff, LEFTWARD)?;
+                        self.receive_credit(buff)?;
                     }
                     credit[buff] = false;
                     posted = true;
@@ -596,7 +687,12 @@ impl<L: Link> RingWire<L> {
             op,
             input,
             slice: geometry.slice,
-            framing: Framing::new::<T>(self.classes, geometry.per_wire),
+            framing: Framing::new::<T>(
+                &mut self.pool,
+                self.classes,
+                geometry.per_wire,
+                Schedule::RingReduce,
+            ),
             first: true,
             in_send: [
                 ((rank + size - 1) % size) * chunk,
@@ -656,7 +752,12 @@ impl<L: Link> RingWire<L> {
 
     /// Sends this wire's slice of `data` in direction `dir`.
     fn send(&mut self, data: &[u8], dir: usize, bytes_per_wire: usize) -> Result<()> {
-        let (sz, n) = self.classes.buffer_for(bytes_per_wire);
+        let Framing { sz, n, .. } = Framing::new::<u8>(
+            &mut self.pool,
+            self.classes,
+            bytes_per_wire,
+            Schedule::RingMessage,
+        );
         let limit = data.len();
         let mut in_flight = 0;
         let mut read_offset = 0;
@@ -695,7 +796,12 @@ impl<L: Link> RingWire<L> {
     where
         [T]: Sink,
     {
-        let (sz, n) = self.classes.buffer_for(bytes_per_wire);
+        let Framing { sz, n, .. } = Framing::new::<u8>(
+            &mut self.pool,
+            self.classes,
+            bytes_per_wire,
+            Schedule::RingMessage,
+        );
         let limit = out.len();
         let mut in_flight = 0;
         let mut write_offset = 0;
@@ -848,7 +954,11 @@ impl<L: Link> RingGroup<L> {
         // Before the barrier, so a rank that cannot start them fails every
         // rank's setup.
         let workers = Workers::new(wires.len())?;
-        side_channel.barrier()?;
+        if side_channel::negotiate(&mut side_channel, classes)? {
+            for wire in &mut wires {
+                wire.pool.enable_sequences(2, None);
+            }
+        }
 
         Ok(Self {
             rank,
@@ -858,6 +968,11 @@ impl<L: Link> RingGroup<L> {
             failure,
             control: Some(side_channel),
         })
+    }
+
+    /// Whether all ranks agreed to check sequence numbers on data posts.
+    pub fn is_sequenced(&self) -> bool {
+        self.wires[0].pool.is_sequenced()
     }
 
     /// This rank.
@@ -942,11 +1057,16 @@ impl<L: Link> RingGroup<L> {
         let count = output.len();
         let n_bytes = mem::size_of_val(output);
         let conns = self.wires.len();
-        let (dirs, wires) = if n_bytes <= 32768 || count < self.size * 2 * conns {
-            (1, 1)
-        } else {
-            (2, conns)
-        };
+        // With two ranks both directions reach the same neighbour, so
+        // using both queues earlier preserves each element's operand order.
+        let (dirs, wires) =
+            if self.size == 2 && self.is_sequenced() && (8192..=32768).contains(&n_bytes) {
+                (2, 1)
+            } else if n_bytes <= 32768 || count < self.size * 2 * conns {
+                (1, 1)
+            } else {
+                (2, conns)
+            };
         let chunk = count.div_ceil(self.size);
         if chunk == 0 {
             return self.failure.check();
@@ -1079,21 +1199,48 @@ mod tests {
     use std::thread;
 
     use super::*;
-    use crate::fake::{Fabric, Stage, local_all_gathers};
-    use crate::wire::FRAME_SIZE;
+    use crate::fake::{Fabric, FakeLink, Stage, offers};
+
+    /// Check the ring message schedule at each split and refill boundary.
+    #[test]
+    fn sequenced_ring_pipeline_boundary() {
+        let mut pool = Pool::<FakeLink>::default();
+        pool.enable_sequences(2, None);
+        for (len, class, steps) in [
+            (4088, 0, 1),
+            (4089, 0, 2),
+            (8176, 0, 2),
+            (8177, 1, 1),
+            (15 * 1024 - 1, 2, 1),
+            (15 * 1024, 1, 2),
+            (32 * 1024, 3, 2),
+            (32 * 1024 + 1, 4, 1),
+            (96 * 1024 - 1, 5, 1),
+            (96 * 1024, 4, 2),
+            (128 * 1024 + 4, 5, 2),
+            (144 * 1024, 4, 3),
+        ] {
+            let frame =
+                Framing::new::<u8>(&mut pool, SizeClasses::Enabled, len, Schedule::RingMessage);
+            assert_eq!((frame.sz, frame.n_steps), (class, steps));
+        }
+    }
 
     /// Check the two-rank fast path and the general ring with reused send slots.
     #[test]
     fn empty_ring_slices_clear_reused_slots() {
-        check_ring_padding(2);
-        check_ring_padding(3);
+        for size in [2, 3] {
+            for legacy in [true, false] {
+                check_ring_padding(size, legacy);
+            }
+        }
     }
 
     /// Prime a full frame per rank, then inspect the frames received for a one-byte sum.
-    fn check_ring_padding(size: usize) {
+    fn check_ring_padding(size: usize, legacy: bool) {
         let fabric = Arc::new(Fabric::default());
         thread::scope(|scope| {
-            for (rank, gather) in local_all_gathers(size).into_iter().enumerate() {
+            for (rank, gather) in offers(size, legacy).into_iter().enumerate() {
                 let mut backend = fabric.backend();
                 scope.spawn(move || {
                     let devices = ["rdma_en0".to_owned()];
@@ -1119,10 +1266,11 @@ mod tests {
                     // The general ring reuses slot 0 for both passes.
                     let buff = if size == 2 { rank } else { 0 };
                     let id = recv_id(0, buff, RIGHTWARD);
-                    let mut data = vec![1_u8; size * FRAME_SIZE];
+                    let payload = FRAME_SIZE - group.wires[0].pool.trailer_bytes();
+                    let mut data = vec![1_u8; size * payload];
                     group.all_reduce_in_place(ReduceOp::Sum, &mut data).unwrap();
                     let frame = group.wires[0].pool.bytes(id).unwrap();
-                    let primed = frame.iter().all(|&b| b != 0);
+                    let primed = frame[..payload].iter().all(|&b| b != 0);
 
                     let mut sum = [1_u8];
                     group.all_reduce_in_place(ReduceOp::Sum, &mut sum).unwrap();
@@ -1133,7 +1281,13 @@ mod tests {
                     // Only rank 1 of the three-rank ring receives the sum last.
                     let expected = if size == 3 && rank == 1 { sum[0] } else { 0 };
                     assert_eq!(frame[0], expected);
-                    assert!(frame[1..].iter().all(|&b| b == 0));
+                    assert_eq!(group.is_sequenced(), !legacy);
+                    let end = if legacy {
+                        FRAME_SIZE
+                    } else {
+                        16 - group.wires[0].pool.trailer_bytes()
+                    };
+                    assert!(frame[1..end].iter().all(|&b| b == 0));
                 });
             }
         });

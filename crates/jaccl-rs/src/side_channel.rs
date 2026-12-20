@@ -18,7 +18,7 @@ use crate::control::{
     read_exact_until,
 };
 use crate::error::{Error, Result};
-use crate::wire::Destination;
+use crate::wire::{Destination, SizeClasses};
 
 /// An all-gather across ranks: rank `r`'s `src` lands at
 /// `dst[r * src.len()..]` on every rank. Every rank passes the same length.
@@ -411,6 +411,30 @@ impl SideChannel {
         self.all_gather_i32(0)?;
         Ok(())
     }
+}
+
+/// Use the two existing JACCL setup barrier words for a unanimous offer
+/// and confirmation. MLX and older peers send zero and ignore both results.
+pub fn negotiate(channel: &mut SideChannel, classes: SizeClasses) -> Result<bool> {
+    let offer = match classes {
+        SizeClasses::Enabled => i32::from_le_bytes(*b"JS4+"),
+        SizeClasses::FrameOnly => i32::from_le_bytes(*b"JS4-"),
+    };
+    let offers = channel.all_gather_i32(offer)?;
+    let selected = if offers.iter().all(|&word| word == offer) {
+        offer
+    } else {
+        0
+    };
+    let votes = channel.all_gather_i32(selected)?;
+    if offers.iter().any(|&word| word != 0 && word != offer)
+        || votes.iter().any(|&word| word != selected)
+    {
+        return Err(Error::Protocol(
+            "inconsistent collective framing or size classes".into(),
+        ));
+    }
+    Ok(selected != 0)
 }
 
 /// Handshake sent by every rank before the abort channel starts.

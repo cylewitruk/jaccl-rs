@@ -653,6 +653,25 @@ pub fn local_all_gathers(size: usize) -> Vec<impl AllGather + 'static> {
         .collect()
 }
 
+/// In all-classes groups, rank one can emulate an older peer at the setup barrier.
+#[cfg(test)]
+pub fn offers(size: usize, legacy: bool) -> Vec<impl AllGather> {
+    local_all_gathers(size)
+        .into_iter()
+        .enumerate()
+        .map(|(rank, mut gather)| {
+            move |src: &[u8], dst: &mut [u8]| {
+                let src = if legacy && rank == 1 && src == b"JS4+" {
+                    &[0; 4]
+                } else {
+                    src
+                };
+                gather.all_gather(src, dst)
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

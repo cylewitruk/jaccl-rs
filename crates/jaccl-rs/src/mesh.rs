@@ -9,15 +9,15 @@ use crate::cancel::{Cancellable, Failure};
 use crate::data::{Io, check_len};
 use crate::element::{self, Element, ReduceOp};
 use crate::error::{Error, Result};
-use crate::link::{self, Backend, Conn, Link, Pool};
+use crate::link::{self, Backend, Conn, Link, Pool, Schedule};
 use crate::memory::{Gather, Sink};
-use crate::side_channel::SideChannel;
+use crate::side_channel::{self, SideChannel};
 use crate::split::{self, Workers};
 #[cfg(all(target_arch = "aarch64", target_vendor = "apple", not(miri)))]
 use crate::wire::FRAME_SIZE;
 use crate::wire::{
-    BUFFER_SIZES, Destination, MAX_BUFFER_SIZE, MESH_MAX_PEERS, MESH_MULTI_WIRE_MIN_BYTES,
-    NUM_BUFFERS, SizeClasses, WorkId, WorkKind,
+    BUFFER_SIZES, Destination, MESH_MAX_PEERS, MESH_MULTI_WIRE_MIN_BYTES, NUM_BUFFERS, SizeClasses,
+    WorkId, WorkKind,
 };
 
 /// Pipelined buffers per peer.
@@ -329,7 +329,9 @@ impl<L: Link> MeshWire<L> {
     /// Fully connected all-reduce in deterministic rank order.
     fn all_reduce<T: Element>(&mut self, op: ReduceOp, io: &mut Io<'_, T>) -> Result<()> {
         let Layout { rank, size } = self.layout;
-        let (sz, buffer_size) = self.classes.buffer_for(io.len() * mem::size_of::<T>());
+        let (sz, buffer_size) =
+            self.pool
+                .framing(self.classes, io.len() * mem::size_of::<T>(), Schedule::Mesh);
         let n = buffer_size / mem::size_of::<T>();
         let total = io.len();
         let num_peers = size - 1;
@@ -444,9 +446,7 @@ impl<L: Link> MeshWire<L> {
     /// finish during the current round, so retain their completions.
     fn stream_gather(&mut self, bytes: usize, io: &mut impl Gather) -> Result<()> {
         let Layout { rank, size } = self.layout;
-        let (sz, n) = self
-            .classes
-            .buffer_for(bytes.min(MAX_BUFFER_SIZE).next_power_of_two());
+        let (sz, n) = self.pool.framing(self.classes, bytes, Schedule::Stream);
         let chunks = bytes.div_ceil(n);
         let mut received = [0; PIPELINE];
         for buff in 0..chunks.min(PIPELINE) {
@@ -497,7 +497,7 @@ impl<L: Link> MeshWire<L> {
     {
         let Layout { rank, size } = self.layout;
         let total = input.len();
-        let (sz, n) = self.classes.buffer_for(total);
+        let (sz, n) = self.pool.framing(self.classes, total, Schedule::MeshGather);
         let num_peers = size - 1;
 
         let mut in_flight = 0;
@@ -569,7 +569,9 @@ impl<L: Link> MeshWire<L> {
     ) -> Result<()> {
         let Layout { rank, size } = self.layout;
         let total = out.len();
-        let (sz, buffer_size) = self.classes.buffer_for(mem::size_of_val(out));
+        let (sz, buffer_size) =
+            self.pool
+                .framing(self.classes, mem::size_of_val(out), Schedule::Mesh);
         let n = buffer_size / mem::size_of::<T>();
         let num_peers = size - 1;
 
@@ -676,7 +678,7 @@ impl<L: Link> MeshWire<L> {
 
     /// Sends `data` to `dst`, two buffers in flight.
     fn send(&mut self, data: &[u8], dst: usize) -> Result<()> {
-        let (sz, n) = self.classes.buffer_for(data.len());
+        let (sz, n) = self.pool.framing(self.classes, data.len(), Schedule::Mesh);
         let mut in_flight = 0;
         let mut read_offset = 0;
         let mut buff = 0;
@@ -713,7 +715,7 @@ impl<L: Link> MeshWire<L> {
         [T]: Sink,
     {
         let total = out.len();
-        let (sz, n) = self.classes.buffer_for(total);
+        let (sz, n) = self.pool.framing(self.classes, total, Schedule::Mesh);
         let mut in_flight = 0;
         let mut write_offset = 0;
         let mut buff = 0;
@@ -852,7 +854,11 @@ impl<L: Link> MeshGroup<L> {
         // Before the barrier, so a rank that cannot start them fails every
         // rank's setup.
         let workers = Workers::new(wires.len())?;
-        side_channel.barrier()?;
+        if side_channel::negotiate(&mut side_channel, classes)? {
+            for wire in &mut wires {
+                wire.pool.enable_sequences(size, (size > 2).then_some(rank));
+            }
+        }
 
         Ok(Self {
             rank,
@@ -862,6 +868,11 @@ impl<L: Link> MeshGroup<L> {
             failure,
             control: Some(side_channel),
         })
+    }
+
+    /// Whether all ranks agreed to check sequence numbers on data posts.
+    pub fn is_sequenced(&self) -> bool {
+        self.wires[0].pool.is_sequenced()
     }
 
     /// This rank.

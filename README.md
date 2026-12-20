@@ -88,8 +88,13 @@ across calls due to receive order. All ranks agree within each all-reduce.
 
 ### Silent loss
 
-UC sends can complete locally without reaching the receiver. After a
-lost collective send, a later post can satisfy the missing receive.
+UC sends can complete locally without reaching the receiver. When
+all ranks [negotiate sequencing](docs/hardware-setup.md#sequence-negotiation),
+a gap stops the group before it uses the mismatched payload. Check
+`group.is_sequenced()` after setup. An MLX or pre-sequencing peer selects
+the original format, where a later post can satisfy a missing receive.
+Conflicting nonzero offers fail setup. A lost final post has no successor
+to expose the gap.
 
 Set a timeout on every rank. To confirm all ranks finished a matching
 operation before using its output or starting the next transfer, enable

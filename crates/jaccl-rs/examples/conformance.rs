@@ -57,6 +57,7 @@ fn local_ranks(mode: &str, peer: &str, ranks: impl Iterator<Item = String>) -> R
         let config = Config::new(rank, devices.clone())?
             .with_coordinator(env::var("JACCL_COORDINATOR")?)
             .with_prefer_ring(env::var_os("JACCL_RING").is_some())
+            .with_routing(env::var_os("JACCL_RS_ROUTED").is_some())
             .with_setup_timeout(Some(LIMIT));
         let mut backend = provider()?;
         // On a folded ring, each remote opens its left edge first.
@@ -114,9 +115,15 @@ fn collectives(config: &Config, mut group: Group, smoke: bool) -> Result {
         !config.routed() && (config.prefer_ring() || !config.is_valid_mesh())
     );
     group.set_timeout(Some(LIMIT));
-    println!("rank {rank}/{size} connected ring={}", group.is_ring());
+    println!(
+        "rank {rank}/{size} connected ring={} routed={} sequenced={}",
+        group.is_ring(),
+        group.is_routed(),
+        group.is_sequenced()
+    );
     for len in [
-        0, 1, 4096, 4097, 8192, 65_537, 524_288, 1_048_593, 16_773_121,
+        0, 1, 4088, 4089, 4096, 4097, 8192, 16_384, 32_768, 65_536, 65_537, 524_280, 524_288,
+        1_048_593, 16_773_121,
     ] {
         if smoke && len > 65_537 {
             break;

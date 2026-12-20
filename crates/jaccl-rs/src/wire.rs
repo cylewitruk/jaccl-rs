@@ -170,10 +170,12 @@ impl WorkId {
         }
     }
 
-    /// The encoded id.
+    /// The encoded ID keeps the low byte of each index. Routed groups
+    /// select the sequence counter before encoding and identify completed
+    /// slots independently of the peer byte.
     #[allow(
         clippy::cast_possible_truncation,
-        reason = "buffer and peer are below 256 by construction"
+        reason = "mesh and ring indices fit, routed completions ignore the peer byte"
     )]
     pub const fn encode(self) -> u32 {
         let kind = match self.kind {

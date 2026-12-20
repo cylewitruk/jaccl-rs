@@ -120,6 +120,21 @@ ring requests both devices in each direction. Check the
 [queue-pair requirements](hardware-setup.md#topology-and-queue-pairs)
 before using this configuration.
 
+### Sequenced collectives
+
+For [two-rank ring streaming](hardware-setup.md#sequence-negotiation),
+measure `all_gather_memory` with host slices. This reference uses one
+80 Gb/s Thunderbolt 5 link between an M4 Max and M4 Pro, macOS 27.2.1
+and 27.3, and Rust 1.100.1 release builds. Each cell gives the median
+rank 0 p50 / p99 in µs across six runs of 64 warm-ups and 8,192 timed
+calls. Setup and output checks are outside the timer.
+
+| Input per rank | Legacy framing | Sequenced framing |
+| ---- | ---- | ---- |
+| 32,752 B | 13.71 / 14.17 | 9.75 / 11.35 |
+| 32,768 B | 13.67 / 14.17 | 11.50 / 12.60 |
+| 32,784 B | 20.83 / 24.60 | 11.69 / 13.33 |
+
 ### Replaying results
 
 Set `RUN_DIR` to the output directory printed by the SSH runner. Replay

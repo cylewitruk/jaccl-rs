@@ -2,9 +2,9 @@
 //! connection bookkeeping: fault latching, deadlines, stall detection and
 //! staging buffer ownership.
 
-use core::mem;
 use core::ops::DerefMut;
 use core::ptr::NonNull;
+use core::{iter, mem};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,8 +15,8 @@ use crate::element::Element;
 use crate::error::{Error, Result};
 use crate::memory::Gather;
 use crate::wire::{
-    BUFFER_SIZES, Destination, FRAME_SIZE, MAX_POSTED_FRAMES, NUM_BUFFERS, SizeClasses, WorkId,
-    WorkKind,
+    BUFFER_SIZES, Destination, FRAME_SIZE, MAX_BUFFER_SIZE, MAX_POSTED_FRAMES, NUM_BUFFERS,
+    SizeClasses, WorkId, WorkKind,
 };
 
 /// One JACCL connection: a UC queue pair whose sends and receives complete
@@ -369,8 +369,114 @@ enum Slot<L: Link> {
     Idle(L::Buf),
     /// Frozen; `pending` sends have not completed.
     Sent { buf: L::Frozen, pending: usize },
-    /// A single send or receive owns the buffer until its completion.
-    Posted(WorkKind),
+    /// An owned send returns its buffer on completion.
+    Sending,
+    /// Expected wire length and ordinal bound at receive posting time.
+    Receiving { len: usize, expected: u64 },
+}
+
+/// Independent send and receive ordinals on one direction of a wire.
+#[derive(Default)]
+struct Ordinals {
+    sent: u64,
+    received: u64,
+}
+
+/// Metadata for a sequenced wire. Empty counters select the MLX layout.
+#[derive(Default)]
+struct Sequences {
+    lanes: Vec<Ordinals>,
+    /// Multi-peer meshes share a single immutable post across destinations.
+    /// Each peer reads its own word. Other topologies need just one word.
+    rank: Option<usize>,
+}
+
+impl Sequences {
+    /// Space reserved at the end of each slot, outside the typed payload.
+    fn bytes(&self) -> usize {
+        if self.rank.is_some() {
+            self.lanes.len() * size_of::<u64>()
+        } else {
+            usize::from(!self.lanes.is_empty()) * size_of::<u64>()
+        }
+    }
+
+    /// Write the next ordinal before handing the slot to the provider.
+    fn stamp(&mut self, buf: &mut [u8], peer: usize) {
+        let lane = &mut self.lanes[peer];
+        lane.sent = lane.sent.wrapping_add(1);
+        let index = if self.rank.is_some() { peer } else { 0 };
+        let start = buf.len() - (index + 1) * size_of::<u64>();
+        buf[start..][..8].copy_from_slice(&lane.sent.to_le_bytes());
+    }
+
+    /// A mismatch must stop the group before a caller sees this receive.
+    fn validate(&self, buf: &[u8], expected: u64) -> Result<()> {
+        let start = buf.len() - (self.rank.unwrap_or(0) + 1) * size_of::<u64>();
+        let got = u64::from_le_bytes(buf[start..].as_chunks::<8>().0[0]);
+        if got == expected {
+            Ok(())
+        } else {
+            Err(Error::Protocol(format!(
+                "collective sequence mismatch: expected {expected}, received {got}"
+            )))
+        }
+    }
+}
+
+/// Choice of post sizes for a pipeline. Both ends derive this from the
+/// operation, independently of local devices and buffer ownership.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Schedule {
+    /// Ring reductions and scatter preserve the single-post fast path.
+    RingReduce,
+    /// Mesh reductions, scatter and point-to-point.
+    Mesh,
+    /// Mesh all-gather, including the gather phase of a reduction.
+    MeshGather,
+    /// Two directions can advance independently on the ring.
+    RingGather,
+    /// Ring send and receive share a single direction.
+    RingMessage,
+    /// Application callbacks produce one chunk at a time.
+    Stream,
+}
+
+impl Schedule {
+    /// Payload to fit in one post, before trailer and alignment.
+    fn target(self, bytes: usize) -> usize {
+        const CHUNK: usize = 64 * 1024;
+        // Streaming callbacks serialize chunks. Large gathers also lose
+        // bandwidth with frequent refills while copying the local input.
+        if self == Self::Stream
+            || (matches!(self, Self::MeshGather | Self::RingGather) && bytes > 1024 * 1024)
+        {
+            return bytes;
+        }
+
+        // Overlap staging with delivery in the measured latency bands.
+        // At exactly 32 KiB the mesh benefits from a single larger send.
+        let split = match self {
+            Self::Mesh | Self::MeshGather => (6 * 1024..32 * 1024).contains(&bytes),
+            Self::RingGather | Self::RingMessage => (15 * 1024..=32 * 1024).contains(&bytes),
+            Self::RingReduce | Self::Stream => false,
+        };
+        if split {
+            bytes.div_ceil(NUM_BUFFERS)
+        } else if bytes > CHUNK {
+            let posts = bytes.div_ceil(CHUNK);
+            // Smaller ring messages hit a round-trip p99 cliff when
+            // splitting leaves less than 48 KiB per bulk post.
+            let posts = if self == Self::RingMessage {
+                posts.min(bytes / (48 * 1024))
+            } else {
+                posts
+            };
+            bytes.div_ceil(posts)
+        } else {
+            bytes
+        }
+    }
 }
 
 /// A set of staging buffers, tracking which are owned by the hardware.
@@ -379,10 +485,14 @@ enum Slot<L: Link> {
 /// JACCL work id in the lower, so completions find their buffer.
 pub struct Pool<L: Link> {
     slots: Vec<Slot<L>>,
-    /// Per buffer, how many leading bytes may be non-zero. Sends always
-    /// carry the whole buffer, so [`stage`](Self::stage) zeroes stale bytes
-    /// past the new data rather than resend an earlier message's.
+    /// Previous payload extent to clear when staging a shorter message.
+    /// The fixed trailer is rewritten separately before posting.
     dirty: Vec<usize>,
+    sequences: Sequences,
+    /// Bytes on the wire, including padding and sequence words. Zero for MLX.
+    /// Receives reserve whole frames even when the last send frame is short.
+    extent: usize,
+    tails: Vec<Option<L::Buf>>,
 }
 
 impl<L: Link> Default for Pool<L> {
@@ -390,11 +500,83 @@ impl<L: Link> Default for Pool<L> {
         Self {
             slots: Vec::new(),
             dirty: Vec::new(),
+            sequences: Sequences::default(),
+            extent: 0,
+            tails: Vec::new(),
         }
     }
 }
 
 impl<L: Link> Pool<L> {
+    /// Enable once, after all slots are registered and all ranks agree.
+    pub fn enable_sequences(&mut self, lanes: usize, multicast_rank: Option<usize>) {
+        self.sequences.lanes.resize_with(lanes, Ordinals::default);
+        self.sequences.rank = multicast_rank;
+        self.tails.resize_with(self.slots.len(), || None);
+    }
+
+    /// Whether this wire sends sequence trailers.
+    pub fn is_sequenced(&self) -> bool {
+        !self.sequences.lanes.is_empty()
+    }
+
+    /// Reserved bytes at the end of each post.
+    pub fn trailer_bytes(&self) -> usize {
+        self.sequences.bytes()
+    }
+
+    /// Mesh and ring select one class for the entire pipeline.
+    pub fn framing(
+        &mut self,
+        classes: SizeClasses,
+        bytes: usize,
+        schedule: Schedule,
+    ) -> (usize, usize) {
+        let target = if self.is_sequenced() && classes == SizeClasses::Enabled {
+            schedule.target(bytes)
+        } else {
+            bytes
+        };
+        self.sequenced_framing(classes, target, MAX_BUFFER_SIZE)
+            .unwrap_or_else(|| {
+                classes.buffer_for(if schedule == Schedule::Stream {
+                    bytes.min(MAX_BUFFER_SIZE).next_power_of_two()
+                } else {
+                    bytes
+                })
+            })
+    }
+
+    /// Balance the fewest possible posts across registered slots. The
+    /// selected prefix applies until this pipeline drains. Legacy schedules
+    /// select their own classes.
+    pub fn sequenced_framing(
+        &mut self,
+        classes: SizeClasses,
+        bytes: usize,
+        max_post: usize,
+    ) -> Option<(usize, usize)> {
+        let trailer = self.trailer_bytes();
+        if trailer == 0 {
+            return None;
+        }
+        let limit = if classes == SizeClasses::FrameOnly {
+            FRAME_SIZE
+        } else {
+            max_post
+        } - trailer;
+        let payload = if bytes <= limit {
+            bytes
+        } else {
+            bytes.div_ceil(bytes.div_ceil(limit))
+        };
+        // An 8-byte tail can fail on Apple UC. A 16-byte boundary also
+        // preserves whole elements. Keep a nonzero stride for empty inputs.
+        self.extent = (payload.max(1) + trailer).next_multiple_of(16);
+        let class = self.extent.div_ceil(FRAME_SIZE).next_power_of_two().ilog2() as usize;
+        Some((class, self.extent - trailer))
+    }
+
     /// Appends a buffer (or an unused slot); returns its index.
     pub fn push(&mut self, buf: Option<L::Buf>) -> usize {
         self.dirty.push(buf.as_deref().map_or(0, <[u8]>::len));
@@ -424,21 +606,46 @@ impl<L: Link> Pool<L> {
 
     /// Buffer `id`'s bytes, for staging. Fails while a send or receive of
     /// it is outstanding.
-    fn bytes_mut(&mut self, id: usize) -> Result<&mut [u8]> {
-        self.thaw(id)?;
+    fn bytes_mut(&mut self, id: usize, extent: usize) -> Result<(&mut [u8], usize)> {
+        self.thaw(id, extent)?;
         match &mut self.slots[id] {
-            Slot::Idle(buf) => Ok(buf),
+            Slot::Idle(buf) => Ok((buf, self.dirty[id])),
             _ => Err(Self::busy(id)),
         }
     }
 
-    fn thaw(&mut self, id: usize) -> Result<()> {
+    fn thaw(&mut self, id: usize, extent: usize) -> Result<()> {
         let slot = &mut self.slots[id];
         if let Slot::Sent { pending: 0, .. } = slot
             && let Slot::Sent { buf, .. } = mem::replace(slot, Slot::Unused)
         {
             *slot = Slot::Idle(L::try_thaw(buf).map_err(|_| Self::busy(id))?);
         }
+        if extent != 0
+            && let Slot::Idle(buf) = slot
+            && buf.len() != extent
+        {
+            self.resize(id, extent)?;
+        }
+        Ok(())
+    }
+
+    /// Change the cached prefix without registering, allocating or copying data.
+    fn resize(&mut self, id: usize, extent: usize) -> Result<()> {
+        let Slot::Idle(mut buf) = mem::replace(&mut self.slots[id], Slot::Unused) else {
+            return Err(Self::busy(id));
+        };
+        if let Some(tail) = self.tails[id].take() {
+            buf = L::unsplit(buf, tail).map_err(|_| Self::busy(id))?;
+        }
+        if extent < buf.len() {
+            let (head, tail) = L::split(buf, extent);
+            self.tails[id] = Some(tail);
+            buf = head;
+        }
+        // Growing exposes stale padding, including the former trailer.
+        self.dirty[id] = buf.len();
+        self.slots[id] = Slot::Idle(buf);
         Ok(())
     }
 
@@ -454,8 +661,7 @@ impl<L: Link> Pool<L> {
         len: usize,
         io: &mut impl Gather,
     ) -> Result<()> {
-        let dirty = self.dirty[id];
-        let bytes = self.bytes_mut(id)?;
+        let (bytes, dirty) = self.bytes_mut(id, self.extent)?;
         io.produce(offset, &mut bytes[..len])?;
         if dirty > len {
             bytes[len..dirty].fill(0);
@@ -466,7 +672,7 @@ impl<L: Link> Pool<L> {
 
     /// Forward between different connections' registered ranges.
     pub fn forward(&mut self, from: usize, to: usize, len: usize) -> Result<()> {
-        self.thaw(to)?;
+        self.thaw(to, self.extent)?;
         let [Slot::Idle(src), Slot::Idle(dst)] = self
             .slots
             .get_disjoint_mut([from, to])
@@ -485,9 +691,13 @@ impl<L: Link> Pool<L> {
     /// Copies `src` to the start of buffer `id`, in the representation
     /// peers expect ([`Element::canonicalize`]), and zeroes the rest.
     pub fn stage<T: Element>(&mut self, id: usize, src: &[T]) -> Result<()> {
+        self.stage_prefix(id, src, self.extent)
+    }
+
+    /// Stage data or an empty credit in the requested prefix.
+    fn stage_prefix<T: Element>(&mut self, id: usize, src: &[T], extent: usize) -> Result<()> {
         let len = mem::size_of_val(src);
-        let dirty = self.dirty[id];
-        let bytes = self.bytes_mut(id)?;
+        let (bytes, dirty) = self.bytes_mut(id, extent)?;
         let staged = bytemuck::cast_slice_mut::<u8, T>(&mut bytes[..len]);
         staged.copy_from_slice(src);
         T::canonicalize(staged);
@@ -515,10 +725,24 @@ impl<L: Link> Pool<L> {
     where
         L: 'c,
     {
+        let mut targets = targets.into_iter();
+        let Some(first) = targets.next() else {
+            return Ok(());
+        };
         let slot = &mut self.slots[id];
         if let Slot::Idle(_) = slot
-            && let Slot::Idle(buf) = mem::replace(slot, Slot::Unused)
+            && let Slot::Idle(mut buf) = mem::replace(slot, Slot::Unused)
         {
+            if let Some(rank) = self.sequences.rank {
+                // Private sends can skew counters across fanout destinations.
+                for peer in 0..self.sequences.lanes.len() {
+                    if peer != rank {
+                        self.sequences.stamp(&mut buf, peer);
+                    }
+                }
+            } else if !self.sequences.lanes.is_empty() {
+                self.sequences.stamp(&mut buf, first.1.peer);
+            }
             *slot = Slot::Sent {
                 buf: L::freeze(buf),
                 pending: 0,
@@ -527,7 +751,7 @@ impl<L: Link> Pool<L> {
         let Slot::Sent { buf, pending } = slot else {
             return Err(Self::busy(id));
         };
-        for (conn, work) in targets {
+        for (conn, work) in iter::once(first).chain(targets) {
             conn.post_send(buf, Self::tag(id, work))?;
             *pending += 1;
         }
@@ -535,21 +759,55 @@ impl<L: Link> Pool<L> {
     }
 
     /// Transfer an idle buffer to one request.
-    fn take(&mut self, id: usize, kind: WorkKind) -> Result<L::Buf> {
-        self.thaw(id)?;
+    fn take(&mut self, id: usize, work: WorkId, len: usize) -> Result<L::Buf> {
+        let extent = match work.kind {
+            WorkKind::Recv => len.next_multiple_of(FRAME_SIZE),
+            WorkKind::Send => len,
+        };
+        self.thaw(id, extent)?;
         let slot = &mut self.slots[id];
-        match mem::replace(slot, Slot::Posted(kind)) {
-            Slot::Idle(buf) => Ok(buf),
-            other => {
-                *slot = other;
-                Err(Self::busy(id))
+        let Slot::Idle(buf) = slot else {
+            return Err(Self::busy(id));
+        };
+
+        let posted = match work.kind {
+            WorkKind::Send => {
+                if !self.sequences.lanes.is_empty() {
+                    self.sequences.stamp(buf, work.peer);
+                }
+                Slot::Sending
             }
-        }
+            WorkKind::Recv => {
+                let len = if len == 0 { buf.len() } else { len };
+                let mut expected = 0;
+                if !self.sequences.lanes.is_empty() {
+                    let lane = &mut self.sequences.lanes[work.peer];
+                    lane.received = lane.received.wrapping_add(1);
+                    expected = lane.received;
+                }
+                Slot::Receiving { len, expected }
+            }
+        };
+        let Slot::Idle(buf) = mem::replace(slot, posted) else {
+            unreachable!("slot was idle")
+        };
+        Ok(buf)
     }
 
     /// A single destination can take ownership without a shared allocation.
     pub fn send_one(&mut self, id: usize, conn: &mut Conn<L>, work: WorkId) -> Result<()> {
-        let sent = conn.post_send_single(Self::tag(id, work), || self.take(id, WorkKind::Send))?;
+        self.send_prefix(id, conn, work, self.extent)
+    }
+
+    /// Transfer one owned prefix without changing the data pipeline.
+    fn send_prefix(
+        &mut self,
+        id: usize,
+        conn: &mut Conn<L>,
+        work: WorkId,
+        len: usize,
+    ) -> Result<()> {
+        let sent = conn.post_send_single(Self::tag(id, work), || self.take(id, work, len))?;
         if let Some(buf) = sent {
             self.slots[id] = Slot::Sent { buf, pending: 1 };
         }
@@ -558,8 +816,33 @@ impl<L: Link> Pool<L> {
 
     /// Posts buffer `id` as a receive on `conn`.
     pub fn recv(&mut self, id: usize, conn: &mut Conn<L>, work: WorkId) -> Result<()> {
-        let buf = self.take(id, WorkKind::Recv)?;
+        self.recv_prefix(id, conn, work, self.extent)
+    }
+
+    /// The receive slot spans whole frames even when the expected prefix is short.
+    fn recv_prefix(
+        &mut self,
+        id: usize,
+        conn: &mut Conn<L>,
+        work: WorkId,
+        len: usize,
+    ) -> Result<()> {
+        let buf = self.take(id, work, len)?;
         conn.post_recv(buf, Self::tag(id, work))
+    }
+
+    /// A 1 KiB credit avoids the latency of tiny sends on Apple UC.
+    /// The data pipeline keeps its own length while credits are in flight.
+    pub fn credit(&mut self, id: usize, conn: &mut Conn<L>, work: WorkId) -> Result<()> {
+        // Zero selects the whole legacy slot without splitting it.
+        let len = if self.is_sequenced() { 1024 } else { 0 };
+        match work.kind {
+            WorkKind::Recv => self.recv_prefix(id, conn, work, len),
+            WorkKind::Send => {
+                self.stage_prefix::<u8>(id, &[], len)?;
+                self.send_prefix(id, conn, work, len)
+            }
+        }
     }
 
     /// Validates a completion before returning its buffer to the slot and yielding its work id.
@@ -570,16 +853,21 @@ impl<L: Link> Pool<L> {
         let work = WorkId::decode(tag as u32).ok_or_else(protocol)?;
         let slot = self.slots.get_mut(id).ok_or_else(protocol)?;
         match (&mut *slot, buf) {
-            (Slot::Posted(kind), Some((buf, len))) if *kind == work.kind => {
-                if work.kind == WorkKind::Recv {
-                    if len != buf.len() {
-                        return Err(Error::Transfer(format!(
-                            "collective receive completed with {len} bytes, expected {}",
-                            buf.len()
-                        )));
-                    }
-                    self.dirty[id] = len;
+            (Slot::Sending, Some((buf, _))) if work.kind == WorkKind::Send => {
+                *slot = Slot::Idle(buf);
+            }
+            (Slot::Receiving { len, expected }, Some((buf, actual)))
+                if work.kind == WorkKind::Recv =>
+            {
+                if actual != *len || actual > buf.len() {
+                    return Err(Error::Transfer(format!(
+                        "collective receive completed with {actual} bytes, expected {len}"
+                    )));
                 }
+                if !self.sequences.lanes.is_empty() {
+                    self.sequences.validate(&buf[..actual], *expected)?;
+                }
+                self.dirty[id] = actual;
                 *slot = Slot::Idle(buf);
             }
             (Slot::Sent { pending, .. }, None) if work.kind == WorkKind::Send && *pending > 0 => {
@@ -609,7 +897,9 @@ pub fn poll<'c, L: Link + 'c>(
         conn.poll(max - polled, |tag, received| {
             match pool.complete(tag, received) {
                 Ok(work) => out.push(work),
-                Err(e) => error = Some(e),
+                Err(e) => {
+                    error.get_or_insert(e);
+                }
             }
         })?;
         if let Some(error) = error {
@@ -689,7 +979,41 @@ mod tests {
 
     const FRAME: usize = 4096;
 
-    /// Collective receives require the full slot even when both lengths span one frame.
+    /// Credits reuse a class-zero slot without inheriting the data length.
+    #[test]
+    fn ring_credit_prefix() {
+        for sequenced in [false, true] {
+            let (mut conn, mut peer) = connected(&Arc::default());
+            let mut pool = Pool::<FakeLink>::default();
+            let id = pool.push(Some(FakeLink::alloc(&[conn.link()], FRAME).unwrap()));
+            if sequenced {
+                pool.enable_sequences(2, None);
+            }
+
+            // Start with nonzero data to exercise padding cleanup on reuse.
+            pool.stage(id, &[7u8; FRAME]).unwrap();
+            pool.framing(SizeClasses::Enabled, 32 * 1024, Schedule::Stream);
+            let data_length = pool.extent;
+            let rx = FakeLink::alloc(&[&peer], FRAME).unwrap();
+            peer.post_recv(rx, 1).unwrap();
+            pool.credit(id, &mut conn, WorkId::send(0, 1)).unwrap();
+            assert_eq!(pool.extent, data_length);
+
+            let mut received = None;
+            peer.poll(1, |_, data| received = data).unwrap();
+            let (bytes, len) = received.unwrap();
+            if sequenced {
+                assert_eq!(len, 1024);
+                assert!(bytes[..len - 8].iter().all(|&b| b == 0));
+                assert_eq!(bytes[len - 8..len], 1u64.to_le_bytes());
+            } else {
+                assert_eq!(len, FRAME);
+                assert!(bytes.iter().all(|&b| b == 0));
+            }
+        }
+    }
+
+    /// Legacy collective receives require the full slot even when both lengths span one frame.
     #[test]
     fn collective_receive_requires_full_slot() {
         let (mut conn, mut peer) = connected(&Arc::default());
@@ -714,6 +1038,74 @@ mod tests {
         }
     }
 
+    /// Short sends must match the negotiated byte count, even with a
+    /// valid ordinal and the correct number of receive frames.
+    #[test]
+    fn sequenced_receive_checks_length_before_trailer() {
+        for actual in [FRAME + 15, FRAME + 16, FRAME + 17, 2 * FRAME] {
+            let (mut conn, mut peer) = connected(&Arc::default());
+            let mut pool = Pool::<FakeLink>::default();
+            let id = pool.push(Some(FakeLink::alloc(&[conn.link()], 2 * FRAME).unwrap()));
+            pool.enable_sequences(2, None);
+            pool.framing(SizeClasses::Enabled, FRAME, Schedule::Mesh);
+
+            let work = WorkId::recv(0, 1);
+            pool.recv(id, &mut conn, work).unwrap();
+            let mut buf = FakeLink::alloc(&[&peer], actual).unwrap();
+            buf[actual - 8..].copy_from_slice(&1u64.to_le_bytes());
+            peer.post_send(&FakeLink::freeze(buf), 7).unwrap();
+
+            let mut out = Vec::new();
+            let result = poll(&mut pool, [&mut conn], 1, &mut out);
+            if actual == FRAME + 16 {
+                result.unwrap();
+                assert_eq!(out, [work]);
+                assert_eq!(pool.bytes(id).unwrap().len(), 2 * FRAME);
+            } else {
+                std::assert_matches!(result, Err(Error::Transfer(_)));
+                assert_eq!(out, []);
+                assert!(pool.bytes(id).is_err());
+            }
+        }
+    }
+
+    /// Check exact send lengths and that the registered prefix can be
+    /// reused across short, aligned and multi-post payloads.
+    #[test]
+    fn sequenced_send_sizes() {
+        let (conn, _) = connected(&Arc::default());
+        let mut pool = Pool::<FakeLink>::default();
+        for class in 0..BUFFER_SIZES {
+            pool.push(Some(
+                FakeLink::alloc(&[conn.link()], FRAME << class).unwrap(),
+            ));
+        }
+        pool.enable_sequences(2, None);
+        for (bytes, sent) in [
+            (0, 16),
+            (1, 16),
+            (4088, 4096),
+            (4089, 4112),
+            (4096, 4112),
+            (8192, 8208),
+            (16376, 16384),
+            (8201, 8224),
+            (524_288, 262_160),
+        ] {
+            let (id, capacity) = pool.framing(SizeClasses::Enabled, bytes, Schedule::Stream);
+            let len = bytes.min(capacity);
+            pool.stage(id, &vec![7u8; len]).unwrap();
+            let buf = pool.bytes(id).unwrap();
+            assert_eq!(buf.len(), sent);
+            assert!(buf[len..capacity].iter().all(|&b| b == 0));
+        }
+
+        // Even a trailer that's a multiple of 16 needs space for a stride.
+        let mut mesh = Pool::<FakeLink>::default();
+        mesh.enable_sequences(4, Some(0));
+        assert!(mesh.framing(SizeClasses::Enabled, 0, Schedule::Mesh).1 > 0);
+    }
+
     /// An owned send returns unchanged storage, including the dirty prefix
     /// that must be cleared before sending a shorter message.
     #[test]
@@ -724,9 +1116,9 @@ mod tests {
         pool.stage(id, &[7_u8; 42]).unwrap();
         let work = WorkId::send(0, 1);
         let tag = Pool::<FakeLink>::tag(id, work);
-        let buf = pool.take(id, work.kind).unwrap();
+        let buf = pool.take(id, work, 0).unwrap();
         assert!(pool.stage(id, &[0_u8]).is_err());
-        assert!(pool.take(id, WorkKind::Recv).is_err());
+        assert!(pool.take(id, WorkId::recv(0, 1), 0).is_err());
         assert!(pool.complete(tag, None).is_err());
         assert_eq!(pool.complete(tag, Some((buf, 0))).unwrap(), work);
         assert_eq!(pool.dirty[id], 42);

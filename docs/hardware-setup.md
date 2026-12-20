@@ -80,6 +80,69 @@ Both ranks must agree on framing. macOS 26.2 uses 4 KiB frames. On macOS
 26.3 and later, JACCL uses eight buffer sizes from 4 KiB to 512 KiB.
 Collectives split large messages across multiple transfers.
 
+### Sequence negotiation
+
+Mesh, ring and routed groups reuse the two 32-bit all-gathers in the
+[MLX 0.32.5 setup barrier](https://github.com/ml-explore/mlx/blob/v0.32.5/mlx/distributed/jaccl/lib/jaccl/rdma.h#L432-L436).
+The first word is the four bytes `JS4+` for all size classes or `JS4-` for
+4 KiB only. Ranks repeat a unanimous offer, otherwise they send zero.
+MLX and pre-sequencing peers send zero twice and ignore both results. One legacy
+rank selects the original format for the entire group. Conflicting nonzero
+offers or inconsistent confirmations fail setup.
+
+Each direction of each sequenced connection counts posts from one, including
+point-to-point traffic, relay hops and streaming credits. Each post ends
+with a little-endian `u64`. Meshes with more than two ranks reserve one word
+per rank, with rank zero last, so one immutable buffer serves all destinations.
+
+Sends use a prefix of an existing registration. The receiver posts whole
+4 KiB frames, checks the exact completed length and verifies its word at the
+end of the received prefix before using the payload. This adds no TCP
+round trip per operation.
+
+Post sizes depend on the payload of each per-wire slice, before padding.
+The wire limit, including the trailer, is 512 KiB with all classes, 64 KiB
+for relayed point-to-point traffic and 4 KiB in frame-only mode.
+A non-streaming ring uses the 4 KiB limit when two such slots suffice
+(up to 8,176 payload bytes). Streaming ring credits use a 1 KiB send
+and a 4 KiB receive. Legacy credits occupy a whole frame.
+
+With all classes enabled, a sequenced two-rank ring streams 1 through
+65,536 bytes without credits. Send right only for inputs up to 4,096 bytes
+or when the entire input plus its 8-byte trailer occupies five through
+eight frames (16,377 through 32,760 input bytes). Otherwise send the first
+half (rounded up) right and the remainder left. Both posts use the same
+wire length, sized for the first half. All other streaming gathers and
+routed groups size posts by the wire limit.
+
+For other collectives with all classes enabled, choose a target payload
+per post from the first matching row.
+
+| Operation | Payload per slice | Target |
+| ---- | ---- | ---- |
+| Mesh | 6 KiB to below 32 KiB | Half the slice |
+| Ring gather or point-to-point | 15 KiB through 32 KiB | Half the slice |
+| Ring point-to-point | Above 64 KiB | Balance over one post per 64 KiB rounded up, capped at one per 48 KiB rounded down |
+| Gather | Above 1 MiB | Whole slice |
+| Other cases | Above 64 KiB | Balance over one post per 64 KiB, rounding the post count up |
+| Other cases | Through 64 KiB | Whole slice |
+
+If the target plus trailer exceeds the wire limit, divide the target
+evenly across the fewest posts that fit. Round up to a byte (at least one), add the trailer
+and round up to 16 bytes. Fill that capacity on each post, zeroing unused
+payload bytes before the trailer.
+
+For example, a two-rank mesh sends 4,096 bytes in one 4,112-byte request.
+An 8 KiB reduction uses two such requests. A 512 KiB reduction uses eight
+65,552-byte requests. With exactly two ring ranks, both neighbours are the
+same peer. Sequenced all-reduce can therefore use both directions from
+8 KiB through 32 KiB on one wire without changing operand order.
+See [streaming gather measurements](benchmarking.md#sequenced-collectives).
+
+Call order, operation and length must still match. Sequencing detects gaps
+without retransmission or delivery acknowledgements. It does not check payload
+integrity. A missing final post still requires a timeout.
+
 ## Topology and queue pairs
 
 | Topology | Queue pairs per rank | Topology limit |

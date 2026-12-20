@@ -1,5 +1,7 @@
 //! Collectives across in-process ranks on fake links.
 
+mod sequences;
+
 use std::mem::MaybeUninit;
 use std::net::TcpListener;
 use std::sync::atomic::Ordering;
@@ -129,12 +131,12 @@ fn values(rank: usize, len: usize) -> Vec<i64> {
 struct Skew {
     rank: usize,
     seen: Vec<usize>,
-    fail: bool,
+    fail_at: Option<usize>,
 }
 
 impl Gather for Skew {
     fn produce(&mut self, offset: usize, slot: &mut [u8]) -> TransportResult<()> {
-        if self.fail {
+        if self.fail_at == Some(offset) {
             return Err(Error::InvalidArgument("producer failed".into()));
         }
         slot.fill((self.rank + offset / 4096).to_le_bytes()[0]);
@@ -159,14 +161,14 @@ impl Gather for Skew {
 /// Wrap credit slots repeatedly and reject further calls after a producer failure.
 #[test]
 fn streaming_skew_and_failure() {
-    for mut topology in [ring(4, 1), mesh(3, 1)] {
+    for mut topology in [ring(2, 1), ring(4, 1), mesh(3, 1)] {
         topology.classes = SizeClasses::FrameOnly;
         topology.run(move |rank, group| {
             group.set_timeout(Some(Duration::from_secs(5)));
             let mut io = Skew {
                 rank,
                 seen: vec![0; group.size()],
-                fail: false,
+                fail_at: None,
             };
             for len in [0, 4096 * 15 + 1, 1, 4096] {
                 io.seen.fill(0);
@@ -178,7 +180,7 @@ fn streaming_skew_and_failure() {
                 Err(Error::InvalidArgument(_))
             );
             group.check().unwrap();
-            io.fail = true;
+            io.fail_at = Some(0);
             std::assert_matches!(group.all_gather_with(1, &mut io), Err(Error::Transfer(_)));
             assert!(group.check().is_err());
         });
@@ -1172,7 +1174,7 @@ fn routed_case(size: usize, edges: &[(usize, usize)], classes: SizeClasses, len:
                 let mut io = Skew {
                     rank,
                     seen: vec![0; size],
-                    fail: false,
+                    fail_at: None,
                 };
                 group.all_gather_with(len, &mut io).unwrap();
                 assert_eq!(io.seen, vec![len; size]);
@@ -1223,7 +1225,7 @@ fn routed_case(size: usize, edges: &[(usize, usize)], classes: SizeClasses, len:
                 group.barrier().unwrap();
 
                 // Even a producer argument error is fatal after entering a gather.
-                io.fail = true;
+                io.fail_at = Some(0);
                 std::assert_matches!(group.all_gather_with(1, &mut io), Err(Error::Transfer(_)));
                 assert!(group.check().is_err());
             });

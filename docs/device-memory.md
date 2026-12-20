@@ -60,11 +60,18 @@ drain queued writes.
 - **Mesh** preposts up to two receives per source and sends one chunk per
   peer per round. It drains the round and replenishes lookahead receives
   before the next send. A peer can get one chunk ahead.
-- **Ring** forwards data to the right through a local transmit slot.
-  After posting a data receive, the receiver sends a one-frame credit
-  to the left. The sender waits for credit from the right and posts the
-  next credit receive before sending. Two data slots and two 4 KiB credit slots
-  bound the pipeline.
+- **Two-rank ring with sequencing and all size classes** preposts the
+  entire exchange for 1 byte through 64 KiB. The [wire schedule](hardware-setup.md#sequence-negotiation)
+  selects one or both directions. The local consumer reads each slice
+  before the provider takes ownership. All active directions complete
+  and pass validation before the first remote callback. No credits or
+  slot refills are needed. Late peers rely on the same UC startup
+  behavior as ordinary collectives.
+- **Other ring transfers** send data right and credits left. Post a data
+  receive before granting credit. Wait for the right neighbour's credit
+  and post the next credit receive before sending. Two data slots and
+  two 4 KiB credit slots bound the pipeline. Sequenced credits use 1 KiB
+  of the slot. Legacy credits use all 4 KiB.
 - **[Routed groups](routing.md#work-per-operation)** broadcast each source
   over its own tree. Relays retain chunks needed by delayed branches.
   Consumers need no readback path.
