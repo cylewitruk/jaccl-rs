@@ -108,7 +108,7 @@ pub trait Link: Send + Sized {
     /// link's protection domain.
     fn can_post(&self, buf: &Self::Buf) -> bool;
     /// Borrow the entire frozen buffer as a read-only slice, including
-    /// while a send is in flight. Required for custom providers since 0.4.
+    /// while a send is in flight.
     fn frozen_bytes(buf: &Self::Frozen) -> &[u8];
     /// Makes `buf` shareable for sending.
     fn freeze(buf: Self::Buf) -> Self::Frozen;

@@ -1,12 +1,18 @@
 # Linux and macOS over Thunderbolt
 
-Use the same jaccl-rs version on all ranks. Linux groups require
-jaccl-rs 0.4.0 or later. Use macOS 26.3 or later on Apple silicon
-and [enable RDMA](hardware-setup.md) on the Mac.
-On each Linux host, install the experimental `tb_uc` kernel module from
-[linux-thunderbolt-rdma at `726369b`](https://github.com/cylewitruk/linux-thunderbolt-rdma/tree/726369b51582ef615c213479f34f714142706536).
+Use the same Linux-capable jaccl-rs revision on every rank.
+On each Apple silicon Mac, [enable RDMA](hardware-setup.md#enable-rdma)
+on macOS 26.3 or later. Each Linux host needs the experimental
+[`tb_uc` kernel module][driver]. The hardware configuration covered here
+uses x86-64 Linux with 4 KiB pages.
+
+[driver]: https://github.com/cylewitruk/linux-thunderbolt-rdma/tree/726369b51582ef615c213479f34f714142706536
 
 ## Install the Linux driver
+
+Use driver revision [`726369b`][driver]. It provides end-to-end credits in
+both directions, the `UC_DEPTH` ioctl (0x7545) and mapped send and receive
+buffers.
 
 ```bash
 git clone https://github.com/cylewitruk/linux-thunderbolt-rdma.git
@@ -17,15 +23,10 @@ git switch --detach 726369b51582ef615c213479f34f714142706536
 Follow the driver's [build and signing instructions](https://github.com/cylewitruk/linux-thunderbolt-rdma/blob/726369b51582ef615c213479f34f714142706536/README.md#build-on-linux)
 for the running kernel, then [load the module](https://github.com/cylewitruk/linux-thunderbolt-rdma/blob/726369b51582ef615c213479f34f714142706536/README.md#connect-a-mac).
 Grant the application read and write access to the matching `/dev/tbuc-*`
-device. This revision provides end-to-end credits in both directions and
-the `UC_DEPTH` ioctl (0x7545). jaccl-rs uses the device directly. The
-driver repository's reference adapter and a verbs daemon are unnecessary.
+device. jaccl-rs opens it directly. No verbs daemon or separate
+userspace adapter is required.
 
 ## Configure a pair
-
-Applications can use the published crate. To run the examples below,
-check out the same jaccl-rs release tag on both hosts and run the
-commands from the root of that checkout.
 
 Give the two Thunderbolt IP interfaces reachable IPv4 addresses. For
 example, with Linux as rank 0, save the following as `devices.json` on
@@ -40,12 +41,17 @@ uses its local verbs device. The device matrix selects the provider's
 local endpoint for each directed edge. The TCP coordinator carries setup
 and optional aborts. Collective payloads travel on UC queues.
 
-If firmware supports only one tunnel, IP and UC cannot share it.
-See the driver's experimental `allow_hop8` option before trying this
-configuration. Retain the per-cable GIDs, move the coordinator to a
-separate network, and expect to need physical access for recovery.
+On single-tunnel firmware, IP and UC cannot share the tunnel. Read the
+[driver limitations](https://github.com/cylewitruk/linux-thunderbolt-rdma/blob/726369b51582ef615c213479f34f714142706536/docs/abi.md#single-tunnel-controllers)
+before using the experimental `allow_hop8` option. Retain the per-cable
+GIDs and move the coordinator to a separate network. Recovery can
+require physical access.
 
-Run on both hosts with the same mode, setting `JACCL_RANK=1` on the Mac.
+## Check the connection
+
+From the jaccl-rs repository root, start the same conformance mode on
+both ranks. Set `JACCL_RANK=1` on the Mac and use the Linux host's
+coordinator address on both.
 
 ```bash
 export JACCL_RANK=0
@@ -54,26 +60,32 @@ export JACCL_COORDINATOR=192.0.2.1:5000
 cargo run --locked --release -p jaccl-rs --example conformance -- group
 ```
 
-- `group` checks ordinary and streaming gathers, in-place and out-of-place reductions, sum-scatter,
-  neighbour messages and barriers. Set `JACCL_RING=1` on every rank for
-  a ring. `smoke` checks the same operations with smaller inputs.
-  `custom` exercises `init_with`.
-- `channels` checks a full channel set with segmented messages and replies.
-  Set `JACCL_RS_ROUTED=1` on all ranks to exercise [asynchronous
-  routing](routing.md#asynchronous-channels) across sparse devices.
-- `regions` checks registered request and reply storage, leases and
-  reassembly on two ranks. Set `JACCL_MAP_RECV=1 JACCL_MAP_SEND=1` on
-  Linux to exercise both mappings in this example. Set
-  `JACCL_CHANNEL_SLOTS=36864,36864` on both hosts for nine single-slot
-  messages per direction, including a 32,769-byte payload.
-- `relay` explicitly forwards tagged channel messages along consecutive
-  ranks in both directions. Each intermediate rank checks the bytes.
+Each process prints `PASS` with its mode and rank on success. Replace
+`group` in the command to select another check.
+
+| Mode | What it checks |
+| ---- | ---- |
+| `group` | Ordinary and streaming gathers, reductions, sum-scatter, point-to-point messages and barriers |
+| `smoke` | The same operations with smaller inputs |
+| `custom` | Group setup with `init_with` and a custom side channel |
+| `channels` | Segmented requests and replies between all ranks |
+| `regions` | Registered storage, receive leases and reassembly on two ranks |
+| `relay` | Tagged messages in both directions along a line of ranks, with byte checks at each hop |
+
+Set `JACCL_RING=1` on all ranks to select a ring. For `channels` on a
+sparse graph, set `JACCL_RS_ROUTED=1` everywhere to use
+[asynchronous routing](routing.md#asynchronous-channels).
+
+For `regions`, set `JACCL_MAP_RECV=1 JACCL_MAP_SEND=1` on Linux to map
+both directions. Set `JACCL_CHANNEL_SLOTS=36864,36864` on both hosts
+to fit each of the nine payloads (up to 32,769 bytes) in a single slot.
+The default 8 KiB slots exercise segmentation.
 
 ## Mapped DMA buffers
 
-The pinned module supports `UC_POST_RX` and `UC_SEND` on x86-64 Linux.
-Each direction is optional. The example flags above affect only
-the conformance binary. Rust applications select the mappings directly.
+Linux maps receive and transmit buffers independently. The conformance
+flags above configure the example. In Rust, map the receive arena before
+connecting the channel and size sends for the negotiated peer slot.
 
 ```rust
 // Before INIT, using an opened Linux link and a channel rendezvous.
@@ -92,10 +104,10 @@ let tx = channel.reclaim(sent, deadline)?;
 
 Set `options.recv_slot_bytes` to `Some(slot_bytes)`. Map once per
 direction per link, up to 1,023 frames. The RX mmap offset is one host
-page. Only 4 KiB page hardware has been tested. Larger host pages require
-a driver that accepts the rounded VMA at maximum depth. Split TX at 4 KiB boundaries
-for concurrent sends. Unaligned TX starts and ordinary registrations
-use writes. RX accepts only whole frames from that link's RX mapping.
+page. On larger pages, the driver must accept a page-rounded mapping at
+maximum depth. Split TX at 4 KiB boundaries for concurrent sends.
+Unaligned TX starts and ordinary registrations use writes. RX accepts
+only whole frames from that link's RX mapping.
 Keep the lease while reading. Its slot returns to the queue after release.
 
 ### Choosing the channel TX mapping
@@ -109,20 +121,20 @@ opening the channel. The staging flag does not change receive allocation.
 | Ordinary slices or segmented sends | `with_mapped_staging(true)` | The channel copies into its own mapped slots and posts them directly to the controller |
 | Both flags | `with_mapped_buffers(true).with_mapped_staging(true)` | Mapped receives and mapped staging. Caller regions use ordinary host storage |
 
-Staging reserves the TX mapping at setup. The pinned module supports
-this before connection. Setup fails if the request cannot be honored.
-A later explicit `map_send` cannot claim the mapping again. A single-slot
-region allocated in this mode uses
-a copying write. Check `Channel::direct_send` for the actual registration.
-Keep the default staging policy for producers that fill a mapped region
-in place. In C use [the channel flags](../crates/jaccl-rs-ffi/README.md#registered-channels-and-mapped-collectives).
+Mapped staging reserves the TX arena during setup. If the mapping fails,
+setup fails. While staging owns the arena, `map_send` cannot claim it
+and sends from caller-owned regions use copying writes. Leave mapped
+staging off for producers that fill a mapped region in place.
 
-The kernel reports `mapped_tx` frames and `mapped_rx` mode on close.
-With caller-owned TX and 36 KiB slots the two-host check used direct DMA for all 81 frames
-each way. With 8 KiB slots it sent 14 frames directly and staged 14
-for two segmented messages. Reassembly, exhausted lease budgets and
-multi-peer fanout can still copy. Mapped collective pools use the
-same pre-connection TX mapping support.
+Use `Channel::direct_send` to check a registration. On close, the kernel
+reports the mapped transmit frame count (`mapped_tx`) and receive mode
+(`mapped_rx`). Reassembly, exhausted lease budgets and multi-peer fanout
+can still require copies. For C, see [channel flags](../crates/jaccl-rs-ffi/README.md#registered-channels-and-mapped-collectives).
+
+### Mapped collectives
+
+Enable mapped buffers before connecting the group. The backend reserves
+the collective pools during setup.
 
 ```rust
 let mut backend = RdmaBackend::new()?.with_mapped_buffers(true);
@@ -144,9 +156,8 @@ its bandwidth. Reserve endpoints on a shared cable in matching order.
 The two-rank ring opens opposite directions first at opposite ends.
 Separate processes racing to claim the same cable can fail setup.
 
-The mixed path was checked on Apple silicon and x86-64 Ubuntu with a
-40 Gb/s link. Linux uses size classes up to 512 KiB, matching macOS 26.3
-and later. A custom group can select `SizeClasses::FrameOnly` explicitly
+Linux uses size classes up to 512 KiB, matching macOS 26.3 and later.
+A custom group can select `SizeClasses::FrameOnly` explicitly
 on both ends. Use a setup timeout and a group deadline to bound UC faults.
 
 Call `Group::close` on all jaccl-rs ranks after matching all operations.
@@ -154,32 +165,49 @@ This keeps receive queues live through the last transfer, releases Linux
 links before Apple links and confirms release over the setup connection.
 A successful close cannot guarantee that firmware will reopen a tunnel.
 
-In two-host checks, a three-rank mesh and a four-rank
-ring used two physical queues to the Mac and the Linux software controller
-(`/dev/tbuc-loop@127.0.0.1`) for edges between colocated Linux ranks.
-To reproduce, use the same matrix on both sides. For a three-rank mesh,
-run `group 2 0 1` on Linux and `group` at rank 2 on macOS. For a four-rank
-ring, connect neighbours only and use `group 3 2 0 1` on Linux and `group`
-at rank 3 on macOS. The extra arguments name the remote rank and local
-ranks in cable reservation order. Use the same ring setting on both hosts.
+For raw Apple sends to Linux, avoid final frames of 1–12 bytes. These
+transfers can stall. Collectives send whole slots. Linux channel receivers
+request a minimum of 13 bytes in the last frame for in-place sends.
+Use `Channel::region_bytes` for sizing. Raw `Link` calls have no padding
+protocol.
 
-Raw Apple sends ending in 1–12 bytes of a final 4 KiB frame have stalled
-on this pair. Collectives send whole slots. Linux channel receivers request
-a 13-byte minimum final frame for in-place sends. Always size these with
-`Channel::region_bytes`. Raw `Link` calls have no padding protocol.
+## Multiple ranks on two hosts
+
+Use two physical queues to the Mac and the Linux software controller
+(`/dev/tbuc-loop@127.0.0.1`) for edges between local Linux ranks. Load
+`tb_uc_loop` alongside the hardware module. Give all processes the same
+device matrix. Pass the following arguments after `--` in the
+[conformance command](#check-the-connection).
+
+| Topology | Linux arguments | Mac arguments | Ring setting on both hosts |
+| ---- | ---- | ---- | ---- |
+| Three-rank mesh | `group 2 0 1` | `group` at rank 2 | Unset `JACCL_RING` |
+| Four-rank ring | `group 3 2 0 1` | `group` at rank 3 | Set `JACCL_RING=1` |
+
+On the host running multiple ranks, set `JACCL_IBV_DEVICES` and
+`JACCL_COORDINATOR` explicitly. The local launcher reads these names
+directly. Set `JACCL_RANK` to any local rank because `Config::from_env`
+runs before the launcher reads the positional arguments.
+
+The first number after `group` identifies the remote rank. The remaining
+numbers specify local ranks in cable reservation order. Include only
+neighbour edges in a ring matrix.
 
 ## Three hosts on two cables
 
-A Linux endpoint, an Apple silicon middle host and an Apple silicon
-endpoint passed `relay` on a line with ranks 0, 1, 2. Use null entries
-for non-neighbours and an IP coordinator reachable from all three.
+Connect a Linux host to a Mac and that Mac to a second Mac. Use a
+coordinator address reachable from all three hosts. Set matrix entries
+for non-neighbours to `null`. Run the following modes with the
+[conformance command](#check-the-connection), passing each mode and
+its arguments after `--`.
 
-A second check folded a four-rank ring over the line. Assign the
-middle host ranks 1 and 3. Give each endpoint two edges on its own
-cable. Set `JACCL_RING=1` everywhere. Run `smoke` at ranks 0 and 2
-and `smoke right 1 3` on the middle host with `JACCL_RANK=1`. The middle
-host reserves the right edges first to match the endpoints' left edges.
-Every edge crosses a cable. This tests ring collectives across both
-links. A three-host full mesh needs the third cable. For one rank per host, use
-[cooperative routing](routing.md). The routed protocol requires jaccl-rs
-on every rank.
+- **Line.** Assign ranks 0, 1 and 2 in cable order. Run `relay` on each
+  rank for explicit forwarding. Use [cooperative routing](routing.md)
+  for collectives with one rank per host.
+- **Four-rank ring.** Assign ranks 0 and 2 to the endpoints and ranks 1
+  and 3 to the middle Mac. Give each endpoint two edges on its cable.
+  Set `JACCL_RING=1` everywhere. Run `smoke` on the endpoints and
+  `smoke right 1 3` on the middle Mac with `JACCL_RANK=1`. The middle
+  host reserves the right edges first to match the endpoints' left edges.
+
+A three-host full mesh requires a third cable between the endpoints.

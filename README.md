@@ -1,11 +1,13 @@
 # jaccl-rs
 
-Rust implementation of MLX's JACCL collective communication library for
-Apple silicon and Linux over Thunderbolt RDMA. The Mac uses
-[librdma-rs](https://github.com/cylewitruk/librdma-rs) and Linux uses the
-[experimental UC driver](https://github.com/cylewitruk/linux-thunderbolt-rdma/tree/726369b51582ef615c213479f34f714142706536).
-Standard collectives are wire-compatible with MLX 0.32.5.
-Streaming gather requires jaccl-rs peers.
+Rust collectives and point-to-point channels over Thunderbolt RDMA.
+Apple silicon Macs use [librdma-rs](https://github.com/cylewitruk/librdma-rs).
+Linux hosts use the experimental [`tb_uc` driver][driver].
+
+Mesh and ring collectives use the MLX JACCL 0.32.5 wire protocol.
+Streaming gather, routing and channels require jaccl-rs on all ranks.
+
+[driver]: https://github.com/cylewitruk/linux-thunderbolt-rdma/tree/726369b51582ef615c213479f34f714142706536
 
 > **Unofficial.** This project is independent of Apple and the MLX project.
 
@@ -16,23 +18,25 @@ Streaming gather requires jaccl-rs peers.
 
 ## Requirements
 
-- Rust 1.100.1, pinned in `rust-toolchain.toml`.
-- macOS 26.2 or later on Apple silicon for Mac groups. Mixed groups need
-  macOS 26.3 or later and the Linux `tb_uc` kernel module.
-- For transfers between hosts, [enable Thunderbolt 5 RDMA](docs/hardware-setup.md) on each Mac.
+Use the same jaccl-rs version on every rank. The workspace pins Rust
+1.100.1 in `rust-toolchain.toml`.
+
+| Group | Host requirements | Setup |
+| ---- | ---- | ---- |
+| Apple silicon Macs | macOS 26.2 or later, Thunderbolt 5 RDMA enabled | [Mac setup](docs/hardware-setup.md) |
+| Linux and Apple silicon Macs | `tb_uc` on Linux, macOS 26.3 or later with Thunderbolt 5 RDMA enabled | [Linux driver and device map](docs/linux.md) |
 
 ## Quick start
 
-Use the same jaccl-rs version on every rank. Groups with Linux peers
-require 0.4.0 or later and the [Linux driver setup](docs/linux.md).
+In your application, choose one dependency source.
 
 ```bash
-cargo add jaccl-rs
+cargo add jaccl-rs                                  # Published release
+cargo add --path /path/to/jaccl-rs/crates/jaccl-rs  # Local checkout
 ```
 
 [Configure the ranks, device map and coordinator](docs/hardware-setup.md#device-map),
-then run the same sequence of collectives on every rank. With two ranks,
-this example prints a sum of `2` on both.
+then run this program on both jaccl-rs ranks. Each rank prints a sum of `2`.
 
 ```rust
 use jaccl_rs::{Config, ReduceOp};
@@ -42,7 +46,7 @@ fn main() -> jaccl_rs::Result<()> {
     let mut data = vec![1.0_f32; 1024];
     group.all_reduce_in_place(ReduceOp::Sum, &mut data)?;
     println!("Rank {} received a sum of {}", group.rank(), data[0]);
-    Ok(())
+    group.close()
 }
 ```
 
@@ -68,7 +72,7 @@ fn main() -> jaccl_rs::Result<()> {
 - **[Device memory and direct transport](docs/device-memory.md)** support
   mapped Linux slots and streaming gather callbacks. On Linux, the
   experimental CUDA adapter stages transfers through pinned host memory.
-  Tests use a CPU stand-in for the CUDA driver. GPU validation is pending.
+  CUDA test coverage is limited to a CPU stand-in.
 - **Timeouts and cancellation** let you bound setup and transfer times and
   cancel transfers from another thread. An optional abort channel propagates
   peer failures when every rank enables it.
@@ -76,18 +80,18 @@ fn main() -> jaccl_rs::Result<()> {
   transfers, call `group.close()?` on every jaccl-rs rank, including idle
   ranks. Each rank waits for everyone to finish before releasing links and
   for everyone to release links before returning success. Set a group
-  timeout to bound control waits. Every rank needs a version that supports
-  close. Use ordinary drop for local cleanup and with MLX peers.
+  timeout to bound control waits. Use ordinary drop for local cleanup or
+  with MLX peers.
 
 On meshes with three or more ranks, floating-point reductions can vary
 across calls due to receive order. All ranks agree within each all-reduce.
 
-## Performance
+## Reference results
 
-Each cell shows **Rust / native C++** for [jaccl-rs at 7f2dec9][snapshot]
+Each cell shows **jaccl-rs / native C++** for [jaccl-rs at 7f2dec9][snapshot]
 and MLX JACCL 0.32.4 on two Apple silicon Macs with 80 Gb/s Thunderbolt 5
 links. Latency uses one link. Throughput counts input bytes per rank in
-decimal GB/s.
+decimal GB/s. The benchmark record omits the macOS version.
 
 | Topology | Operation | 4 KiB (µs) | 64 KiB (µs) | 64 MiB, 1 link (GB/s) | 64 MiB, 2 links (GB/s) |
 | ---- | ---- | ---- | ---- | ---- | ---- |
@@ -109,19 +113,20 @@ counts both messages.
 
 - [Rust API](https://docs.rs/jaccl-rs/latest/jaccl_rs/) and [C API](crates/jaccl-rs-ffi/README.md)
 - [Hardware setup and MLX interoperability](docs/hardware-setup.md)
+- [Linux driver and device map](docs/linux.md)
+- [Sparse groups and routed channels](docs/routing.md)
+- [Device memory and mapped buffers](docs/device-memory.md)
 - [Zero-copy channels and shared Metal buffers](docs/registered-regions.md)
 - [Benchmarking and native MLX comparisons](docs/benchmarking.md)
 - [Releasing both crates](docs/releasing.md)
+- [Release notes and upgrades](CHANGELOG.md)
 
-## Upgrading from 0.3 to 0.4
+## Custom providers
 
-If you implement `Link`, add `fn frozen_bytes(buf: &Self::Frozen) -> &[u8]`.
-Return a read-only view of the entire frozen buffer, even while a send is
-in flight. The built-in providers already implement this method.
-
-On Linux, `RdmaLink` no longer implements `UnwindSafe` or `RefUnwindSafe`.
-With the `fake` feature, `fake::FakeBuf` is now a type alias at the same
-import path.
+Implement [`Link`](https://docs.rs/jaccl-rs/latest/jaccl_rs/trait.Link.html)
+for the transport and `Backend` to open links. `Link::frozen_bytes` must
+expose the entire frozen send buffer as a read-only slice, including
+while a send is in flight.
 
 ## Building
 
@@ -134,7 +139,8 @@ cargo nextest run --locked --workspace --all-features
 cargo test --locked --workspace --all-features --doc
 ```
 
-The test suite runs without RDMA hardware.
+The default test run needs no RDMA hardware. For a live link, run the
+[connection check](docs/hardware-setup.md#verify-the-connection).
 
 ## License
 
