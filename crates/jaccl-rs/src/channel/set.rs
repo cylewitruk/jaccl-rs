@@ -288,6 +288,7 @@ pub struct ConfigSetBuilder {
     generation: u64,
     peers: Vec<(u64, ChannelOptions)>,
     advertise: Option<IpAddr>,
+    listener: Option<Arc<TcpListener>>,
     domain: Option<FailureDomain>,
     local_error: Option<String>,
     /// Lease eligible single-segment receives on every edge.
@@ -308,6 +309,7 @@ impl ConfigSetBuilder {
             generation,
             peers: Vec::new(),
             advertise: None,
+            listener: None,
             domain: None,
             local_error: None,
             leases: false,
@@ -337,6 +339,21 @@ impl ConfigSetBuilder {
         self
     }
 
+    /// Hosts the coordinator's store on `listener`, which is bound already,
+    /// instead of binding the config's coordinator address: its port can be
+    /// one that the system chose, and is never free in between. The
+    /// coordinator address must still lead to it, from rank 0 as from every
+    /// other rank. Ranks that dial it early wait for the store.
+    ///
+    /// Only rank 0 hosts: another's listener is held until it has connected,
+    /// and not used. Clones of this builder share the listener. They keep its
+    /// port bound, and must not host at the same time.
+    #[must_use]
+    pub fn listener(mut self, listener: TcpListener) -> Self {
+        self.listener = Some(Arc::new(listener));
+        self
+    }
+
     /// As [`ChannelSetBuilder::local_error`].
     #[must_use]
     pub fn local_error(mut self, reason: impl Into<String>) -> Self {
@@ -356,8 +373,12 @@ impl ConfigSetBuilder {
         })?;
         let addr = parse_address(coordinator)?;
         let host = if rank == 0 {
+            let listener = match &self.listener {
+                Some(listener) => listener.try_clone()?,
+                None => TcpListener::bind(addr)?,
+            };
             Some(TcpStoreHost::bind(
-                TcpListener::bind(addr)?,
+                listener,
                 scope,
                 self.generation,
                 &roster,
@@ -371,10 +392,12 @@ impl ConfigSetBuilder {
 
     /// Joins (rank 0: hosts, then joins) the coordinator's store and
     /// connects; see [`ChannelSetBuilder::connect`]. The coordinator
-    /// address must be free: not while a [`Group`](crate::Group) is being
-    /// set up through it. Rank 0 keeps hosting until every rank that joined
-    /// departed (members that disappear are detected), within `cx`; nothing
-    /// outlives the call, so the next generation can bind the same address.
+    /// address must be free, unless rank 0 brings its
+    /// [`listener`](Self::listener): not while a [`Group`](crate::Group) is
+    /// being set up through it. Rank 0 keeps hosting until every rank that
+    /// joined departed (members that disappear are detected), within `cx`;
+    /// nothing outlives the call, so the next generation can bind the same
+    /// address, unless a clone of this builder still holds a listener.
     /// Give every rank a finite deadline: one that starts after rank 0
     /// returned retries its join until then.
     pub fn connect<B: Backend>(

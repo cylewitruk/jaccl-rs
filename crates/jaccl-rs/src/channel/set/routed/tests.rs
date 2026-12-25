@@ -1,6 +1,6 @@
 //! End-to-end tests with real control sockets and simulated queue pairs.
 use std::net::TcpListener;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,10 +30,9 @@ fn connect_using(
     choose: impl Fn(usize, usize) -> Option<ChannelOptions> + Sync,
     start: impl Fn(usize, ConfigSetBuilder) -> Result<RoutedChannels<FakeLink>> + Sync,
 ) -> Vec<Result<RoutedChannels<FakeLink>>> {
-    let addr = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut listener = Some(listener);
     let mut devices = vec![vec![Vec::new(); n]; n];
     for &(a, b) in edges {
         devices[a][b].push(format!("{a}/{b}"));
@@ -47,6 +46,10 @@ fn connect_using(
                     .unwrap()
                     .with_coordinator(addr.to_string());
                 let mut builder = ChannelSet::from_config(&config, 9).with_leases(true);
+                // Rank 0 comes first.
+                if let Some(listener) = listener.take() {
+                    builder = builder.listener(listener);
+                }
                 for peer in 0..n {
                     if let Some(options) = choose(rank, peer) {
                         builder = builder.peer(peer as u64, options);
@@ -110,6 +113,27 @@ fn simultaneous_pairs_and_reversed_replies() {
         }
     });
     assert_eq!(fabric.live_links(), 0);
+}
+
+/// A listener that rank 0 is given stays bound until the set has closed.
+#[test]
+fn a_set_keeps_the_listener_that_it_is_given() {
+    let fabric = Arc::new(Fabric::default());
+    let choose = |rank: usize, peer| (rank != peer).then(ChannelOptions::default);
+    let addr = OnceLock::new();
+    let sets = connect_using(2, &[(0, 1)], choose, |_, builder| {
+        addr.get_or_init(|| builder.config.coordinator().unwrap().to_owned());
+        builder.connect_routed(&mut fabric.backend(), &cx())
+    });
+    let addr = addr.get().unwrap();
+    assert!(TcpListener::bind(addr).is_err());
+
+    thread::scope(|scope| {
+        for set in sets {
+            scope.spawn(|| set.unwrap().close(cx().deadline()).unwrap());
+        }
+    });
+    TcpListener::bind(addr).unwrap();
 }
 
 /// Relays enter close immediately and still drive both directions.
