@@ -4,6 +4,29 @@ Changes to `jaccl-rs` and `jaccl-rs-ffi`, which are released together.
 
 ## [Unreleased]
 
+## [0.4.0-rc.2](https://github.com/cylewitruk/jaccl-rs/compare/v0.4.0-rc.1...v0.4.0-rc.2) - 2026-12-25
+
+### Added
+
+- host a channel set's coordinator on a bound listener ([#70](https://github.com/cylewitruk/jaccl-rs/pull/70))
+
+### Documentation
+
+- select matching prerelease versions and retain stable upgrade notes ([#68](https://github.com/cylewitruk/jaccl-rs/pull/68))
+
+### Breaking changes
+
+- Custom `Link` implementations now require `frozen_bytes`. On Linux, `RdmaLink` no longer implements `UnwindSafe` or `RefUnwindSafe`. With the `fake` feature, `fake::FakeBuf` is now a type alias. Its import path is unchanged. ([#55](https://github.com/cylewitruk/jaccl-rs/pull/55))
+
+### Upgrade notes
+
+- If you pinned a release candidate, update every rank to the same stable version when promoting and build the C library and header from that tag. ([#68](https://github.com/cylewitruk/jaccl-rs/pull/68))
+
+- [#55](https://github.com/cylewitruk/jaccl-rs/pull/55)
+
+  - Implement `fn frozen_bytes(buf: &Self::Frozen) -> &[u8]` on custom providers. Return the entire frozen buffer as a read-only slice, including while a send is in flight. Built-in providers already do this.
+  - If you catch panics on Linux, keep the link outside the closure or create and drop it inside the closure. Avoid reusing a link after a panic.
+  - For mixed Linux and macOS groups, upgrade all ranks together and install the [compatible Linux driver](https://github.com/cylewitruk/linux-thunderbolt-rdma/tree/726369b51582ef615c213479f34f714142706536) on each Linux host.
 ## [0.4.0-rc.1](https://github.com/cylewitruk/jaccl-rs/compare/v0.3.1...v0.4.0-rc.1) - 2026-12-20
 
 ### Added
