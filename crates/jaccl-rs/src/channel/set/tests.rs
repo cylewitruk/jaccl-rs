@@ -1,6 +1,7 @@
 //! Channel sets on the fake transport, over in-process and hosted stores.
 
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+use std::os::fd::AsRawFd as _;
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -475,6 +476,53 @@ fn a_set_from_a_config_connects_every_rank() {
         .collect();
     round_trip(&sets[0].take(2).unwrap(), &sets[2].take(0).unwrap());
     round_trip(&sets[1].take(0).unwrap(), &sets[0].take(1).unwrap());
+}
+
+/// Waits up to 5 s for somebody to dial `listener`, and leaves them there.
+fn is_dialled(listener: &TcpListener) -> bool {
+    let mut waiting = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `waiting` is one valid pollfd, and `listener` outlives the call.
+    let ready = unsafe { libc::poll(&raw mut waiting, 1, 5000) };
+    ready == 1 && waiting.revents & libc::POLLIN != 0
+}
+
+/// Two sets at once, each on a port that the system chose and that stays
+/// bound from then on. The other rank dials before rank 0 hosts anything.
+#[test]
+fn rank_0_hosts_on_a_listener_that_it_is_given() {
+    let fabric = Arc::new(Fabric::default());
+    let set = |rank: usize, addr: SocketAddr, generation| {
+        let devices = Config::parse_devices(r#"[[null, "rdma_en0"], ["rdma_en0", null]]"#);
+        let config = Config::new(rank, devices.unwrap())
+            .unwrap()
+            .with_coordinator(addr.to_string());
+        ChannelSet::from_config(&config, generation)
+            .peer(1 - rank as u64, ChannelOptions::default())
+    };
+
+    thread::scope(|scope| {
+        for generation in [1, 2] {
+            let fabric = &fabric;
+            scope.spawn(move || {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = listener.local_addr().unwrap();
+                let other = scope
+                    .spawn(move || set(1, addr, generation).connect(&mut fabric.backend(), &cx()));
+                assert!(is_dialled(&listener), "nobody dialled");
+
+                let own = set(0, addr, generation).listener(listener);
+                let mut own = own.connect(&mut fabric.backend(), &cx()).unwrap();
+                let mut other = other.join().unwrap().unwrap();
+                round_trip(&own.take(1).unwrap(), &other.take(0).unwrap());
+                // Nothing of the store outlives connecting.
+                TcpListener::bind(addr).unwrap();
+            });
+        }
+    });
 }
 
 /// A store with faults injected per key.

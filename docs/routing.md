@@ -118,6 +118,11 @@ fn exchange(config: &Config, generation: u64) -> jaccl_rs::Result<()> {
 }
 ```
 
+Rank 0 binds the coordinator address. To let the system choose the port,
+bind a `TcpListener` first and give it to rank 0's builder with
+`ConfigSetBuilder::listener`. Configure every rank, including rank 0, with
+that port at an IP address of rank 0 that all of them can reach.
+
 Each logical channel has its own tickets, tags, receive window and inbox.
 Use the ordinary nonblocking, polling and blocking channel methods.
 `connect` and the C channel API open direct connections. The
